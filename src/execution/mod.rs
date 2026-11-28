@@ -54,7 +54,7 @@ mod heap_tests;
 #[cfg(test)]
 mod requests_tests;
 #[cfg(test)]
-mod session_tests;
+pub(crate) mod session_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -4245,6 +4245,90 @@ mod tests {
     }
 
     #[test]
+    fn restored_checkpoint_can_rejoin_fleet_with_an_accepted_record_reply() {
+        use crate::{
+            execution::{
+                fixtures::record_response_artifact,
+                session_tests::{record_schema, record_value},
+            },
+            ComputerCheckpointLimits, ComputerFileSystem, ComputerId, ComputerRestoreEnvironment,
+            FileCapability, FileRights, FileSystemLimits, ProcessLimits, VirtualPath,
+        };
+
+        let schema = record_schema();
+        let operations = [OperationSchema::asynchronous_record(&[], &schema)];
+        let bindings = [CapabilityBinding::new("app", "entry", 1, 0, &operations)];
+        let computer = ComputerMachine::start(
+            record_response_artifact(13, true),
+            profile(),
+            &bindings,
+            &[],
+        )
+        .unwrap();
+        let fleet = FleetScheduler::new_with_coordinated_turns(
+            vec![(1, computer)],
+            config(),
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        fleet.grant(1, 1, 64).unwrap();
+        let request = match next(&fleet) {
+            FleetEvent::Requests { mut requests, .. } => requests.remove(0),
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(next(&fleet), FleetEvent::Quiescent { .. }));
+        let bits = 1.25_f64.to_bits();
+        fleet
+            .reply(
+                1,
+                request.task_id,
+                request.id,
+                ReplyValue::Record(record_value(bits, 128)),
+            )
+            .unwrap();
+        fleet.detach_for_checkpoint(1, 1).unwrap();
+        wait_lifecycle(&fleet, 1);
+        let FleetDetachResult::Detached { computer, timers } =
+            fleet.try_detached(1).unwrap().result
+        else {
+            panic!("checkpoint detach refused")
+        };
+        let id = ComputerId::from_bytes([1; 16]);
+        let checkpoint_limits = ComputerCheckpointLimits::default();
+        let bytes = computer.checkpoint(id, b"host", checkpoint_limits).unwrap();
+        let fs_limits = FileSystemLimits::default();
+        let (restored, host) = ComputerMachine::restore_checkpoint(
+            ComputerRestoreEnvironment {
+                id,
+                profile: profile(),
+                process_limits: ProcessLimits::default(),
+                addon_bindings: &bindings,
+                filesystem: ComputerFileSystem::with_limits(fs_limits),
+                initial_file_capability: FileCapability::new(
+                    VirtualPath::parse_utf8("/home", &fs_limits).unwrap(),
+                    FileRights::OWNER,
+                ),
+            },
+            &bytes,
+            checkpoint_limits,
+        )
+        .unwrap();
+        assert_eq!(host, b"host");
+        let machine = fleet
+            .attach_with_timers(Box::new(restored), 100, timers)
+            .unwrap_or_else(|(error, _)| panic!("restored machine refused: {error:?}"));
+        fleet.grant(machine, 101, 512).unwrap();
+        match next(&fleet) {
+            FleetEvent::Boundary {
+                outcome: ComputerAdvanceOutcome::Halted(Some(ComputerValue::F64(value))),
+                ..
+            } => assert_eq!(value, bits),
+            other => panic!("expected the saved reply without redispatch: {other:?}"),
+        }
+    }
+
+    #[test]
     fn checkpoint_detach_rejects_stale_tick_before_canceling_waits() {
         let fleet = saturated_fleet(FleetMemoryLimits::default(), true);
         fleet.detach_for_checkpoint(1, 0).unwrap();

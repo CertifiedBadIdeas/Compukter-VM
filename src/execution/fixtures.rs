@@ -7613,7 +7613,7 @@ pub(super) fn scalar_hash_artifact(form: u8, value: Constant) -> VerifiedArtifac
     )
 }
 
-pub(super) fn record_response_artifact(runtime_minor: u16, mutable: bool) -> VerifiedArtifact {
+pub(crate) fn record_response_artifact(runtime_minor: u16, mutable: bool) -> VerifiedArtifact {
     literal_string_program_blocks_configured(
         primitive(4),
         vec![
