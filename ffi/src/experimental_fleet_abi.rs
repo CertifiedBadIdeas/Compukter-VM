@@ -1010,3 +1010,28 @@ pub unsafe extern "C" fn compukter_experimental_fleet_commands_v1(
         })
     })
 }
+
+/// Synchronous caller-owned clock packet. Its first 24 bytes receive fleet usage.
+/// # Safety
+/// The caller must provide length initialized writable bytes for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compukter_experimental_fleet_clock_v1(
+    handle: u64,
+    packet: *mut u8,
+    length: usize,
+) -> FfiStatus {
+    guarded(|| {
+        if packet.is_null()
+            || !(experimental_fleet::CLOCK_USAGE..=experimental_fleet::CLOCK_MAX_BYTES)
+                .contains(&length)
+        {
+            return FfiStatus::InvalidArgument;
+        }
+        let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
+        all.get(&handle).map_or(FfiStatus::StaleHandle, |fleet| {
+            experimental_fleet::clock_v1(fleet, unsafe {
+                std::slice::from_raw_parts_mut(packet, length)
+            })
+        })
+    })
+}

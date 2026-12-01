@@ -50,6 +50,9 @@ public final class JniNative {
         if (JniExperimentalFleet.commandBatchVersion() != 1) {
             throw new IllegalStateException("JNI fleet command transport is unavailable");
         }
+        if (JniExperimentalFleet.clockVersion() != 1) {
+            throw new IllegalStateException("JNI fleet clock transport is unavailable");
+        }
         System.out.println("JNI fleet command transport is available");
     }
 
@@ -117,4 +120,5 @@ final class JniExperimentalFleet {
     }
 
     static native int commandBatchVersion();
+    static native int clockVersion();
 }

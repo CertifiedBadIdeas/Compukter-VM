@@ -428,3 +428,275 @@ fn terminal_input_resumes_the_same_frame() {
         }
     }
 }
+
+#[test]
+fn fleet_clock_shares_capacity_rotates_remainders_and_drops_ineligible_computers() {
+    let machines = (0..3)
+        .map(|id| {
+            (
+                id,
+                ComputerMachine::start(
+                    crate::execution::fixtures::empty_loop_artifact(1),
+                    profile(),
+                    &[],
+                    &[],
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let fleet = FleetScheduler::new_with_autonomous_frames(
+        machines,
+        config(),
+        vec![],
+        FleetMemoryLimits::default(),
+    )
+    .unwrap();
+    let members = (0..3)
+        .map(|machine| ClockMember {
+            machine,
+            demand: true,
+            receipt: true,
+            gated: false,
+        })
+        .collect::<Vec<_>>();
+    let publish = |tick, cap, capacity, members| {
+        fleet.publish_tick(
+            tick,
+            cap,
+            capacity,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
+            members,
+        )
+    };
+    let mut totals = [0; 3];
+    for tick in 1..=3 {
+        publish(tick, 4, 2, (tick == 1).then_some(members.as_slice())).unwrap();
+        let mut observed = HashSet::new();
+        for _ in 0..3 {
+            let FleetEvent::Quiescent {
+                machine,
+                tick: got,
+                retired,
+                ..
+            } = next(&fleet)
+            else {
+                panic!("expected receipt");
+            };
+            assert_eq!(got, tick);
+            assert!(observed.insert(machine));
+            assert!(retired <= 1);
+            totals[machine as usize] += retired;
+        }
+        assert_eq!(fleet.clock_usage()[0], tick * 2);
+        assert_eq!(publish(tick, 4, 2, None), Err(SubmitError::InvalidInput));
+    }
+    assert_eq!(totals, [2, 2, 2]);
+    publish(20, 3, 200, Some(&members[..1])).unwrap();
+    assert!(matches!(
+        next(&fleet),
+        FleetEvent::Quiescent {
+            machine: 0,
+            tick: 20,
+            retired: 3,
+            ..
+        }
+    ));
+    assert_eq!(fleet.clock_usage()[0], 9);
+    assert_eq!(
+        fleet.grant_frame(2, 20, 20, Duration::from_secs(1), Instant::now()),
+        Err(SubmitError::InvalidInput)
+    );
+}
+
+#[test]
+fn stable_compute_roster_does_not_emit_a_receipt_on_each_tick() {
+    let machine = ComputerMachine::start(
+        crate::execution::fixtures::empty_loop_artifact(1),
+        profile(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let fleet = FleetScheduler::new_with_autonomous_frames(
+        vec![(0, machine)],
+        config(),
+        vec![],
+        FleetMemoryLimits::default(),
+    )
+    .unwrap();
+    let members = [ClockMember {
+        machine: 0,
+        demand: true,
+        receipt: false,
+        gated: false,
+    }];
+    for tick in 1..=5 {
+        fleet
+            .publish_tick(
+                tick,
+                64,
+                16,
+                Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(5),
+                (tick == 1).then_some(&members),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fleet.clock_usage()[0] != tick * 16 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        if tick == 1 {
+            assert!(matches!(
+                next(&fleet),
+                FleetEvent::Quiescent { tick: 1, .. }
+            ));
+        }
+    }
+    // A FIFO inspection is a worker barrier after the final slice.
+    fleet.resource_snapshot(0, 40).unwrap();
+    assert!(matches!(next(&fleet), FleetEvent::ResourceSnapshot { .. }));
+}
+
+#[test]
+fn gated_clock_member_waits_for_ordered_input_while_another_computer_runs() {
+    let machines = (0..2)
+        .map(|id| {
+            (
+                id,
+                ComputerMachine::start(
+                    crate::execution::fixtures::empty_loop_artifact(1),
+                    profile(),
+                    &[],
+                    &[],
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let mut cfg = config();
+    cfg.workers = 1;
+    let fleet = FleetScheduler::new_with_autonomous_frames(
+        machines,
+        cfg,
+        vec![],
+        FleetMemoryLimits::default(),
+    )
+    .unwrap();
+    let member = |machine, gated| ClockMember {
+        machine,
+        gated,
+        demand: true,
+        receipt: true,
+    };
+    let time = Duration::from_secs(2);
+    let deadline = Instant::now() + time;
+    let members = [member(0, true), member(1, false)];
+    fleet
+        .publish_tick(1, 8, 16, time, deadline, Some(&members))
+        .unwrap();
+    assert!(matches!(
+        next(&fleet),
+        FleetEvent::Quiescent {
+            machine: 1,
+            retired: 8,
+            ..
+        }
+    ));
+    assert_eq!(fleet.clock_usage()[0], 8);
+    assert_eq!(
+        fleet.publish_tick(2, 8, 16, time, deadline, Some(&[])),
+        Err(SubmitError::Full)
+    );
+    fleet.release_clock_member(0, 1).unwrap();
+    assert!(matches!(
+        next(&fleet),
+        FleetEvent::Quiescent {
+            machine: 0,
+            tick: 1,
+            retired: 8,
+            ..
+        }
+    ));
+    fleet
+        .publish_tick(2, 8, 16, time, deadline, Some(&[]))
+        .unwrap();
+    fleet.resource_snapshot(0, 100).unwrap();
+    assert!(matches!(next(&fleet), FleetEvent::ResourceSnapshot { .. }));
+    assert_eq!(fleet.clock_usage()[0], 16);
+}
+
+#[test]
+fn detaching_a_gated_machine_cancels_its_clock_before_checkpoint() {
+    let machine = ComputerMachine::start(
+        crate::execution::fixtures::empty_loop_artifact(1),
+        profile(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let fleet = FleetScheduler::new_with_autonomous_frames(
+        vec![(1, machine)],
+        config(),
+        vec![],
+        FleetMemoryLimits::default(),
+    )
+    .unwrap();
+    let members = [ClockMember {
+        machine: 1,
+        gated: true,
+        demand: true,
+        receipt: true,
+    }];
+    let time = Duration::from_secs(1);
+    fleet
+        .publish_tick(1, 64, 64, time, Instant::now() + time, Some(&members))
+        .unwrap();
+    fleet.detach_for_checkpoint(1, 1).unwrap();
+    let limit = Instant::now() + Duration::from_secs(3);
+    let completion = loop {
+        if let Some(completion) = fleet.try_detached(1) {
+            break completion;
+        }
+        assert!(Instant::now() < limit);
+        std::thread::yield_now();
+    };
+    let FleetDetachResult::Detached { computer, timers } = completion.result else {
+        panic!("checkpoint rejected");
+    };
+    assert!(fleet
+        .publish_tick(2, 64, 64, time, Instant::now() + time, None)
+        .is_err());
+    assert_eq!(fleet.clock_usage()[0], 0);
+    fleet
+        .publish_tick(2, 64, 64, time, Instant::now() + time, Some(&[]))
+        .unwrap();
+    assert_eq!(fleet.clock_usage()[1], 64);
+    let restored = fleet
+        .attach_with_timers(computer, 100, timers)
+        .map_err(|(e, _)| e)
+        .unwrap();
+    assert_ne!(restored, 1);
+    let restored_roster = [ClockMember {
+        machine: restored,
+        demand: true,
+        receipt: true,
+        gated: false,
+    }];
+    fleet
+        .publish_tick(
+            100,
+            2,
+            1024,
+            time,
+            Instant::now() + time,
+            Some(&restored_roster),
+        )
+        .unwrap();
+    assert!(
+        matches!(next(&fleet), FleetEvent::Quiescent { machine, tick:100, retired:2, .. } if machine==restored)
+    );
+    assert_eq!(fleet.clock_usage()[0], 2);
+}

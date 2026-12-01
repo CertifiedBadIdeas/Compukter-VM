@@ -829,3 +829,7 @@ mod commands;
 pub use commands::{
     submit_commands_v1, COMMAND_BATCH_BYTES, COMMAND_BATCH_CAPACITY, COMMAND_BATCH_VERSION,
 };
+
+#[path = "experimental_fleet_clock.rs"]
+mod clock;
+pub use clock::{clock_v1, CLOCK_MAX_BYTES, CLOCK_USAGE};

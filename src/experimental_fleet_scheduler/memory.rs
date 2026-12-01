@@ -183,7 +183,8 @@ pub(super) fn command_payload_bytes(command: &Command) -> Option<usize> {
             CompilationResult::Artifact(bytes) => bytes.len(),
             CompilationResult::Failure(detail) => detail.len(),
         }),
-        Command::Tick { .. }
+        Command::ClockReady { .. }
+        | Command::Tick { .. }
         | Command::Stop { .. }
         | Command::Detach { .. }
         | Command::TerminalKey { .. }

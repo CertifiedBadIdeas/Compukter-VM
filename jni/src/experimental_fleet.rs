@@ -1209,3 +1209,45 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 ) -> jint {
     experimental_fleet::COMMAND_BATCH_VERSION as jint
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_clockV1<
+    'a,
+>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    handle: jlong,
+    buffer: jni::objects::JByteBuffer<'a>,
+    length: jint,
+) -> jint {
+    status(&mut env, |env| {
+        let Ok(length) = usize::try_from(length) else {
+            return Ok(code(FfiStatus::InvalidArgument));
+        };
+        if !(experimental_fleet::CLOCK_USAGE..=experimental_fleet::CLOCK_MAX_BYTES)
+            .contains(&length)
+            || length > env.get_direct_buffer_capacity(&buffer)?
+        {
+            return Ok(code(FfiStatus::InvalidArgument));
+        }
+        let address = env.get_direct_buffer_address(&buffer)?;
+        let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
+        Ok(code(all.get(&(handle as u64)).map_or(
+            FfiStatus::StaleHandle,
+            |fleet| {
+                // The JVM serializes access and retains the direct buffer for this synchronous call.
+                experimental_fleet::clock_v1(fleet, unsafe {
+                    std::slice::from_raw_parts_mut(address, length)
+                })
+            },
+        )))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_clockVersion(
+    _: EnvUnowned<'_>,
+    _: JClass<'_>,
+) -> jint {
+    1
+}

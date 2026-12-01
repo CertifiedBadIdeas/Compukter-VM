@@ -16,6 +16,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod clock;
+pub use clock::ClockMember;
 mod frame_budget;
 use frame_budget::WorkerFrameBudget;
 
@@ -90,6 +92,7 @@ impl From<bool> for ExecutionPolicy {
 
 #[derive(Clone, Copy, Debug)]
 struct FrameGrant {
+    quiet: bool,
     execution_time: Duration,
 }
 
@@ -404,7 +407,10 @@ impl ScalarCommand {
                 tick,
                 retirements,
                 deadline: Some(authorized_until),
-                frame: Some(FrameGrant { execution_time }),
+                frame: Some(FrameGrant {
+                    execution_time,
+                    quiet: false,
+                }),
             },
             Self::Cost {
                 machine,
@@ -462,6 +468,8 @@ impl FleetEvent {
 
 #[derive(Default)]
 struct Metrics {
+    unused: AtomicU64,
+    time_exhaustions: AtomicU64,
     advances: AtomicU64,
     retired: AtomicU64,
     requests: AtomicU64,
@@ -492,6 +500,10 @@ impl DetachMode {
 }
 
 enum Command {
+    ClockReady {
+        machine: u64,
+        tick: u64,
+    },
     Deployment {
         machine: u64,
         request: u64,
@@ -582,6 +594,7 @@ impl Command {
         match self {
             Self::Deployment { machine, .. }
             | Self::Filesystem { machine, .. }
+            | Self::ClockReady { machine, .. }
             | Self::Add { machine, .. }
             | Self::Tick { machine, .. }
             | Self::Reply { machine, .. }
@@ -602,6 +615,8 @@ impl Command {
 }
 
 struct LaneMailbox {
+    clock: Option<clock::LaneClock>,
+    released_clock_ticks: HashMap<u64, u64>,
     commands: VecDeque<QueuedCommand>,
     capacity: usize,
     memory: Arc<ByteBudget>,
@@ -631,6 +646,8 @@ impl LaneMailbox {
 
     fn with_memory(capacity: usize, memory: Arc<ByteBudget>, machine_limit: usize) -> Self {
         Self {
+            clock: None,
+            released_clock_ticks: HashMap::new(),
             commands: VecDeque::new(),
             capacity,
             memory,
@@ -701,7 +718,7 @@ impl LaneMailbox {
                 .iter()
                 .position(|queued| queued.command.machine() == machine)
             {
-                return self.commands.remove(index);
+                return self.remove_command(index);
             }
             self.closes.remove(&machine);
             return Some(QueuedCommand {
@@ -709,7 +726,29 @@ impl LaneMailbox {
                 _memory: None,
             });
         }
-        let index = self.eligible_index(blocked)?;
+        let ordinary = self.eligible_index(&blocked);
+        if let Some(clock) = self.clock.as_mut() {
+            if ordinary.is_none_or(|i| i >= clock.prefix) {
+                let tick = clock.tick;
+                if let Some(grant) = clock.next(|member| {
+                    let id = member.machine;
+                    self.paused.contains_key(&id)
+                        || blocked(id)
+                        || (member.gated && self.released_clock_ticks.get(&id) != Some(&tick))
+                }) {
+                    return Some(grant);
+                }
+            }
+        }
+        self.remove_command(ordinary?)
+    }
+
+    fn remove_command(&mut self, index: usize) -> Option<QueuedCommand> {
+        if let Some(clock) = self.clock.as_mut() {
+            if index < clock.prefix {
+                clock.prefix -= 1;
+            }
+        }
         self.commands.remove(index)
     }
 
@@ -726,7 +765,16 @@ impl LaneMailbox {
     fn has_eligible(&mut self, blocked: impl Fn(u64) -> bool) -> bool {
         self.paused
             .retain(|_, resume| !resume.load(Ordering::Acquire));
-        !self.closes.is_empty() || self.eligible_index(blocked).is_some()
+        !self.closes.is_empty()
+            || self.eligible_index(&blocked).is_some()
+            || self.clock.as_ref().is_some_and(|clock| {
+                clock.eligible(|member| {
+                    self.paused.contains_key(&member.machine)
+                        || blocked(member.machine)
+                        || (member.gated
+                            && self.released_clock_ticks.get(&member.machine) != Some(&clock.tick))
+                })
+            })
     }
 }
 
@@ -739,6 +787,8 @@ struct Actor {
     execution_nanos: u64,
     request_budget_exhausted: bool,
     reported_retired: Option<u64>,
+    quiet: bool,
+    last_quiet_state: Option<(bool, bool)>,
     awaiting_grant: bool,
     compilation_token: Option<u64>,
     needs_compilation_replay: bool,
@@ -806,6 +856,8 @@ impl Actor {
             execution_nanos: 0,
             request_budget_exhausted: false,
             reported_retired: None,
+            quiet: false,
+            last_quiet_state: None,
             awaiting_grant: false,
             compilation_token: None,
             needs_compilation_replay: true,
@@ -829,6 +881,7 @@ impl Actor {
 }
 
 struct Owners {
+    clock: clock::FleetClock,
     lanes: HashMap<u64, usize>,
     closing: HashMap<u64, LifecycleReader>,
     next_id: Option<u64>,
@@ -1096,6 +1149,7 @@ impl FleetScheduler {
             policy,
             lanes,
             owners: Mutex::new(Owners {
+                clock: Default::default(),
                 lanes: owners,
                 closing: HashMap::new(),
                 next_id,
@@ -1212,7 +1266,10 @@ impl FleetScheduler {
                 tick,
                 retirements,
                 deadline: Some(authorized_until),
-                frame: Some(FrameGrant { execution_time }),
+                frame: Some(FrameGrant {
+                    execution_time,
+                    quiet: false,
+                }),
             },
         )
     }
@@ -1705,6 +1762,15 @@ impl FleetScheduler {
         if self.stopped.load(Ordering::Acquire) {
             return Err(SubmitError::Closed);
         }
+        if let Command::ClockReady { tick, .. } = &command {
+            if owners.clock.tick.is_none_or(|current| *tick > current) {
+                return Err(SubmitError::InvalidInput);
+            }
+        }
+        let individual = matches!(command, Command::Tick { .. });
+        if individual && owners.clock.tick.is_some() {
+            return Err(SubmitError::InvalidInput);
+        }
         if owners.closing.contains_key(&machine) {
             return Err(SubmitError::UnknownMachine);
         }
@@ -1722,6 +1788,7 @@ impl FleetScheduler {
             _ => None,
         };
         if let Some(close) = close {
+            owners.clock.closing(machine);
             assert!(
                 mailbox.closes.insert(machine, close).is_none(),
                 "duplicate close request"
@@ -1729,6 +1796,7 @@ impl FleetScheduler {
         } else {
             mailbox.submit(command).map_err(|_| SubmitError::Full)?;
         }
+        owners.clock.individual |= individual;
         if let Some(reader) = reader {
             owners.closing.insert(machine, reader);
         }
@@ -1887,6 +1955,14 @@ impl FleetScheduler {
         Arc::clone(&self.event_signal)
     }
 
+    pub fn clock_usage(&self) -> [u64; 3] {
+        [
+            self.metrics.retired.load(Ordering::Relaxed),
+            self.metrics.unused.load(Ordering::Relaxed),
+            self.metrics.time_exhaustions.load(Ordering::Relaxed),
+        ]
+    }
+
     pub fn metrics(&self) -> FleetMetrics {
         FleetMetrics {
             advances: self.metrics.advances.load(Ordering::Relaxed),
@@ -1989,11 +2065,12 @@ fn remove_actor(
     // Closing can complete without draining ordinary output. Stale ready entries
     // must not accumulate across repeated close/attach cycles under backpressure.
     queue.retain(|queued| *queued != id);
-    mailbox
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .machine_memory
-        .remove(&id);
+    let mut lane = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+    lane.machine_memory.remove(&id);
+    lane.released_clock_ticks.remove(&id);
+    if let Some(clock) = lane.clock.as_mut() {
+        clock.cancel(id);
+    }
     Some(actor)
 }
 
@@ -2062,6 +2139,19 @@ fn report_quiescent(
     }
     actor.reported_retired = Some(actor.tick_retired);
     actor.awaiting_grant = policy == ExecutionPolicy::CoordinatedTurns;
+    let progress =
+        (policy == ExecutionPolicy::AutonomousFrames).then(|| actor.frame_progress(budget));
+    if actor.quiet {
+        let needs_frame = progress.is_some_and(|p| {
+            !matches!(p.reason, FleetWaitReason::Input | FleetWaitReason::Stopped)
+        });
+        let state = (needs_frame, !actor.timers.is_empty());
+        if actor.last_quiet_state.replace(state) == Some(state) {
+            return true;
+        }
+    } else {
+        actor.last_quiet_state = None;
+    }
     publish(
         events,
         stopped,
@@ -2070,8 +2160,7 @@ fn report_quiescent(
             tick: actor.tick,
             retired: actor.tick_retired,
             timers_pending: !actor.timers.is_empty(),
-            frame: (policy == ExecutionPolicy::AutonomousFrames)
-                .then(|| actor.frame_progress(budget)),
+            frame: progress,
         },
     )
 }
@@ -2118,6 +2207,9 @@ fn run_worker(
     } = context;
     let policy = policy.into();
     let mut frame_budget = WorkerFrameBudget::default();
+    // Credit popped from this lane's roster and not yet retired. Settle the
+    // whole lane on rollover, including computers whose block stopped ticking.
+    let mut issued_unused = 0u64;
     let events = WorkerOutput::new(events, &waiters);
     let mut queue = VecDeque::new();
     while !stopped.load(Ordering::Acquire) {
@@ -2127,6 +2219,14 @@ fn run_worker(
         for _ in 0..4 {
             let queued = {
                 let mut mailbox = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(clock) = &mailbox.clock {
+                    if !frame_budget.is_current(clock.tick) && issued_unused != 0 {
+                        metrics
+                            .unused
+                            .fetch_add(std::mem::take(&mut issued_unused), Ordering::Relaxed);
+                    }
+                    frame_budget.grant(clock.tick, clock.time);
+                }
                 if let Some(machine) = events.overflowed_detach() {
                     mailbox.closes.remove(&machine);
                     events.complete_detach(
@@ -2160,10 +2260,28 @@ fn run_worker(
                 else {
                     break;
                 };
+                if mailbox.clock.is_some() {
+                    if let Command::Tick { retirements, .. } = &queued.command {
+                        issued_unused += u64::from(*retirements);
+                    }
+                }
                 queued
             };
             let QueuedCommand { command, _memory } = queued;
+            if !matches!(command, Command::Tick { .. }) {
+                if let Some(actor) = actors.get_mut(&command.machine()) {
+                    actor.last_quiet_state = None;
+                }
+            }
             match command {
+                Command::ClockReady { machine, tick } => {
+                    if actors.contains_key(&machine) {
+                        let mut lane = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                        if lane.clock.as_ref().is_some_and(|clock| clock.tick == tick) {
+                            lane.released_clock_ticks.insert(machine, tick);
+                        }
+                    }
+                }
                 Command::Deployment {
                     machine,
                     request,
@@ -2380,6 +2498,7 @@ fn run_worker(
                         ) {
                             return;
                         }
+                        actor.quiet = frame.is_some_and(|f| f.quiet);
                         actor.tick_initialized = true;
                         actor.tick = tick;
                         actor.remaining = retirements;
@@ -2938,7 +3057,11 @@ fn run_worker(
         };
         if let Some(started) = slice_started {
             let elapsed = started.elapsed();
+            let had_time = frame_budget.can_execute(actor.tick);
             frame_budget.charge(actor.tick, elapsed);
+            if had_time && !frame_budget.can_execute(actor.tick) {
+                metrics.time_exhaustions.fetch_add(1, Ordering::Relaxed);
+            }
             actor.execution_nanos = actor
                 .execution_nanos
                 .saturating_add(elapsed.as_nanos().min(u64::MAX as u128) as u64);
@@ -2963,8 +3086,12 @@ fn run_worker(
         let progressed = retired != 0 || actor.machine.execution_work() != work_before;
         metrics.advances.fetch_add(1, Ordering::Relaxed);
         metrics.retired.fetch_add(retired, Ordering::Relaxed);
+        issued_unused = issued_unused.saturating_sub(retired);
         actor.tick_retired += retired;
         actor.remaining = actor.remaining.saturating_sub(retired as u32);
+        if !matches!(outcome, ComputerAdvanceOutcome::SliceExhausted) {
+            actor.last_quiet_state = None;
+        }
         match outcome {
             ComputerAdvanceOutcome::CompilationRequested(request) => {
                 actor.compilation_token = Some(request.token);
@@ -6597,6 +6724,7 @@ mod tests {
                 policy: ExecutionPolicy::CoordinatedTurns,
                 lanes: vec![mailbox],
                 owners: Mutex::new(Owners {
+                    clock: Default::default(),
                     lanes: HashMap::from([(1, 0)]),
                     closing: HashMap::from([(1, LifecycleReader::Ordinary)]),
                     next_id: Some(2),
