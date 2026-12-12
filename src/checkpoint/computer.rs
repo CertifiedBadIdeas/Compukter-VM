@@ -613,6 +613,35 @@ mod tests {
         assert_eq!(first_resources, second_resources);
     }
 
+    #[cfg(feature = "baseline-jit")]
+    #[test]
+    fn game_jit_executes_heap_loop_before_and_after_hibernation() {
+        let mut computer =
+            ComputerMachine::start(fixtures::jit_heap_loop_artifact(), profile(), &[], &[])
+                .unwrap();
+        for phase in ["fresh", "restored"] {
+            let hits = computer.active_frame().session.jit_statistics().hits;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let (_, retired) = computer
+                    .advance_with_retirement_count(128, 8, 64, 32)
+                    .unwrap();
+                assert_eq!(retired, 32);
+                if computer.active_frame().session.jit_statistics().hits > hits {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{phase} failed to use JIT"
+                );
+                std::thread::yield_now();
+            }
+            let restored = round_trip(&computer);
+            assert_same_state(&computer, &restored);
+            computer = restored;
+        }
+    }
+
     #[test]
     fn checkpoint_envelope_restores_computer_and_binds_filesystem_generation() {
         use sha2::{Digest, Sha256};

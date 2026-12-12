@@ -331,15 +331,19 @@ and scalar/reference field and array access. It reuses canonical numeric semanti
 reference/type/null/bounds checks. Static initialization, calls, allocation/GC, text/matrix work, switches,
 exceptions, tasks, channels and capability suspension retain their existing lifecycle handlers where
 not covered by these operations. Every operation preserves one logical instruction and its original
-block cost, attempt/retirement, safepoint, source position and checkpoint boundary. No code fusion,
-native JIT, SIMD data kernel or artifact/checkpoint/C ABI change is introduced.
+block cost, attempt/retirement, safepoint, source position and checkpoint boundary.
 
-## Experimental baseline JIT
+## Baseline JIT
 
-`baseline-jit` enables an opt-in Cranelift 0.137.1 tier (Rust 1.97 or newer).
-Production builds and sessions continue to use the prepared interpreter by default;
-no executable, Runtime ABI or checkpoint format changes. This feature currently has
-only private/benchmark selection, and is not enabled by the Minecraft carrier.
+Both game transports enable `baseline-jit` through the FFI fleet feature. Computer
+sessions, including child processes and restored frames, use the shared Cranelift
+0.137.1 tier (Rust 1.97 or newer). Other builds can omit the feature. Execution
+starts in the prepared interpreter and keeps it available for fallback. The host
+selects the tier again during restore. Checkpoints contain only logical state.
+
+Checked field and array prefixes are eligible even with just one to three operations.
+Short numerical prefixes still need four operations or a qualifying connected region.
+All storage accesses retain the same heap, type, null and bounds checks.
 
 A prepared program lazily owns 256 direct-mapped hot-entry slots. Collisions
 fall back without growing the table. After 64 shared entry visits, a bounded

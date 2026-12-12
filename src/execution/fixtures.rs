@@ -8722,7 +8722,7 @@ pub(super) fn jit_numeric_loop_artifact() -> VerifiedArtifact {
 }
 
 #[cfg(feature = "baseline-jit")]
-pub(super) fn jit_heap_loop_artifact() -> VerifiedArtifact {
+pub(crate) fn jit_heap_loop_artifact() -> VerifiedArtifact {
     verified_mutated(|artifact| {
         let reference = ValueType {
             kind: 7,

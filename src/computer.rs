@@ -3209,7 +3209,14 @@ fn admit_session(
         TIMER_ABI_MINOR,
         &timer_operations,
     ));
-    Session::admit_untraced(artifact, profile, &bindings)
+    let session = Session::admit_untraced(artifact, profile, &bindings)?;
+    #[cfg(feature = "baseline-jit")]
+    let session = {
+        let mut session = session;
+        session.enable_jit();
+        session
+    };
+    Ok(session)
 }
 
 fn is_raw_terminal(request: HostRequestView<'_>) -> bool {

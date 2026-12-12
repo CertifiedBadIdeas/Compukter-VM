@@ -4,7 +4,7 @@
  * Licensed under the Apache License, Version 2.0.
  */
 
-//! Experimental shared baseline tier. No lifecycle work or native pointer enters Guest state.
+//! Shared baseline tier. No lifecycle work or native pointer enters Guest state.
 use std::sync::{
     atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     mpsc::{sync_channel, SyncSender},

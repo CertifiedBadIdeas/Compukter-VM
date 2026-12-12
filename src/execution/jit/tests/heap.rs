@@ -152,7 +152,10 @@ fn native_mixed_heap_regions_preserve_checks_fault_order_and_prior_effects() {
                     rhs: 0,
                 },
             ]);
-            let mut variants = vec![code];
+            // Short storage accessors can end at a call or return before four operations.
+            let store = *code.operation(1).unwrap();
+            let load = *code.operation(2).unwrap();
+            let mut variants = vec![code, simple_code(&[load]), simple_code(&[store, load])];
             if kind == 7 {
                 // Reads of zero-initialized non-null references must trap even
                 // without a preceding store. This also exercises NON_NULL flags.
@@ -204,7 +207,7 @@ fn native_mixed_heap_regions_preserve_checks_fault_order_and_prior_effects() {
             }
             let initial = heap_bytes(&heap);
             for code in variants {
-                let length = if code.operation(4).is_some() { 5 } else { 4 };
+                let length = (0..5).take_while(|i| code.operation(*i).is_some()).count();
                 let compiled = native(&code, length);
                 assert!(compiled.has_heap);
                 for scenario in 0..19 {

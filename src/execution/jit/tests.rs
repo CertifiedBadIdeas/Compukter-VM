@@ -409,8 +409,10 @@ fn jit_machine_matches_traces_and_checkpoint_bytes_at_slice_boundaries() {
                         Reader::new(&bytes, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
                     b.restore_checkpoint_state(&mut reader).unwrap();
                     reader.finish().unwrap();
-                    // Tier selection is ephemeral and intentionally absent from checkpoint bytes.
-                    b.jit_enabled = true;
+                    assert!(
+                        b.jit_enabled,
+                        "restore must retain the local execution policy"
+                    );
                 }
             }
             if artifact_index == heap_fixture {

@@ -66,7 +66,9 @@ fn heap_kind(opcode: u32) -> Option<u32> {
 
 impl Plan {
     pub(super) fn read(code: &PreparedCode, start: usize, length: usize) -> Option<Self> {
-        Self::prefix(code, start, length).filter(|p| p.ops.len() >= 4)
+        // Specialized collection storage often has only a load or store before a
+        // call boundary. These accessors still use the checked heap helpers.
+        Self::prefix(code, start, length).filter(|p| p.has_heap || p.ops.len() >= 4)
     }
 
     fn prefix(code: &PreparedCode, start: usize, length: usize) -> Option<Self> {

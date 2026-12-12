@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 compukter-vm = { path = ".." }
 
 [features]
-experimental-fleet-scheduler = ["compukter-vm/experimental-fleet-scheduler"]
+experimental-fleet-scheduler = ["compukter-vm/experimental-fleet-scheduler", "compukter-vm/baseline-jit"]
 
 [dev-dependencies]
 sha2 = "0.10"

@@ -216,7 +216,14 @@ impl Machine {
         &mut self,
         reader: &mut Reader<'_>,
     ) -> Result<()> {
+        // Tier policy belongs to the admitting runtime. No native state comes from the snapshot.
+        #[cfg(feature = "baseline-jit")]
+        let jit_enabled = self.jit_enabled;
         *self = Self::read_checkpoint_state(self.image.clone(), reader)?;
+        #[cfg(feature = "baseline-jit")]
+        {
+            self.jit_enabled = jit_enabled;
+        }
         Ok(())
     }
 
