@@ -86,10 +86,8 @@ pub fn clock_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
             };
         }
     }
-    for (field, value) in packet
-        .chunks_exact_mut(8)
-        .zip(fleet.scheduler.clock_usage())
-    {
+    let (fields, _) = packet.as_chunks_mut::<8>();
+    for (field, value) in fields.iter_mut().zip(fleet.scheduler.clock_usage()) {
         field.copy_from_slice(&value.min(i64::MAX as u64).to_le_bytes());
     }
     FfiStatus::Ok
