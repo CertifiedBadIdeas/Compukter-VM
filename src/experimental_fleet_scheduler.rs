@@ -2038,17 +2038,15 @@ fn publish(sender: &WorkerOutput<'_>, stopped: &AtomicBool, event: FleetEvent) -
 }
 
 fn ready(id: u64, actor: &mut Actor, queue: &mut VecDeque<u64>) {
-    if !actor.queued
-        && !actor.stopped
-        && !actor.awaiting_grant
+    // A control turn can only unwind an existing scope. It shares the queue,
+    // close fences and output backpressure with ordinary turns.
+    let guest_ready = !actor.awaiting_grant
         && actor.compilation_token.is_none()
-        // Cost classification is an execution boundary, not an extra Guest scheduling slice.
-        // Control unwinding must still cancel the inspected scope without waiting for its cost.
-        && (actor.inspecting.is_empty() || actor.machine.has_pending_termination())
+        && actor.inspecting.is_empty()
         && !actor.request_budget_exhausted
         && actor.remaining > 0
-        && actor.advances_left > 0
-    {
+        && actor.advances_left > 0;
+    if !actor.queued && !actor.stopped && (guest_ready || actor.machine.has_pending_termination()) {
         actor.queued = true;
         actor.reported_retired = None;
         queue.push_back(id);
@@ -3008,52 +3006,55 @@ fn run_worker(
             }
             actor.detach_fence = None;
         }
+        let interrupt = actor.machine.has_pending_termination();
         if actor.stopped
-            || actor.request_budget_exhausted
-            || actor.remaining == 0
-            || actor.advances_left == 0
-            || (policy == ExecutionPolicy::AutonomousFrames
-                && !frame_budget.can_execute(actor.tick))
+            || (!interrupt
+                && (actor.request_budget_exhausted
+                    || actor.remaining == 0
+                    || actor.advances_left == 0
+                    || (policy == ExecutionPolicy::AutonomousFrames
+                        && !frame_budget.can_execute(actor.tick))
+                    || actor
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)))
         {
             if !report_quiescent(id, actor, &events, &stopped, policy, &frame_budget) {
                 return;
             }
             continue;
         }
-        if actor
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            if !report_quiescent(id, actor, &events, &stopped, policy, &frame_budget) {
-                return;
-            }
-            continue;
-        }
-        actor.advances_left -= 1;
         // Reconstruct the adoption event lazily, under normal frame/output budgets, without
         // retaining another source snapshot per parked machine. Host interrupts take priority.
-        let replay = if std::mem::take(&mut actor.needs_compilation_replay)
-            && !actor.machine.has_pending_termination()
-        {
+        let replay = if std::mem::take(&mut actor.needs_compilation_replay) && !interrupt {
             actor.machine.pending_compilation_request()
         } else {
             None
         };
         let slice_started = (policy == ExecutionPolicy::AutonomousFrames).then(Instant::now);
         let work_before = actor.machine.execution_work();
-        let advanced = if let Some(request) = replay {
-            Ok((ComputerAdvanceOutcome::CompilationRequested(request), 0))
+        let advanced = if interrupt {
+            // Checked independently of Guest grants. Even a stale interrupt
+            // must never fall through into the interpreter without credit.
+            actor
+                .machine
+                .advance_termination()
+                .map(|exit| (exit.unwrap_or(ComputerAdvanceOutcome::SliceExhausted), 0))
         } else {
-            actor.machine.advance_with_retirement_count(
-                config.guest_budget,
-                config.maintenance_budget,
-                actor
-                    .requests_left
-                    .saturating_add(actor.pending.len() as u32)
-                    .saturating_add(actor.inspecting.len() as u32)
-                    .saturating_add(actor.inspected.len() as u32),
-                actor.remaining,
-            )
+            actor.advances_left -= 1;
+            if let Some(request) = replay {
+                Ok((ComputerAdvanceOutcome::CompilationRequested(request), 0))
+            } else {
+                actor.machine.advance_with_retirement_count(
+                    config.guest_budget,
+                    config.maintenance_budget,
+                    actor
+                        .requests_left
+                        .saturating_add(actor.pending.len() as u32)
+                        .saturating_add(actor.inspecting.len() as u32)
+                        .saturating_add(actor.inspected.len() as u32),
+                    actor.remaining,
+                )
+            }
         };
         if let Some(started) = slice_started {
             let elapsed = started.elapsed();
@@ -3084,7 +3085,9 @@ fn run_worker(
             }
         };
         let progressed = retired != 0 || actor.machine.execution_work() != work_before;
-        metrics.advances.fetch_add(1, Ordering::Relaxed);
+        if !interrupt {
+            metrics.advances.fetch_add(1, Ordering::Relaxed);
+        }
         metrics.retired.fetch_add(retired, Ordering::Relaxed);
         issued_unused = issued_unused.saturating_sub(retired);
         actor.tick_retired += retired;
@@ -4810,8 +4813,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_machine_with_a_live_child_can_join_a_fleet() {
+    fn with_live_child(child: crate::VerifiedArtifact) -> ComputerMachine {
         use crate::{
             ComputerFileSystem, FileCapability, FileRights, FileSystemLimits, VirtualPath,
         };
@@ -4821,7 +4823,6 @@ mod tests {
             FileRights::OWNER,
         );
         let mut filesystem = ComputerFileSystem::with_limits(limits);
-        let child = crate::execution::fixtures::two_block_artifact(1, 1);
         let bytes = crate::test_encode::encode_artifact(child.decoded()).unwrap();
         filesystem
             .write_file(
@@ -4845,6 +4846,12 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        machine
+    }
+
+    #[test]
+    fn a_machine_with_a_live_child_can_join_a_fleet() {
+        let machine = with_live_child(crate::execution::fixtures::two_block_artifact(1, 1));
         let fleet = FleetScheduler::new(vec![], config()).unwrap();
         let id = fleet.attach(Box::new(machine)).unwrap();
         fleet.confirm_redstone_output(id, 0x123456).unwrap();

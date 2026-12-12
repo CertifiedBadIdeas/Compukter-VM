@@ -700,3 +700,175 @@ fn detaching_a_gated_machine_cancels_its_clock_before_checkpoint() {
     );
     assert_eq!(fleet.clock_usage()[0], 2);
 }
+
+#[test]
+fn interrupt_unwinds_without_guest_credit_and_parent_waits_for_a_fresh_frame() {
+    use crate::{TerminalKey, TerminalKeyAction, TerminalKeyEvent, TerminalModifiers};
+
+    for (credit, time, authorization) in [
+        (0, Duration::from_secs(1), Duration::from_secs(5)),
+        (1, Duration::from_secs(1), Duration::from_secs(5)),
+        (64, Duration::ZERO, Duration::from_secs(5)),
+        (64, Duration::from_secs(1), Duration::ZERO),
+    ] {
+        let computer = with_live_child(crate::execution::fixtures::empty_loop_artifact(1));
+        let fleet = FleetScheduler::new_with_autonomous_frames(
+            vec![(1, computer)],
+            config(),
+            vec![],
+            FleetMemoryLimits::default(),
+        )
+        .unwrap();
+        fleet
+            .grant_frame(1, 1, credit, time, Instant::now() + authorization)
+            .unwrap();
+        let retired = quiescent(&fleet);
+        assert_eq!(retired, u64::from(credit == 1));
+        let advances = fleet.metrics().advances;
+        fleet
+            .terminal_key(
+                1,
+                TerminalKeyEvent::new(
+                    TerminalKey::C,
+                    TerminalKeyAction::Press,
+                    TerminalModifiers::new(TerminalModifiers::CONTROL).unwrap(),
+                ),
+            )
+            .unwrap();
+        assert!(matches!(
+            next(&fleet),
+            FleetEvent::Boundary {
+                tick: 1,
+                outcome: ComputerAdvanceOutcome::ProcessExited(1),
+                ..
+            }
+        ));
+        assert_eq!(quiescent(&fleet), retired);
+        assert_eq!(fleet.metrics().advances, advances);
+        grant(&fleet, 2);
+        assert!(matches!(
+            next(&fleet),
+            FleetEvent::Boundary {
+                tick: 2,
+                outcome: ComputerAdvanceOutcome::Halted(Some(ComputerValue::I32(130))),
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn hibernation_replays_varying_grants_and_pending_interrupt_without_replaying_credit() {
+    use crate::{
+        ComputerCheckpointLimits, ComputerFileSystem, ComputerId, ComputerRestoreEnvironment,
+        FileCapability, FileRights, FileSystemLimits, ProcessLimits, TerminalKey,
+        TerminalKeyAction, TerminalKeyEvent, TerminalModifiers, VirtualPath,
+    };
+
+    let id = ComputerId::from_bytes([7; 16]);
+    let limits = ComputerCheckpointLimits::default();
+    let snapshot = |computer: &ComputerMachine| computer.checkpoint(id, b"host", limits).unwrap();
+    let restore = |bytes: &[u8]| {
+        let fs = FileSystemLimits::testing();
+        let (machine, host) = ComputerMachine::restore_checkpoint(
+            ComputerRestoreEnvironment {
+                id,
+                profile: profile(),
+                process_limits: ProcessLimits::default(),
+                addon_bindings: &[],
+                filesystem: ComputerFileSystem::with_limits(fs),
+                initial_file_capability: FileCapability::new(
+                    VirtualPath::parse_utf8("/home", &fs).unwrap(),
+                    FileRights::OWNER,
+                ),
+            },
+            bytes,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(host, b"host");
+        assert_eq!(snapshot(&machine), bytes);
+        machine
+    };
+    let mut reference = with_live_child(crate::execution::fixtures::empty_loop_artifact(7));
+    let mut saved = snapshot(&reference);
+    let fleet = FleetScheduler::new_with_autonomous_frames(
+        vec![],
+        config(),
+        vec![],
+        FleetMemoryLimits::default(),
+    )
+    .unwrap();
+    // Fresh identities and large gaps in world time must leave a partially
+    // paid block at its exact PC. Only the next grant authorizes progress.
+    let mut tick = 0;
+    for credit in [1, 0, 5, 1, 23, 8, 63] {
+        tick += 1000;
+        let actor = fleet
+            .attach_with_timers(Box::new(restore(&saved)), tick, vec![])
+            .unwrap_or_else(|(e, _)| panic!("attach: {e:?}"));
+        fleet
+            .grant_frame(
+                actor,
+                tick + 1,
+                credit,
+                Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(quiescent(&fleet), u64::from(credit));
+        fleet.detach_for_checkpoint(actor, tick + 1).unwrap();
+        wait_lifecycle(&fleet, actor);
+        let FleetDetachResult::Detached { computer, timers } =
+            fleet.try_detached(actor).unwrap().result
+        else {
+            panic!("detach refused")
+        };
+        assert!(timers.is_empty());
+        saved = snapshot(&computer);
+        assert_eq!(
+            reference
+                .advance_with_retirement_count(64, 64, 64, credit)
+                .unwrap(),
+            (ComputerAdvanceOutcome::SliceExhausted, u64::from(credit))
+        );
+        assert_eq!(saved, snapshot(&reference), "credit {credit}");
+    }
+    reference
+        .submit_terminal_key(TerminalKeyEvent::new(
+            TerminalKey::C,
+            TerminalKeyAction::Press,
+            TerminalModifiers::new(TerminalModifiers::CONTROL).unwrap(),
+        ))
+        .unwrap();
+    let actor = fleet
+        .attach(Box::new(restore(&snapshot(&reference))))
+        .unwrap_or_else(|(e, _)| panic!("attach: {e:?}"));
+    fleet
+        .grant_frame(actor, tick + 2, 0, Duration::ZERO, Instant::now())
+        .unwrap();
+    assert!(matches!(
+        next(&fleet),
+        FleetEvent::Boundary {
+            outcome: ComputerAdvanceOutcome::ProcessExited(1),
+            ..
+        }
+    ));
+    assert_eq!(quiescent(&fleet), 0);
+    fleet.detach_for_checkpoint(actor, tick + 2).unwrap();
+    wait_lifecycle(&fleet, actor);
+    let FleetDetachResult::Detached { computer, .. } = fleet.try_detached(actor).unwrap().result
+    else {
+        panic!("detach refused")
+    };
+    assert_eq!(
+        reference.advance(0, 0, 0).unwrap(),
+        ComputerAdvanceOutcome::ProcessExited(1)
+    );
+    assert_eq!(snapshot(&computer), snapshot(&reference));
+    let mut resumed = restore(&snapshot(&computer));
+    assert_eq!(
+        resumed.advance(64, 64, 64).unwrap(),
+        ComputerAdvanceOutcome::Halted(Some(ComputerValue::I32(130)))
+    );
+}

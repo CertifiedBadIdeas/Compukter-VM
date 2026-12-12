@@ -1297,14 +1297,11 @@ impl ComputerMachine {
         Ok((outcome, u64::from(retired).min(u64::MAX - total)))
     }
 
-    fn advance_with_retirement_count_inner(
+    /// One control turn retires at most one existing child. It never advances
+    /// the parent or issues Guest work, even if the target has disappeared.
+    pub(crate) fn advance_termination(
         &mut self,
-        guest_budget: u32,
-        maintenance_budget: u32,
-        host_request_budget: u32,
-        retirement_limit: u32,
-        retired: &mut u32,
-    ) -> Result<ComputerAdvanceOutcome, ComputerError> {
+    ) -> Result<Option<ComputerAdvanceOutcome>, ComputerError> {
         if let Some(scope) = self.pending_termination {
             if let Some(index) = self
                 .sessions
@@ -1325,9 +1322,23 @@ impl ComputerMachine {
                     // Resume below its visible output before the parent shell resumes.
                     self.terminal.resume_console_output();
                 }
-                return Ok(outcome);
+                return Ok(Some(outcome));
             }
             self.pending_termination = None;
+        }
+        Ok(None)
+    }
+
+    fn advance_with_retirement_count_inner(
+        &mut self,
+        guest_budget: u32,
+        maintenance_budget: u32,
+        host_request_budget: u32,
+        retirement_limit: u32,
+        retired: &mut u32,
+    ) -> Result<ComputerAdvanceOutcome, ComputerError> {
+        if let Some(outcome) = self.advance_termination()? {
+            return Ok(outcome);
         }
         if self.active_frame().pending_stdio_read.is_some()
             && self.advance_pending_stdio()? != ComputerAdvanceOutcome::WaitingForTerminalEvent

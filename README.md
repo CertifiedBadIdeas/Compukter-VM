@@ -288,7 +288,11 @@ C ABI 26 encodes tag 15 followed by old/new little-endian u64 scopes. ABI 2's th
 admitted. Boot can replace itself with a shell instead of retaining a suspended boot heap.
 
 Computer terminal input reserves Ctrl+C (key 67, CONTROL) to forcibly terminate the foreground command tree.
-Termination runs at the next advance, emits ordered ProcessExited events and returns status 130 to its parent.
+The fleet handles an accepted interrupt at a turn boundary, even when instruction credit,
+advance count, worker time or frame authorization has expired. Each control turn closes one
+child and emits its ordered ProcessExited event. The parent receives status 130 and needs
+ordinary credit to run. Output backpressure and stop or detach fences still apply. A
+checkpoint retains any pending termination scope. Restoration grants no execution credit.
 An idle shell receives Ctrl+C to cancel its input; the shell/root remains live; repeat events do not terminate another command. Existing terminal-key
 FFI/JNI calls and C ABI layouts are unchanged.
 
