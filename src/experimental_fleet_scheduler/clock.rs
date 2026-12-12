@@ -60,6 +60,7 @@ impl Roster {
 /// lane roster, so advancing a stable fleet does not allocate per computer.
 pub(super) struct LaneClock {
     members: Arc<[LaneMember]>,
+    first: usize,
     cursor: usize,
     deferred: Vec<LaneMember>,
     cancelled: HashSet<u64>,
@@ -103,6 +104,12 @@ impl Allocation {
 }
 
 impl LaneClock {
+    // The logical offset counts visited entries, independent of the physical start
+    // of this turn. Cancellation and dispatch must see the same unvisited suffix.
+    fn member_at(&self, offset: usize) -> LaneMember {
+        self.members[(self.first + offset) % self.members.len()]
+    }
+
     pub(super) fn cancel(&mut self, machine: u64) {
         if let Some(position) = self
             .deferred
@@ -110,8 +117,8 @@ impl LaneClock {
             .position(|e| e.member.machine == machine)
         {
             self.receipts -= usize::from(self.deferred.remove(position).member.receipt);
-        } else if let Some(entry) = self.members[self.cursor..]
-            .iter()
+        } else if let Some(entry) = (self.cursor..self.members.len())
+            .map(|offset| self.member_at(offset))
             .find(|e| e.member.machine == machine)
         {
             if self.cancelled.insert(machine) {
@@ -126,7 +133,8 @@ impl LaneClock {
 
     pub(super) fn next(&mut self, blocked: impl Fn(ClockMember) -> bool) -> Option<QueuedCommand> {
         let entry = loop {
-            if let Some(entry) = self.members.get(self.cursor).copied() {
+            if self.cursor < self.members.len() {
+                let entry = self.member_at(self.cursor);
                 self.cursor += 1;
                 if self.cancelled.remove(&entry.member.machine) {
                     continue;
@@ -245,7 +253,14 @@ impl FleetScheduler {
             if !members.is_empty() {
                 wake |= 1u64 << index;
             }
+            // Rotate by accepted publications, even if game ticks skip or a roster
+            // is resubmitted. A slow worker may only get through its first slice.
+            let first = mailbox
+                .clock
+                .as_ref()
+                .map_or(0, |old| (old.first + 1) % members.len().max(1));
             mailbox.clock = Some(LaneClock {
+                first,
                 members: Arc::clone(members),
                 cursor: 0,
                 deferred: Vec::new(),
@@ -276,6 +291,43 @@ impl FleetScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_after_rotation_only_releases_outstanding_receipts() {
+        let members = [0, 1, 2].map(|rank| LaneMember {
+            rank,
+            member: ClockMember {
+                machine: rank.into(),
+                demand: true,
+                receipt: true,
+                gated: false,
+            },
+        });
+        let mut clock = LaneClock {
+            members: Arc::from(members),
+            first: 2,
+            cursor: 0,
+            deferred: Vec::new(),
+            cancelled: HashSet::new(),
+            receipts: 3,
+            unissued: 3,
+            prefix: 0,
+            tick: 2,
+            time: Duration::from_secs(1),
+            deadline: Instant::now(),
+            allocation: Allocation::new(2, 3, 1, 3),
+        };
+        assert_eq!(clock.next(|_| false).unwrap().command.machine(), 2);
+        clock.cancel(2);
+        assert_eq!(clock.receipts, 2);
+        clock.cancel(0);
+        clock.cancel(0);
+        assert_eq!(clock.receipts, 1);
+        assert_eq!(clock.next(|_| false).unwrap().command.machine(), 1);
+        assert!(clock.next(|_| false).is_none());
+        assert_eq!(clock.receipts, 0);
+    }
+
     #[test]
     fn large_caps_rotate_exactly_at_the_signed_transport_limits() {
         let cap = i32::MAX as u32;

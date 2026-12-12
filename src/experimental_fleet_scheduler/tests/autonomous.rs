@@ -560,9 +560,8 @@ fn stable_compute_roster_does_not_emit_a_receipt_on_each_tick() {
     assert!(matches!(next(&fleet), FleetEvent::ResourceSnapshot { .. }));
 }
 
-#[test]
-fn gated_clock_member_waits_for_ordered_input_while_another_computer_runs() {
-    let machines = (0..2)
+fn busy_lane(count: u64) -> FleetScheduler {
+    let machines = (0..count)
         .map(|id| {
             (
                 id,
@@ -578,13 +577,51 @@ fn gated_clock_member_waits_for_ordered_input_while_another_computer_runs() {
         .collect();
     let mut cfg = config();
     cfg.workers = 1;
-    let fleet = FleetScheduler::new_with_autonomous_frames(
-        machines,
-        cfg,
-        vec![],
-        FleetMemoryLimits::default(),
-    )
-    .unwrap();
+    FleetScheduler::new_with_autonomous_frames(machines, cfg, vec![], FleetMemoryLimits::default())
+        .unwrap()
+}
+
+#[test]
+fn one_slice_worker_rotates_even_when_world_ticks_skip_a_whole_roster() {
+    let fleet = busy_lane(4);
+    let members = [0, 1, 2, 3].map(|machine| ClockMember {
+        machine,
+        demand: true,
+        receipt: true,
+        gated: false,
+    });
+    let mut totals = [0; 4];
+    for round in 1..=8 {
+        fleet
+            .publish_tick(
+                round * 4,
+                1,
+                4,
+                Duration::from_nanos(1),
+                Instant::now() + Duration::from_secs(5),
+                (round == 1).then_some(&members),
+            )
+            .unwrap();
+        for _ in &members {
+            let FleetEvent::Quiescent {
+                machine,
+                retired,
+                tick,
+                ..
+            } = next(&fleet)
+            else {
+                panic!("expected a frame receipt");
+            };
+            assert_eq!(tick, round * 4);
+            totals[machine as usize] += retired;
+        }
+    }
+    assert_eq!(totals, [2; 4]);
+}
+
+#[test]
+fn gated_clock_member_waits_for_ordered_input_while_another_computer_runs() {
+    let fleet = busy_lane(2);
     let member = |machine, gated| ClockMember {
         machine,
         gated,
