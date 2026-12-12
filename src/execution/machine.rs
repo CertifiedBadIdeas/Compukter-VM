@@ -323,6 +323,11 @@ impl Machine {
     pub(super) fn jit_call_report(&self) -> String {
         super::jit::calls::report(&self.image)
     }
+    #[cfg(all(feature = "baseline-jit", feature = "guest-benchmark"))]
+    pub(super) fn precompile(&mut self) {
+        super::jit::precompile(&self.image);
+    }
+
     #[cfg(feature = "baseline-jit")]
     pub(super) fn jit_statistics(&self) -> super::jit::Statistics {
         super::jit::statistics(self.image.code())

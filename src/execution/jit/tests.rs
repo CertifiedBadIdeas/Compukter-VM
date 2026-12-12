@@ -1,6 +1,7 @@
 use super::*;
 use crate::execution::{
     checkpoint::{Reader, Writer},
+    error::Outcome,
     fixtures,
     frame::FrameReservation,
     image::ExecutionImage,
@@ -521,4 +522,43 @@ fn capped_region_tails_match_machine_checkpoints_across_short_slices_and_restore
         }
     }
     assert!(statistics(image.code()).hits > 0);
+}
+
+#[test]
+fn eager_regions_resume_across_tier_changes_and_never_compile_during_execution() {
+    let image =
+        ExecutionImage::admit(fixtures::jit_numeric_loop_artifact(), fixtures::profile()).unwrap();
+    precompile(&image);
+    let initial = statistics(image.code());
+    assert!(initial.regions > 0);
+    assert_eq!((initial.pending, initial.failures), (0, 0));
+    let mut reference = Machine::new_untraced(image.clone()).unwrap();
+    reference.start(&[]).unwrap();
+    let mut bytes = checkpoint(&reference);
+    for (i, limit) in [0, 1, 7, 8, 15, 32, 63, 128]
+        .into_iter()
+        .cycle()
+        .take(128)
+        .enumerate()
+    {
+        let mut reader = Reader::new(&bytes, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+        let mut resumed = Machine::read_checkpoint_state(image.clone(), &mut reader).unwrap();
+        reader.finish().unwrap();
+        assert!(!resumed.jit_enabled);
+        if i % 3 != 0 {
+            precompile(&image);
+            resumed.jit_enabled = true;
+        }
+        let expected = reference.run_slice_with_retirement_limit(128, 8, limit);
+        let actual = resumed.run_slice_with_retirement_limit(128, 8, limit);
+        assert!(matches!(expected, Ok(Outcome::SliceExhausted)));
+        assert!(matches!(actual, Ok(Outcome::SliceExhausted)));
+        bytes = checkpoint(&resumed);
+        assert_eq!(bytes, checkpoint(&reference), "step={i} credit={limit}");
+    }
+    let final_stats = statistics(image.code());
+    assert!(final_stats.hits > initial.hits);
+    assert_eq!(final_stats.compiled, initial.compiled);
+    assert_eq!(final_stats.compile_ns, initial.compile_ns);
+    assert_eq!((final_stats.pending, final_stats.failures), (0, 0));
 }

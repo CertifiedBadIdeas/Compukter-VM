@@ -234,10 +234,7 @@ fn compiler() -> Option<&'static SyncSender<Job>> {
                         #[cfg(feature = "jit-admission-diagnostics")]
                         let cpu_start = admission::cpu_ns();
                         let start = std::time::Instant::now();
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            lower::compile(job.plan, job.reservation)
-                        }))
-                        .unwrap_or_else(|_| Err("compiler panicked".into()));
+                        let result = compile_guarded(job.plan, job.reservation);
                         #[cfg(feature = "jit-admission-diagnostics")]
                         let cpu_elapsed = admission::cpu_ns().saturating_sub(cpu_start);
                         // Do not pin an otherwise dead program during compilation.
@@ -291,6 +288,63 @@ fn compiler() -> Option<&'static SyncSender<Job>> {
                 .map(|_| sender)
         })
         .as_ref()
+}
+
+/// Experimental eager preparation for an isolated benchmark process. Build
+/// before publishing the shared table. Empty and denied slots stay interpreted
+/// for the entire run, so no compilation can leak into timed Guest execution.
+#[cfg(any(test, feature = "guest-benchmark"))]
+pub(super) fn precompile(image: &super::image::ExecutionImage) {
+    image.code().jit.get_or_init(|| {
+        let owner = Arc::new(JitState::default());
+        let start = std::time::Instant::now();
+        for slot in &owner.slots {
+            slot.progress.store(FINISHED, Ordering::Relaxed);
+        }
+        // Bound planning work even for large programs with no supported code.
+        for index in 0..SLOTS {
+            let Some(block) = image.block(index) else {
+                break;
+            };
+            let key = block.code_start;
+            let slot = &owner.slots[slot_index(key)];
+            if slot.native.get().is_some() {
+                continue;
+            }
+            let Ok(reservation) = Reservation::try_acquire(owner.budget.clone()) else {
+                break;
+            };
+            let Some(plan) = lower::Plan::region(image, index)
+                .or_else(|| lower::Plan::read(image.code(), key, block.instruction_count))
+            else {
+                continue;
+            };
+            match compile_guarded(plan, reservation) {
+                Ok(run) => {
+                    slot.key.store(key, Ordering::Relaxed);
+                    slot.native.set(Arc::new(run)).unwrap();
+                }
+                Err(_) => {
+                    owner.failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        owner.compile_ns.store(
+            start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        owner
+    });
+}
+
+fn compile_guarded(
+    plan: lower::Plan,
+    reservation: Reservation,
+) -> Result<lower::CompiledRun, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lower::compile(plan, reservation)
+    }))
+    .unwrap_or_else(|_| Err("compiler panicked".into()))
 }
 
 fn slot_index(key: usize) -> usize {

@@ -116,6 +116,12 @@ impl Session {
     pub(crate) fn jit_call_report(&self) -> String {
         self.machine.jit_call_report()
     }
+    #[cfg(all(feature = "baseline-jit", feature = "guest-benchmark"))]
+    pub(crate) fn precompile(&mut self) {
+        self.machine.precompile();
+        self.enable_jit();
+    }
+
     #[cfg(feature = "baseline-jit")]
     pub(crate) fn jit_statistics(&self) -> super::jit::Statistics {
         self.machine.jit_statistics()

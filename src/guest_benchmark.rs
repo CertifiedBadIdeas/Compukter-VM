@@ -75,6 +75,8 @@ const SLICE: u32 = 4096;
 #[path = "guest_benchmark/profile.rs"]
 mod profile;
 #[cfg(feature = "baseline-jit")]
+static AOT_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "baseline-jit")]
 static JIT_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,7 +224,9 @@ fn admit(case: &Case, heap: u32, traced: bool) -> Session {
     #[cfg(feature = "baseline-jit")]
     let mut session = session;
     #[cfg(feature = "baseline-jit")]
-    if JIT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+    if !traced && AOT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        session.precompile();
+    } else if JIT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         session.enable_jit();
     }
     session
@@ -370,6 +374,11 @@ fn main() {
         "jit-traced" => {
             JIT_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
             true
+        }
+        #[cfg(feature = "baseline-jit")]
+        "aot-untraced" => {
+            AOT_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+            false
         }
         #[cfg(feature = "baseline-jit")]
         "jit-untraced" => {
