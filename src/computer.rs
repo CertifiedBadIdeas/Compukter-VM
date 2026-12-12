@@ -1273,6 +1273,23 @@ impl ComputerMachine {
         }
     }
 
+    // A turn may start or retire a child. Include retired scopes and the suspended
+    // stack in the same total, so a scope change cannot refund or double charge work.
+    #[cfg(feature = "experimental-fleet-scheduler")]
+    pub(crate) fn guest_fuel(&self) -> u128 {
+        let retired = &self.retired_execution;
+        let base = u128::from(retired.fixed_guest_units) + u128::from(retired.dynamic_guest_units);
+        self.sessions.iter().fold(base, |total, frame| {
+            let cost = frame.session.accounting();
+            total + u128::from(cost.fixed_guest_units) + u128::from(cost.dynamic_guest_units)
+        })
+    }
+
+    #[cfg(feature = "experimental-fleet-scheduler")]
+    pub(crate) fn minimum_guest_budget(&self) -> u32 {
+        self.active_frame().session.minimum_guest_budget()
+    }
+
     /// Advances the computer and returns the retired instruction count for this call.
     pub fn advance_with_retirement_count(
         &mut self,

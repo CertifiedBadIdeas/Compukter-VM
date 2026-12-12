@@ -555,6 +555,11 @@ impl Session {
         )
     }
 
+    #[cfg(feature = "experimental-fleet-scheduler")]
+    pub(crate) fn minimum_guest_budget(&self) -> u32 {
+        self.machine.minimum_run_budget()
+    }
+
     fn guest_units(&self) -> u64 {
         self.machine
             .consumed_fixed_cost()

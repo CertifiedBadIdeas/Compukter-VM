@@ -909,3 +909,91 @@ fn hibernation_replays_varying_grants_and_pending_interrupt_without_replaying_cr
         ComputerAdvanceOutcome::Halted(Some(ComputerValue::I32(130)))
     );
 }
+
+#[test]
+fn metered_clock_caps_work_across_slices_and_discards_unused_credit() {
+    let fleet = busy_lane(1);
+    let members = [ClockMember {
+        machine: 0,
+        demand: true,
+        receipt: true,
+        gated: false,
+    }];
+    let time = Duration::from_secs(3);
+    for (tick, cap, expected) in [(1, 10, 10), (4, 500, 101), (5, 500, 101)] {
+        let limits = ClockLimits {
+            instructions: cap,
+            capacity: 500,
+            fuel: Some(101),
+        };
+        let deadline = Instant::now() + time;
+        fleet
+            .publish_metered_tick(
+                tick,
+                limits,
+                time,
+                deadline,
+                (tick == 1).then_some(&members),
+            )
+            .unwrap();
+        assert_eq!(
+            fleet.publish_metered_tick(tick, limits, time, deadline, None),
+            Err(SubmitError::InvalidInput)
+        );
+        let event = next(&fleet);
+        let FleetEvent::Quiescent { retired, .. } = event else {
+            panic!("missing receipt {event:?}")
+        };
+        assert_eq!(retired, expected);
+    }
+    assert_eq!(fleet.fuel_usage(), [212, 2]);
+}
+
+#[test]
+fn metered_clock_charges_dynamic_array_work_without_retirement() {
+    let machine = ComputerMachine::start(
+        crate::execution::fixtures::array_allocation_artifact(32768),
+        profile(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let fleet = FleetScheduler::new_with_autonomous_frames(
+        vec![(0, machine)],
+        config(),
+        vec![],
+        FleetMemoryLimits::default(),
+    )
+    .unwrap();
+    let members = [ClockMember {
+        machine: 0,
+        demand: true,
+        receipt: true,
+        gated: false,
+    }];
+    let time = Duration::from_secs(3);
+    for tick in 1..=2 {
+        let limits = ClockLimits {
+            instructions: 500,
+            capacity: 500,
+            fuel: Some(100),
+        };
+        fleet
+            .publish_metered_tick(
+                tick,
+                limits,
+                time,
+                Instant::now() + time,
+                (tick == 1).then_some(&members),
+            )
+            .unwrap();
+        let event = next(&fleet);
+        let FleetEvent::Quiescent { retired, .. } = event else {
+            panic!("missing receipt {event:?}")
+        };
+        if tick == 2 {
+            assert_eq!(retired, 0);
+        }
+        assert_eq!(fleet.fuel_usage(), [100 * tick, tick]);
+    }
+}

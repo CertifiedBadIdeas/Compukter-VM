@@ -16,6 +16,14 @@ pub struct ClockMember {
     pub gated: bool,
 }
 
+/// Independent instruction and optional Guest cost limits for a fleet tick.
+#[derive(Clone, Copy)]
+pub struct ClockLimits {
+    pub instructions: u32,
+    pub capacity: u64,
+    pub fuel: Option<u32>,
+}
+
 #[derive(Clone, Copy)]
 struct LaneMember {
     member: ClockMember,
@@ -72,6 +80,7 @@ pub(super) struct LaneClock {
     pub(super) time: Duration,
     deadline: Instant,
     allocation: Allocation,
+    fuel: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +171,7 @@ impl LaneClock {
                 deadline: Some(self.deadline),
                 frame: Some(FrameGrant {
                     execution_time: self.time,
+                    fuel: self.fuel,
                     quiet: !entry.member.receipt,
                 }),
             },
@@ -208,7 +218,36 @@ impl FleetScheduler {
         deadline: Instant,
         members: Option<&[ClockMember]>,
     ) -> Result<(), SubmitError> {
-        if self.policy != ExecutionPolicy::AutonomousFrames || cap == 0 {
+        self.publish_metered_tick(
+            tick,
+            ClockLimits {
+                instructions: cap,
+                capacity,
+                fuel: None,
+            },
+            time,
+            deadline,
+            members,
+        )
+    }
+
+    pub fn publish_metered_tick(
+        &self,
+        tick: u64,
+        limits: ClockLimits,
+        time: Duration,
+        deadline: Instant,
+        members: Option<&[ClockMember]>,
+    ) -> Result<(), SubmitError> {
+        let ClockLimits {
+            instructions: cap,
+            capacity,
+            fuel,
+        } = limits;
+        if self.policy != ExecutionPolicy::AutonomousFrames
+            || cap == 0
+            || fuel.is_some_and(|units| units < self.slice_budget)
+        {
             return Err(SubmitError::InvalidInput);
         }
         let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
@@ -275,6 +314,7 @@ impl FleetScheduler {
                 time,
                 deadline,
                 allocation,
+                fuel,
             });
         }
         drop(lanes);
@@ -315,6 +355,7 @@ mod tests {
             tick: 2,
             time: Duration::from_secs(1),
             deadline: Instant::now(),
+            fuel: None,
             allocation: Allocation::new(2, 3, 1, 3),
         };
         assert_eq!(clock.next(|_| false).unwrap().command.machine(), 2);

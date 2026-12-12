@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod clock;
-pub use clock::ClockMember;
+pub use clock::{ClockLimits, ClockMember};
 mod frame_budget;
 use frame_budget::WorkerFrameBudget;
 
@@ -92,6 +92,7 @@ impl From<bool> for ExecutionPolicy {
 
 #[derive(Clone, Copy, Debug)]
 struct FrameGrant {
+    fuel: Option<u32>,
     quiet: bool,
     execution_time: Duration,
 }
@@ -409,6 +410,7 @@ impl ScalarCommand {
                 deadline: Some(authorized_until),
                 frame: Some(FrameGrant {
                     execution_time,
+                    fuel: None,
                     quiet: false,
                 }),
             },
@@ -468,6 +470,8 @@ impl FleetEvent {
 
 #[derive(Default)]
 struct Metrics {
+    fuel: AtomicU64,
+    fuel_exhaustions: AtomicU64,
     unused: AtomicU64,
     time_exhaustions: AtomicU64,
     advances: AtomicU64,
@@ -783,6 +787,7 @@ struct Actor {
     tick: u64,
     tick_initialized: bool,
     remaining: u32,
+    fuel_left: Option<u32>,
     tick_retired: u64,
     execution_nanos: u64,
     request_budget_exhausted: bool,
@@ -852,6 +857,7 @@ impl Actor {
             tick: 0,
             tick_initialized: false,
             remaining: 0,
+            fuel_left: None,
             tick_retired: 0,
             execution_nanos: 0,
             request_budget_exhausted: false,
@@ -942,6 +948,7 @@ struct EventSender {
 }
 
 pub struct FleetScheduler {
+    slice_budget: u32,
     policy: ExecutionPolicy,
     lanes: Vec<Arc<Mutex<LaneMailbox>>>,
     owners: Mutex<Owners>,
@@ -1146,6 +1153,7 @@ impl FleetScheduler {
         };
         let next_lane = owners.len() % config.workers;
         Ok(Self {
+            slice_budget: config.guest_budget,
             policy,
             lanes,
             owners: Mutex::new(Owners {
@@ -1268,6 +1276,7 @@ impl FleetScheduler {
                 deadline: Some(authorized_until),
                 frame: Some(FrameGrant {
                     execution_time,
+                    fuel: None,
                     quiet: false,
                 }),
             },
@@ -1955,6 +1964,13 @@ impl FleetScheduler {
         Arc::clone(&self.event_signal)
     }
 
+    pub fn fuel_usage(&self) -> [u64; 2] {
+        [
+            self.metrics.fuel.load(Ordering::Relaxed),
+            self.metrics.fuel_exhaustions.load(Ordering::Relaxed),
+        ]
+    }
+
     pub fn clock_usage(&self) -> [u64; 3] {
         [
             self.metrics.retired.load(Ordering::Relaxed),
@@ -2500,6 +2516,7 @@ fn run_worker(
                         actor.tick_initialized = true;
                         actor.tick = tick;
                         actor.remaining = retirements;
+                        actor.fuel_left = frame.and_then(|grant| grant.fuel);
                         actor.tick_retired = 0;
                         actor.execution_nanos = 0;
                         actor.request_budget_exhausted = false;
@@ -3032,6 +3049,10 @@ fn run_worker(
         };
         let slice_started = (policy == ExecutionPolicy::AutonomousFrames).then(Instant::now);
         let work_before = actor.machine.execution_work();
+        let fuel_before = actor
+            .fuel_left
+            .filter(|_| !interrupt)
+            .map(|_| actor.machine.guest_fuel());
         let advanced = if interrupt {
             // Checked independently of Guest grants. Even a stale interrupt
             // must never fall through into the interpreter without credit.
@@ -3045,7 +3066,9 @@ fn run_worker(
                 Ok((ComputerAdvanceOutcome::CompilationRequested(request), 0))
             } else {
                 actor.machine.advance_with_retirement_count(
-                    config.guest_budget,
+                    actor
+                        .fuel_left
+                        .map_or(config.guest_budget, |left| left.min(config.guest_budget)),
                     config.maintenance_budget,
                     actor
                         .requests_left
@@ -3092,6 +3115,20 @@ fn run_worker(
         issued_unused = issued_unused.saturating_sub(retired);
         actor.tick_retired += retired;
         actor.remaining = actor.remaining.saturating_sub(retired as u32);
+        if let (Some(before), Some(left)) = (fuel_before, &mut actor.fuel_left) {
+            let consumed = actor.machine.guest_fuel().saturating_sub(before);
+            let charged = u32::try_from(consumed).unwrap_or(u32::MAX);
+            metrics
+                .fuel
+                .fetch_add(u64::from(charged), Ordering::Relaxed);
+            *left = left.saturating_sub(charged);
+            // A new block must have enough fuel for its verified minimum slice.
+            // Leave resumable work intact for the next game tick.
+            if *left == 0 || *left < actor.machine.minimum_guest_budget() {
+                actor.remaining = 0;
+                metrics.fuel_exhaustions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if !matches!(outcome, ComputerAdvanceOutcome::SliceExhausted) {
             actor.last_quiet_state = None;
         }
@@ -6728,6 +6765,7 @@ mod tests {
             });
             let command_memory = Arc::clone(&mailbox.lock().unwrap().memory);
             let fleet = FleetScheduler {
+                slice_budget: config().guest_budget,
                 policy: ExecutionPolicy::CoordinatedTurns,
                 lanes: vec![mailbox],
                 owners: Mutex::new(Owners {
