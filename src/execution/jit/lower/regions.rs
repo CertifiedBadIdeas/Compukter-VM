@@ -413,6 +413,7 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
         types::I64,
         std::mem::offset_of!(RunState, headroom) as u32,
     );
+    let safe_limit = b.ins().umin(limit, headroom);
     let initial = [
         std::mem::offset_of!(RunState, attempts),
         std::mem::offset_of!(RunState, remaining),
@@ -479,16 +480,9 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
         if block_budget {
             // attempts never exceeds either bound: entry starts at zero and
             // each preceding block proved its complete segment fits.
-            let attempts_left = b.ins().isub(limit, exit.counts[0]);
-            let headroom_left = b.ins().isub(headroom, exit.counts[0]);
+            let left = b.ins().isub(safe_limit, exit.counts[0]);
             let length = (region.end - region.start) as i64;
-            let short_attempts = b
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedLessThan, attempts_left, length);
-            let short_headroom = b
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedLessThan, headroom_left, length);
-            let short = b.ins().bor(short_attempts, short_headroom);
+            let short = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, left, length);
             exit.check(b, short, 7);
         }
         let mut terminated = false;
