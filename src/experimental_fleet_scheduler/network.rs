@@ -13,6 +13,8 @@ use super::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 type Key = (u32, u64);
+// Fleet IDs fit a positive JVM Long. The high bit selects the second physical interface.
+const SECONDARY: u64 = 1 << 63;
 const HEADER: usize = 10;
 const MAX_PACKET: usize = 4096;
 const DEPTH: usize = 16;
@@ -27,6 +29,8 @@ pub struct NetworkPort {
     pub address: u64,
     pub delay: u32,
     pub directional: bool,
+    /// Zero for a plain bus, 1..=6 for the ingress face of a learning switch.
+    pub branch: u8,
 }
 
 #[derive(Default)]
@@ -40,6 +44,8 @@ struct Segment {
     delay: u32,
     directional: bool,
     members: BTreeMap<u64, u64>,
+    switched: bool,
+    learned: HashMap<u64, (u8, u64)>,
 }
 #[derive(Default)]
 struct Topology {
@@ -49,7 +55,7 @@ struct Topology {
 }
 impl Topology {
     fn build(input: NetworkTopology) -> Result<Self, SubmitError> {
-        if input.ports.len() > 4096 || input.links.len() > 65536 {
+        if input.ports.len() > 8192 || input.links.len() > 65536 {
             return Err(SubmitError::InvalidInput);
         }
         let mut next = Self::default();
@@ -58,10 +64,15 @@ impl Topology {
                 delay: p.delay,
                 directional: p.directional,
                 members: BTreeMap::new(),
+                switched: p.branch != 0,
+                learned: HashMap::new(),
             });
             if !(1..=65535).contains(&p.delay)
                 || group.delay != p.delay
                 || group.directional != p.directional
+                || p.branch > 6
+                || (p.directional && p.branch != 0)
+                || group.switched != (p.branch != 0)
                 || group.members.len() >= 1024
                 || group.members.insert(p.address, p.machine).is_some()
                 || next.ports.insert(p.machine, p).is_some()
@@ -97,6 +108,7 @@ struct Flight {
 struct Send {
     key: Key,
     targets: Vec<u64>,
+    destination: Option<u64>,
     count: usize,
     data: Box<[u8]>,
 }
@@ -114,6 +126,8 @@ pub(super) struct Network {
     endpoints: HashMap<u64, Endpoint>,
     tx: BTreeMap<u64, Send>,
     waiting: usize,
+    deadlines: BTreeMap<u64, u64>,
+    monitors: BTreeMap<u64, Key>,
     flights: BTreeMap<u64, Vec<Flight>>,
     ready: VecDeque<(u64, Key, ReplyValue)>,
     tick: u64,
@@ -162,9 +176,29 @@ impl Network {
             self.opted.insert(id);
             self.endpoints.entry(id).or_default();
         }
+        let mut next = next;
+        for (segment, group) in &mut next.segments {
+            if let Some(old) = self.topology.segments.get_mut(segment) {
+                if group.switched
+                    && group.members == old.members
+                    && group
+                        .members
+                        .values()
+                        .all(|id| self.topology.ports.get(id) == next.ports.get(id))
+                {
+                    group.learned = std::mem::take(&mut old.learned);
+                }
+            }
+        }
         self.topology = next;
     }
     fn disconnect(&mut self, id: u64) {
+        self.deadlines.remove(&id);
+        if let Some(key) = self.monitors.remove(&id) {
+            self.waiting -= 1;
+            self.ready
+                .push_back((id, key, failure("Detached frame port")));
+        }
         if let Some(endpoint) = self.endpoints.remove(&id) {
             if let Some(key) = endpoint.receive {
                 self.waiting -= 1;
@@ -204,10 +238,15 @@ impl Network {
         });
     }
     pub(super) fn remove(&mut self, id: u64) {
+        self.remove_port(id);
+        self.remove_port(id | SECONDARY);
+    }
+    fn remove_port(&mut self, id: u64) {
         if self.opted.remove(&id) {
             if let Some(port) = self.topology.ports.remove(&id) {
                 let group = self.topology.segments.get_mut(&port.segment).unwrap();
                 group.members.remove(&port.address);
+                group.learned.remove(&port.address);
                 if group.members.is_empty() {
                     self.topology.segments.remove(&port.segment);
                 }
@@ -221,12 +260,22 @@ impl Network {
         }
     }
     pub(super) fn cancel(&mut self, id: u64, key: Key) {
+        self.cancel_port(id, key);
+        self.cancel_port(id | SECONDARY, key);
+    }
+    fn cancel_port(&mut self, id: u64, key: Key) {
+        if self.monitors.get(&id) == Some(&key) {
+            self.monitors.remove(&id);
+            self.deadlines.remove(&id);
+            self.waiting -= 1;
+        }
         if self.tx.get(&id).is_some_and(|s| s.key == key) {
             self.tx.remove(&id);
         }
         if let Some(endpoint) = self.endpoints.get_mut(&id) {
             if endpoint.receive == Some(key) {
                 endpoint.receive = None;
+                self.deadlines.remove(&id);
                 self.waiting -= 1;
             }
         }
@@ -240,11 +289,36 @@ impl Network {
         self.calls += 1;
         let key = (r.task_id, r.id);
         let invalid = || Some(failure("Invalid frame request"));
+        let (index, timeout, monitor) = match (r.operation, r.arguments.as_ref()) {
+            (
+                4,
+                [ComputerValue::I32(index), ComputerValue::I32(timeout), ComputerValue::Bool(monitor)],
+            ) if (0..=65535).contains(timeout) => (*index, *timeout, *monitor),
+            (5 | 7, [ComputerValue::I32(index)]) => (*index, 0, false),
+            (6, []) => return Some(ReplyValue::I64(self.tick as i64)),
+            (8, [ComputerValue::I32(index), ComputerValue::ByteArray(_)]) => (*index, 0, false),
+            (0..=3, _) => (0, 0, false),
+            _ => return invalid(),
+        };
+        let id = match index {
+            0 => id,
+            1 => id | SECONDARY,
+            _ => return invalid(),
+        };
         let port = self.topology.ports.get(&id);
         let connected = port.is_some_and(|p| self.topology.segments[&p.segment].members.len() >= 2);
         match (r.operation, r.arguments.as_ref()) {
             (0, []) => return Some(ReplyValue::Bool(connected)),
-            (3, []) => {
+            (7, _) => {
+                return Some(ReplyValue::I64(port.map_or(0, |p| {
+                    if connected {
+                        p.segment as i64
+                    } else {
+                        0
+                    }
+                })))
+            }
+            (3, []) | (5, _) => {
                 return Some(port.map_or_else(
                     || failure("Detached frame port"),
                     |p| ReplyValue::I64(p.address as i64),
@@ -257,7 +331,7 @@ impl Network {
             return Some(failure("Detached frame port"));
         };
         match (r.operation, r.arguments.as_ref()) {
-            (1, [ComputerValue::ByteArray(b)]) => {
+            (1, [ComputerValue::ByteArray(b)]) | (8, [_, ComputerValue::ByteArray(b)]) => {
                 if self.tx.contains_key(&id) {
                     return Some(failure("Send already pending"));
                 }
@@ -293,20 +367,34 @@ impl Network {
                     Send {
                         key,
                         targets,
+                        destination: (b[0] == 1).then_some(address),
                         count,
                         data: b[HEADER..].into(),
                     },
                 );
                 None
             }
-            (2, []) => {
-                if endpoint.receive.is_some() {
+            (2, []) | (4, _) => {
+                if endpoint.receive.is_some() || self.monitors.contains_key(&id) {
                     return Some(failure("Receive already pending"));
                 }
-                if !endpoint.inbox.is_empty() {
+                if monitor && self.topology.ports[&id].directional {
+                    return invalid();
+                }
+                if !monitor && !endpoint.inbox.is_empty() {
                     return Some(self.read(id));
                 }
-                endpoint.receive = Some(key);
+                if r.operation == 4 {
+                    if timeout == 0 {
+                        return Some(ReplyValue::Bytes(Box::default()));
+                    }
+                    self.deadlines.insert(id, self.tick + timeout as u64);
+                }
+                if monitor {
+                    self.monitors.insert(id, key);
+                } else {
+                    endpoint.receive = Some(key);
+                }
                 self.waiting += 1;
                 None
             }
@@ -354,6 +442,52 @@ impl Network {
         }
     }
 
+    /// Capture one emission on the local cable. The address table is learned only
+    /// from sources. Neither topology membership nor a monitor teaches a switch.
+    fn transmit(&mut self, id: u64, port: NetworkPort, tx: &Send, admitted: &mut usize) {
+        let group = self.topology.segments.get_mut(&port.segment).unwrap();
+        let learned = if group.switched {
+            group.learned.insert(port.address, (port.branch, self.tick));
+            tx.destination
+                .and_then(|dst| group.learned.get(&dst))
+                .and_then(|&(branch, when)| (self.tick - when < 600).then_some(branch))
+        } else {
+            None
+        };
+        if self.monitors.is_empty() || port.directional {
+            return;
+        }
+        let mut heard = Vec::new();
+        for (&listener, &key) in &self.monitors {
+            if *admitted + tx.count > COPIES {
+                break;
+            }
+            let target = self.topology.ports[&listener];
+            if listener == id
+                || target.segment != port.segment
+                || (target.branch != port.branch && learned.is_some_and(|b| b != target.branch))
+            {
+                continue;
+            }
+            if tx.data.len() + 18 > MAX_PACKET {
+                continue;
+            }
+            let mut data = vec![if tx.destination.is_none() { 2 } else { 1 }, tx.count as u8];
+            data.extend_from_slice(&port.address.to_be_bytes());
+            data.extend_from_slice(&tx.destination.unwrap_or(0).to_be_bytes());
+            data.extend_from_slice(&tx.data);
+            self.ready
+                .push_back((listener, key, ReplyValue::Bytes(data.into())));
+            *admitted += tx.count;
+            heard.push(listener);
+        }
+        for listener in heard {
+            self.deadlines.remove(&listener);
+            self.monitors.remove(&listener);
+            self.waiting -= 1;
+        }
+    }
+
     fn advance(&mut self) {
         self.tick += 1;
         let mut receivers = Vec::new();
@@ -369,13 +503,13 @@ impl Network {
             .chain(self.tx.range(..self.first))
             .map(|(&id, _)| id)
             .collect();
-        let mut used = HashMap::<u64, (usize, usize)>::new();
+        let mut used = HashMap::<(u64, u8), (usize, usize)>::new();
         let mut admitted = 0;
         let mut next = None;
         for &id in &order {
             let port = self.topology.ports[&id];
             let tx = &self.tx[&id];
-            let usage = used.entry(port.segment).or_default();
+            let usage = used.entry((port.segment, port.branch)).or_default();
             if usage.0 + tx.count > 64 || usage.1 + tx.data.len() > 16384 {
                 next.get_or_insert(id);
                 continue;
@@ -398,6 +532,7 @@ impl Network {
             if tx.targets.is_empty() {
                 self.dropped += tx.count as u64;
             }
+            self.transmit(id, port, &tx, &mut admitted);
             let size = tx.data.len() / tx.count;
             for to in tx.targets {
                 if port.directional && !self.topology.links.contains(&(id, to)) {
@@ -433,11 +568,26 @@ impl Network {
             self.first = next.unwrap_or(first.wrapping_add(1));
         }
         for id in receivers {
+            self.deadlines.remove(&id);
             let key = self.endpoints.get_mut(&id).unwrap().receive.take().unwrap();
             self.waiting -= 1;
             let value = self.read(id);
             self.ready.push_back((id, key, value));
         }
+        self.deadlines.retain(|&id, until| {
+            if *until > self.tick {
+                return true;
+            }
+            let key = self
+                .monitors
+                .remove(&id)
+                .or_else(|| self.endpoints.get_mut(&id).unwrap().receive.take())
+                .unwrap();
+            self.waiting -= 1;
+            self.ready
+                .push_back((id, key, ReplyValue::Bytes(Box::default())));
+            false
+        });
     }
 }
 
@@ -461,11 +611,12 @@ impl FleetScheduler {
         let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
         let mut net = self.network.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(topology) = topology {
-            if topology
-                .ports
-                .keys()
-                .any(|id| !owners.lanes.contains_key(id) || owners.closing.contains_key(id))
-            {
+            if topology.ports.keys().any(|id| {
+                let owner = id & !SECONDARY;
+                !owners.lanes.contains_key(&owner)
+                    || owners.closing.contains_key(&owner)
+                    || !topology.ports.contains_key(&owner)
+            }) {
                 return Err(SubmitError::UnknownMachine);
             }
             net.replace(topology);
@@ -474,7 +625,8 @@ impl FleetScheduler {
         }
         let mut wake = HashSet::new();
         for _ in 0..net.ready.len() {
-            let (machine, (task, request), value) = net.ready.pop_front().unwrap();
+            let (endpoint, (task, request), value) = net.ready.pop_front().unwrap();
+            let machine = endpoint & !SECONDARY;
             let reply = Command::Reply {
                 machine,
                 task,
@@ -486,11 +638,11 @@ impl FleetScheduler {
                 Ok(lane) => {
                     wake.insert(lane);
                 }
-                Err(SubmitError::Full) => net.ready.push_back((machine, (task, request), value)),
+                Err(SubmitError::Full) => net.ready.push_back((endpoint, (task, request), value)),
                 // A rejected detach restores the actor. Keep its reply until the worker
                 // either removes it or the host consumes the rejection.
                 Err(SubmitError::UnknownMachine) if owners.closing.contains_key(&machine) => {
-                    net.ready.push_back((machine, (task, request), value))
+                    net.ready.push_back((endpoint, (task, request), value))
                 }
                 Err(SubmitError::UnknownMachine) => {}
                 Err(error) => return Err(error),
@@ -518,6 +670,7 @@ mod tests {
                     address: id,
                     segment: 1,
                     directional: links.is_some(),
+                    branch: 0,
                     delay,
                 })
                 .collect(),
@@ -534,7 +687,7 @@ mod tests {
             id: operation.into(),
             namespace: "compukters".into(),
             name: "network".into(),
-            abi_major: 2,
+            abi_major: 3,
             abi_minor: 0,
         }
     }
@@ -687,5 +840,107 @@ mod tests {
             assert!(matches!(net.read(2), ReplyValue::Bytes(b) if b[1]==1 && b[10..]==[n]));
         }
         assert!(net.endpoints[&3].inbox.is_empty());
+    }
+
+    fn wait(port: i32, timeout: i32, listen: bool) -> ComputerHostRequest {
+        call(
+            4,
+            vec![
+                ComputerValue::I32(port),
+                ComputerValue::I32(timeout),
+                ComputerValue::Bool(listen),
+            ],
+        )
+    }
+
+    #[test]
+    fn switch_floods_unknown_then_keeps_known_unicast_off_other_branches() {
+        let mut net = Network::default();
+        let ports = [1, 2, 3, 3]
+            .into_iter()
+            .enumerate()
+            .map(|(i, branch)| NetworkPort {
+                machine: i as u64 + 1,
+                address: i as u64 + 1,
+                segment: 1,
+                delay: 1,
+                branch,
+                directional: false,
+            })
+            .collect();
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports,
+                links: vec![],
+            })
+            .unwrap(),
+        );
+        assert!(net.request(4, &wait(0, 1, true)).is_none());
+        assert!(net.request(1, &send(2, 1, &[42])).is_none());
+        net.advance();
+        assert!(net
+            .ready
+            .iter()
+            .any(|(to, _, v)| *to == 4
+                && matches!(v,ReplyValue::Bytes(b) if b[9]==1 && b[17..]==[2,42])));
+        assert_eq!(net.topology.segments[&1].learned.len(), 1);
+        net.ready.clear();
+        assert!(net.request(2, &send(1, 1, &[24])).is_none());
+        net.advance();
+        assert!(net.request(4, &wait(0, 1, true)).is_none());
+        assert!(net.request(1, &send(2, 1, &[21])).is_none());
+        net.advance();
+        assert!(net
+            .ready
+            .iter()
+            .any(|(to, _, v)| *to == 4 && matches!(v,ReplyValue::Bytes(b) if b.is_empty())));
+        assert!(net.request(4, &wait(0, 2, true)).is_none());
+        assert!(net.request(3, &send(2, 1, &[10])).is_none());
+        net.advance();
+        assert!(net
+            .ready
+            .iter()
+            .any(|(to, _, v)| *to == 4
+                && matches!(v,ReplyValue::Bytes(b) if b.len()==19 && b[18]==10)));
+        assert!(!net.topology.segments[&1].learned.contains_key(&4));
+        assert_eq!(net.waiting, 0);
+    }
+
+    #[test]
+    fn secondary_nic_and_deadlines_are_independent() {
+        let mut ports: Vec<_> = topology(2, 1, None).ports.into_values().collect();
+        for machine in [1 | SECONDARY, 3] {
+            ports.push(NetworkPort {
+                machine,
+                address: machine,
+                segment: 2,
+                delay: 1,
+                directional: false,
+                branch: 0,
+            });
+        }
+        let mut net = Network::default();
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports,
+                links: vec![],
+            })
+            .unwrap(),
+        );
+        assert!(net.request(1, &wait(1, 2, false)).is_none());
+        assert!(net.request(2, &send(1, 1, &[1])).is_none());
+        net.advance();
+        assert_eq!(net.waiting, 1);
+        assert!(net.request(3, &send(1 | SECONDARY, 1, &[2])).is_none());
+        net.advance();
+        assert!(
+            matches!(net.ready.back(),Some((to,_,ReplyValue::Bytes(b))) if *to==1|SECONDARY && b[10]==2)
+        );
+        assert!(matches!(net.request(1,&wait(0,0,false)),Some(ReplyValue::Bytes(b)) if b[10]==1));
+        assert!(net.request(1, &wait(1, 4, false)).is_none());
+        net.cancel(1, (1, 4));
+        assert!(net.request(1, &wait(0, 3, true)).is_none());
+        net.remove(1);
+        assert!(net.deadlines.is_empty() && net.monitors.is_empty() && net.waiting == 0);
     }
 }
