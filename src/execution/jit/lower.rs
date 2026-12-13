@@ -238,8 +238,7 @@ impl CompiledRun {
             let mut context = HeapContext {
                 frame: frame.jit_view(),
                 spare,
-                image: access.image,
-                heap: access.heap,
+                heap: crate::execution::heap::native::NativeHeap::new(access.heap, access.image),
                 failure: None,
             };
             let base = context.frame.as_mut_ptr();
@@ -318,8 +317,7 @@ impl CompiledRun {
 struct HeapContext<'frame, 'heap> {
     spare: Option<crate::execution::frame::JitFrame<'frame>>,
     frame: crate::execution::frame::JitFrame<'frame>,
-    image: &'heap crate::execution::image::ExecutionImage,
-    heap: &'heap mut crate::execution::heap::Heap,
+    heap: crate::execution::heap::native::NativeHeap<'heap>,
     failure: Option<InstructionFailure>,
 }
 
@@ -344,7 +342,7 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
                 .reborrow()
                 .window((window - 1) as usize)
         };
-        crate::execution::machine::prepared_execution::execute_heap_opcode::<OPCODE>(
+        context.heap.execute::<OPCODE>(
             Operation {
                 opcode: OPCODE,
                 dst,
@@ -352,8 +350,6 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
                 rhs,
             },
             &mut frame,
-            context.image,
-            context.heap,
         )
     }))
     .unwrap_or(Err(InstructionFailure::Fault(VmFault::CorruptHeap)));
@@ -777,6 +773,21 @@ impl Emitter<'_> {
         }
         match op.opcode {
             NOP => {}
+            BOOL_EQ | BOOL_NE => {
+                let lhs = slots::read(b, base, values.as_ref(), types::I32, op.lhs);
+                let rhs = slots::read(b, base, values.as_ref(), types::I32, op.rhs);
+                let bits = b.ins().bor(lhs, rhs);
+                let bad = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, bits, 1);
+                guard(b, bad, 2, pc, exit);
+                let cc = if op.opcode == BOOL_EQ {
+                    IntCC::Equal
+                } else {
+                    IntCC::NotEqual
+                };
+                let equal = b.ins().icmp(cc, lhs, rhs);
+                let result = b.ins().uextend(types::I32, equal);
+                slots::write(b, base, values.as_ref(), op.dst, result);
+            }
             COPY32 | COPY64 | COPY_BOOL | COPY_CHAR => {
                 let ty = if op.opcode == COPY64 {
                     types::I64

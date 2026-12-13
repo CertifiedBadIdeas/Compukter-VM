@@ -61,6 +61,11 @@ pub(super) fn visit(op: Operation, copies: &[Copy], mut visit: impl FnMut(Access
                 add(op.lhs, ty, false);
                 add(op.dst, ty, true);
             }
+            BOOL_EQ | BOOL_NE => {
+                add(op.lhs, types::I32, false);
+                add(op.rhs, types::I32, false);
+                add(op.dst, types::I32, true);
+            }
             I32_TO_F64 | U32_TO_F64 => {
                 add(op.lhs, types::I32, false);
                 add(op.dst, types::F64, true);

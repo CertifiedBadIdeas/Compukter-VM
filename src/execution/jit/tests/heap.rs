@@ -321,3 +321,117 @@ fn native_mixed_heap_regions_preserve_checks_fault_order_and_prior_effects() {
         }
     }
 }
+
+#[test]
+fn array_windows_follow_aliases_eviction_and_receiver_reuse() {
+    use crate::execution::{
+        heap::{AllocationRequest, Heap},
+        layout::RuntimeTypeLayout,
+        machine::prepared_execution::execute_heap,
+    };
+    let (artifact, _) = fixtures::primitive_array_roundtrip_cases().remove(0);
+    let image = ExecutionImage::admit(artifact, fixtures::profile()).unwrap();
+    let type_id = (0..image.type_count())
+        .find(|&id| {
+            matches!(
+                image.type_layout(image.type_key(id).unwrap()),
+                Some(RuntimeTypeLayout::Array { .. })
+            )
+        })
+        .unwrap() as u32;
+    let load = |lhs, dst| Operation {
+        opcode: ARRAY_LOAD + 1,
+        dst,
+        lhs,
+        rhs: 16,
+    };
+    let ops = [
+        load(0, 24),
+        load(4, 28),
+        Operation {
+            opcode: ARRAY_STORE + 1,
+            dst: 20,
+            lhs: 12,
+            rhs: 16,
+        },
+        load(0, 32),
+        load(8, 36),
+        load(0, 40),
+        load(4, 44),
+        Operation {
+            opcode: ARRAY_LENGTH,
+            dst: 48,
+            lhs: 0,
+            rhs: 0,
+        },
+        Operation {
+            rhs: 52,
+            ..load(0, 56)
+        },
+    ];
+    let code = simple_code(&ops);
+    let compiled = native(&code, ops.len());
+    // Each invocation has identical receiver bits but different bounds.
+    for length in [2_i32, 1, 3] {
+        let run = |native: bool| {
+            let mut heap = Heap::new(&image.storage_plan()).unwrap();
+            let mut arena = backed_arena(64);
+            let mut frame = arena
+                .prepared_frame(FrameReservation {
+                    base: 0,
+                    byte_len: 64,
+                })
+                .unwrap();
+            frame.jit_bytes().fill(0);
+            for slot in [0_u32, 4, 8] {
+                let reservation = heap
+                    .reserve(AllocationRequest {
+                        block_bytes: 64,
+                        type_id,
+                    })
+                    .unwrap()
+                    .unwrap();
+                let array = heap.commit(reservation).unwrap();
+                heap.write_payload(array, 0, &length.to_le_bytes()).unwrap();
+                heap.write_payload(array, 8, &(slot + 7).to_le_bytes())
+                    .unwrap();
+                frame.write(slot, array.to_bits().to_le_bytes()).unwrap();
+            }
+            frame.write(12, frame.read::<4>(0).unwrap()).unwrap();
+            frame.write(20, 77_u32.to_le_bytes()).unwrap();
+            frame.write(52, 1_u32.to_le_bytes()).unwrap();
+            let result = if native {
+                compiled.execute(
+                    &mut frame,
+                    0,
+                    Some(HeapAccess {
+                        image: &image,
+                        heap: &mut heap,
+                    }),
+                )
+            } else {
+                execute_run(
+                    &code,
+                    &mut frame,
+                    0,
+                    0,
+                    ops.len(),
+                    RunBudget {
+                        limit: u64::MAX,
+                        headroom: u64::MAX,
+                    },
+                    |op, frame| execute_heap(op, frame, &image, &mut heap),
+                )
+            };
+            assert_eq!(frame.read::<4>(32).unwrap(), 77_u32.to_le_bytes());
+            assert_eq!(frame.read::<4>(48).unwrap(), length.to_le_bytes());
+            assert_eq!(matches!(result.end, RunEnd::Failure(_)), length == 1);
+            (
+                signature(&result),
+                frame.jit_bytes().to_vec(),
+                heap_bytes(&heap),
+            )
+        };
+        assert_eq!(run(false), run(true));
+    }
+}

@@ -1,3 +1,6 @@
+#[cfg(feature = "baseline-jit")]
+pub(super) mod native;
+
 use super::{
     error::{AdmissionError, ResidentStorageComponent, VmFault},
     layout::{HeaderFormat, StoragePlan, BLOCK_ALIGNMENT, BLOCK_HEADER_BYTES, MINIMUM_BLOCK_BYTES},

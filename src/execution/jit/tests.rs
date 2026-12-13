@@ -82,9 +82,10 @@ fn compare_run(
 
 #[test]
 fn generated_numeric_operations_match_interpreter_edge_bits_and_random_inputs() {
-    for opcode in (1..=142)
-        .filter(|&op| lower::numeric_type(op).is_some() || matches!(op, I32_TO_F64 | U32_TO_F64))
-    {
+    for opcode in (1..=142).filter(|&op| {
+        lower::numeric_type(op).is_some()
+            || matches!(op, I32_TO_F64 | U32_TO_F64 | BOOL_EQ | BOOL_NE)
+    }) {
         let code = simple_code(
             &(0..4)
                 .map(|i| Operation {

@@ -1,0 +1,240 @@
+/*
+ * The Compukters Developers
+ * Copyright 2026 Vsevolod Petrov (lazyhat)
+ * Licensed under the Apache License, Version 2.0.
+ */
+//! Checked storage windows for the lifetime of a single native invocation.
+use super::Heap;
+use crate::execution::{
+    frame::PreparedFrame,
+    image::ExecutionImage,
+    layout::{RuntimeTypeLayout, ValueWidth},
+    machine::{prepared_execution::execute_heap_opcode, InstructionFailure},
+    prepared::{Operation, ARRAY_LENGTH, ARRAY_LOAD, ARRAY_STORE, FIELD_GET, FIELD_SET, NON_NULL},
+    value::Ref32,
+    TypeKey,
+};
+
+#[derive(Clone, Copy)]
+struct Array {
+    receiver: Ref32,
+    start: u32,
+    length: u32,
+    element: ValueWidth,
+    store_kind: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Object {
+    receiver: Ref32,
+    owner: TypeKey,
+    start: u32,
+    capacity: u32,
+}
+
+// No allocation, GC, array resize, host interaction or safepoint is possible
+// while this borrow lives. Slots contain only immutable metadata. Element
+// contents are read from the current heap on every access, even through aliases.
+pub(in crate::execution) struct NativeHeap<'a> {
+    heap: &'a mut Heap,
+    image: &'a ExecutionImage,
+    object: Option<Object>,
+    arrays: [Option<Array>; 2],
+}
+
+impl<'a> NativeHeap<'a> {
+    pub(in crate::execution) fn new(heap: &'a mut Heap, image: &'a ExecutionImage) -> Self {
+        Self {
+            heap,
+            image,
+            object: None,
+            arrays: [None; 2],
+        }
+    }
+
+    #[inline]
+    fn array(&mut self, receiver: Ref32) -> Option<Array> {
+        let image = self.image;
+        for entry in self.arrays.iter().flatten() {
+            if entry.receiver == receiver {
+                return Some(*entry);
+            }
+        }
+        let block = self.heap.live_block(receiver).ok()?;
+        let key = image.type_key(self.heap.read_type(block).ok()? as usize)?;
+        let RuntimeTypeLayout::Array { element } = *image.type_layout(key)? else {
+            return None;
+        };
+        let header = self.heap.payload_range(block, 0, 4).ok()?;
+        let length = i32::from_le_bytes(self.heap.backing()[header].try_into().ok()?);
+        let length = u32::try_from(length).ok()?;
+        let bytes = length.checked_mul(element.bytes())?;
+        let span = self.heap.payload_range(block, 8, bytes).ok()?;
+        let entry = Array {
+            receiver,
+            start: span.start as u32,
+            length,
+            element,
+            store_kind: image.array_element_type(key)?.kind,
+        };
+        self.arrays[1] = self.arrays[0];
+        self.arrays[0] = Some(entry);
+        Some(entry)
+    }
+
+    #[inline(always)]
+    pub(in crate::execution) fn execute<const OP: u32>(
+        &mut self,
+        op: Operation,
+        frame: &mut PreparedFrame<'_>,
+    ) -> Result<(), InstructionFailure> {
+        // Decline before any mutation. The general helper preserves the exact
+        // error order, reference assignability checks and packed encodings.
+        let done = if OP < ARRAY_LOAD {
+            self.try_field::<OP>(op, frame)
+        } else {
+            self.try_array::<OP>(op, frame)
+        };
+        if done.is_some() {
+            return Ok(());
+        }
+        execute_heap_opcode::<OP>(op, frame, self.image, self.heap)
+    }
+
+    #[inline]
+    fn object(&mut self, receiver: Ref32, owner: TypeKey) -> Option<Object> {
+        if let Some(entry) = self.object {
+            if entry.receiver == receiver && entry.owner == owner {
+                return Some(entry);
+            }
+        }
+        let block = self.heap.live_block(receiver).ok()?;
+        let key = self
+            .image
+            .type_key(self.heap.read_type(block).ok()? as usize)?;
+        if !self.image.is_assignable(key, owner) {
+            return None;
+        }
+        let RuntimeTypeLayout::Object(layout) = self.image.type_layout(key)? else {
+            return None;
+        };
+        let capacity = layout.payload_bytes;
+        let span = self.heap.payload_range(block, 0, capacity).ok()?;
+        let entry = Object {
+            receiver,
+            owner,
+            start: span.start as u32,
+            capacity,
+        };
+        self.object = Some(entry);
+        Some(entry)
+    }
+
+    #[inline(always)]
+    fn try_field<const OP: u32>(
+        &mut self,
+        op: Operation,
+        frame: &mut PreparedFrame<'_>,
+    ) -> Option<()> {
+        let store = OP > FIELD_SET;
+        let kind = OP - if store { FIELD_SET } else { FIELD_GET };
+        if !matches!(kind, 1..=4 | 7) || (store && kind == 7) {
+            return None;
+        }
+        let field = *self.image.code().fields.get(op.rhs as usize)?;
+        if kind != u32::from(field.value_type.kind) {
+            return None;
+        }
+        let receiver = Ref32::from_bits(u32::from_le_bytes(frame.read(op.lhs).ok()?))?;
+        let object = self.object(receiver, field.owner)?;
+        let offset = field.offset?;
+        let width = if matches!(kind, 2 | 4) { 8 } else { 4 };
+        if offset.checked_add(width)? > object.capacity {
+            return None;
+        }
+        let start = (object.start + offset) as usize;
+        let bytes = &mut self.heap.backing_mut()[start..start + width as usize];
+        match (store, width) {
+            (true, 4) => bytes.copy_from_slice(&frame.read::<4>(op.dst).ok()?),
+            (true, _) => bytes.copy_from_slice(&frame.read::<8>(op.dst).ok()?),
+            (false, 4) => {
+                let value: [u8; 4] = bytes.try_into().ok()?;
+                if kind == 7 && !field.value_type.nullable && value == [0; 4] {
+                    return None;
+                }
+                frame.write(op.dst, value).ok()?;
+            }
+            (false, _) => frame.write::<8>(op.dst, bytes.try_into().ok()?).ok()?,
+        }
+        Some(())
+    }
+
+    #[inline(always)]
+    fn try_array<const OP: u32>(
+        &mut self,
+        op: Operation,
+        frame: &mut PreparedFrame<'_>,
+    ) -> Option<()> {
+        let opcode = OP & 0xffff;
+        // Stores of references require the full runtime assignability check.
+        if opcode == ARRAY_STORE + 7 {
+            return None;
+        }
+        let bits = u32::from_le_bytes(frame.read(op.lhs).ok()?);
+        let array = self.array(Ref32::from_bits(bits)?)?;
+        if opcode == ARRAY_LENGTH {
+            return frame.write(op.dst, array.length.to_le_bytes()).ok();
+        }
+        let index = u32::from_le_bytes(frame.read(op.rhs).ok()?);
+        if index >= array.length {
+            return None;
+        }
+        // The entire span was checked on insertion, so this offset cannot
+        // overflow and the element fits even for an unaligned packed array.
+        let width = array.element.bytes();
+        let start = (array.start + index * width) as usize;
+        let bytes = &mut self.heap.backing_mut()[start..start + width as usize];
+        use ValueWidth::*;
+        if opcode > ARRAY_STORE {
+            let kind = opcode - ARRAY_STORE;
+            if kind != u32::from(array.store_kind) {
+                return None;
+            }
+            match (kind, array.element) {
+                (1, I8 | U8 | I16 | U16 | I32) | (3, F32) => {
+                    bytes.copy_from_slice(&frame.read::<4>(op.dst).ok()?[..width as usize]);
+                }
+                (5, Bool) | (6, Char) => {
+                    let v = u32::from_le_bytes(frame.read(op.dst).ok()?);
+                    if (kind == 5 && v > 1) || v > u32::from(u16::MAX) {
+                        return None;
+                    }
+                    bytes.copy_from_slice(&v.to_le_bytes()[..width as usize]);
+                }
+                (2, I64) | (4, F64) => bytes.copy_from_slice(&frame.read::<8>(op.dst).ok()?),
+                _ => return None,
+            }
+            return Some(());
+        }
+        let value = match (opcode - ARRAY_LOAD, array.element) {
+            (1, I8) => (bytes[0] as i8 as i32).to_le_bytes(),
+            (1, U8) => u32::from(bytes[0]).to_le_bytes(),
+            (1, I16) => i32::from(i16::from_le_bytes(bytes.try_into().ok()?)).to_le_bytes(),
+            (5, Bool) => u32::from(bytes[0] != 0).to_le_bytes(),
+            (1, U16) | (6, Char) => {
+                u32::from(u16::from_le_bytes(bytes.try_into().ok()?)).to_le_bytes()
+            }
+            (1, I32) | (3, F32) => bytes.try_into().ok()?,
+            (2, I64) | (4, F64) => return frame.write::<8>(op.dst, bytes.try_into().ok()?).ok(),
+            (7, Ref) => {
+                let value: [u8; 4] = bytes.try_into().ok()?;
+                if OP & NON_NULL != 0 && value == [0; 4] {
+                    return None;
+                }
+                value
+            }
+            _ => return None,
+        };
+        frame.write(op.dst, value).ok()
+    }
+}

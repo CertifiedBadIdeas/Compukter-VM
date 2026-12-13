@@ -42,6 +42,8 @@ pub(super) const COPY_BOOL: u32 = 88;
 pub(super) const COPY_CHAR: u32 = 89;
 pub(super) const I32_TO_F64: u32 = 90;
 pub(super) const U32_TO_F64: u32 = 91;
+pub(super) const BOOL_EQ: u32 = 92;
+pub(super) const BOOL_NE: u32 = 93;
 pub(super) const FIELD_GET: u32 = 200;
 pub(super) const FIELD_SET: u32 = 208;
 pub(super) const ARRAY_LOAD: u32 = 216;
@@ -507,6 +509,39 @@ fn prepare_extra(
                 offset(function, u32::from(*src), 1)?,
                 0,
             ),
+            // Ref32 uses zero for null and distinct bits for every domain.
+            // Identity equality is the same bit comparison as I32 equality.
+            RefEqual { dst, lhs, rhs } | RefNotEqual { dst, lhs, rhs } => op(
+                if matches!(instruction, RefEqual { .. }) {
+                    29
+                } else {
+                    33
+                },
+                offset(function, u32::from(*dst), 5)?,
+                offset(function, u32::from(*lhs), 7)?,
+                offset(function, u32::from(*rhs), 7)?,
+            ),
+            Equal {
+                form: 5,
+                dst,
+                lhs,
+                rhs,
+            }
+            | NotEqual {
+                form: 5,
+                dst,
+                lhs,
+                rhs,
+            } => op(
+                if matches!(instruction, Equal { .. }) {
+                    BOOL_EQ
+                } else {
+                    BOOL_NE
+                },
+                offset(function, u32::from(*dst), 5)?,
+                offset(function, u32::from(*lhs), 5)?,
+                offset(function, u32::from(*rhs), 5)?,
+            ),
             Nop => op(NOP, 0, 0, 0),
             Jump { target } => op(JUMP, u32::try_from(*target).ok()?, 0, 0),
             Branch {
@@ -947,6 +982,14 @@ pub(super) fn execute_frame(
         U32_TO_F64 => write!(f64::from(read!(u32, op.lhs))),
         COPY32 => write!(read!(u32, op.lhs)),
         COPY64 => write!(read!(u64, op.lhs)),
+        BOOL_EQ | BOOL_NE => {
+            let lhs = read!(u32, op.lhs);
+            let rhs = read!(u32, op.rhs);
+            if lhs | rhs > 1 {
+                return Err(InstructionFailure::Fault(VmFault::InvalidValueType));
+            }
+            write!(u32::from((lhs == rhs) == (op.opcode == BOOL_EQ)))
+        }
         COPY_BOOL => {
             let value = read!(u32, op.lhs);
             if value > 1 {

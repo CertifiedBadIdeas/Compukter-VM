@@ -413,11 +413,14 @@ attempts and fixed/block counters on every exit. Traced sessions retain the ordi
 trace-preserving path; no native state is persisted. Checked division, Bool/Char and branch
 failures publish exact PC/attempts with preceding writes preserved. Floating point
 retains canonical NaNs and separate multiply/add semantics. Non-allocating field
-and array operations use typed checked Rust callouts within mixed prefixes. These
-specialize the ordinary prepared heap executor by opcode, retaining reference,
-type, bounds, nullability and admission-specific heap-layout checks. A scoped
-invocation context borrows the current frame/image/heap; no instance address or
-heap packing is embedded in shared code. A failed callout exits at its exact PC
+and array operations use checked Rust callouts. An invocation borrows one
+image and heap. It can reuse validated spans for two arrays and one object,
+keyed by receiver identity and, for fields, the declaring type. Each access
+checks its index or field offset and reads the current payload. Reference
+stores use the full assignability checks. An unsupported shape or invalid
+operand falls back to the ordinary heap operation before mutation. The spans
+expire on every native exit, before allocation or GC can reuse an address.
+Shared code contains no instance addresses or heap packing. A failed callout exits at its exact PC
 with earlier frame and heap writes retained. Allocation, initialization, host
 operations, GC and general calls remain interpreter boundaries.
 
