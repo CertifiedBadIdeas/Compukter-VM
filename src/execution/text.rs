@@ -601,12 +601,6 @@ impl HostReferenceSource<'_> {
     pub(super) fn is_bytes(self) -> bool {
         matches!(self, Self::ByteArray(_))
     }
-    fn unit(self, index: usize) -> u16 {
-        match self {
-            Self::String(v) => v[index],
-            Self::ByteArray(v) => u16::from(v[index]),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -642,6 +636,21 @@ pub(super) struct PendingHostReference {
     collection_attempted: bool,
 }
 
+// A resumed window may intersect any part of the header, data or padding.
+// Never touch bytes beyond this slice's paid initialization range.
+fn write_byte_array_span(dst: &mut [u8], start: usize, data: &[u8], length: u32) {
+    let header = u64::from(length).to_le_bytes();
+    let header_len = header.len().saturating_sub(start).min(dst.len());
+    let (prefix, rest) = dst.split_at_mut(header_len);
+    if header_len != 0 {
+        prefix.copy_from_slice(&header[start..start + header_len]);
+    }
+    let from = start.saturating_sub(header.len()).min(data.len());
+    let count = (data.len() - from).min(rest.len());
+    rest[..count].copy_from_slice(&data[from..from + count]);
+    rest[count..].fill(0);
+}
+
 impl PendingHostReference {
     pub(super) const fn new(destination: u16) -> Self {
         Self {
@@ -675,17 +684,19 @@ impl PendingHostReference {
         if source.is_bytes() != self.byte_array_type.is_some() {
             return Err(TextError::Fault(VmFault::InvalidValueType));
         }
-        if source.is_bytes() {
-            self.scan = length;
-        }
         let mut used = 0;
-        while self.scan < length && used < budget {
-            let end = self.scan.saturating_add(8).min(length);
-            while self.scan < end {
-                self.latin1 &= source.unit(self.scan as usize) <= 0xff;
-                self.scan += 1;
+        match source {
+            HostReferenceSource::ByteArray(_) => self.scan = length,
+            HostReferenceSource::String(units) => {
+                while self.scan < length && used < budget {
+                    let end = self.scan.saturating_add(8).min(length);
+                    while self.scan < end {
+                        self.latin1 &= units[self.scan as usize] <= 0xff;
+                        self.scan += 1;
+                    }
+                    used += 1;
+                }
             }
-            used += 1;
         }
         if self.scan < length {
             return Ok((used, None));
@@ -753,50 +764,56 @@ impl PendingHostReference {
             .reservation
             .ok_or(TextError::Fault(VmFault::CorruptLifecycle))?;
         let initialized_bytes = layout.block_bytes() - heap.payload_offset();
-        while self.written < initialized_bytes && used < budget {
-            let end = self.written.saturating_add(16).min(initialized_bytes);
-            let mut chunk = [0_u8; 16];
-            for offset in self.written..end {
-                chunk[(offset - self.written) as usize] = if offset >= layout.payload_bytes() {
-                    0
-                } else if offset < 4 {
-                    length.to_le_bytes()[offset as usize]
-                } else {
-                    match layout {
-                        HostReferenceLayout::ByteArray(_) => {
-                            if offset < 8 {
-                                0
-                            } else {
-                                source.unit((offset - 8) as usize) as u8
-                            }
-                        }
-                        HostReferenceLayout::String(layout) => {
-                            if offset == 4 {
-                                u8::from(layout.encoding == StringEncoding::Utf16)
-                            } else if offset < 8 {
-                                0
-                            } else {
-                                let data = offset - 8;
-                                match layout.encoding {
-                                    StringEncoding::Latin1 => source.unit(data as usize) as u8,
-                                    StringEncoding::Utf16 => {
-                                        source.unit((data / 2) as usize).to_le_bytes()
-                                            [(data % 2) as usize]
-                                    }
+        match (layout, source) {
+            (HostReferenceLayout::ByteArray(_), HostReferenceSource::ByteArray(data)) => {
+                // Initialization includes the indexed header and physical padding.
+                // Keep the 16-byte charge and the exact cursor across short slices.
+                let count =
+                    (initialized_bytes - self.written).min((budget - used).saturating_mul(16));
+                if count != 0 {
+                    let dst = heap
+                        .reserved_payload_mut(reservation, self.written, count)
+                        .map_err(TextError::Fault)?;
+                    write_byte_array_span(dst, self.written as usize, data, length);
+                    self.written += count;
+                    used += count.div_ceil(16);
+                }
+            }
+            (HostReferenceLayout::String(layout), HostReferenceSource::String(units)) => {
+                while self.written < initialized_bytes && used < budget {
+                    let end = self.written.saturating_add(16).min(initialized_bytes);
+                    let mut chunk = [0_u8; 16];
+                    for offset in self.written..end {
+                        chunk[(offset - self.written) as usize] = if offset >= layout.payload_bytes
+                        {
+                            0
+                        } else if offset < 4 {
+                            length.to_le_bytes()[offset as usize]
+                        } else if offset == 4 {
+                            u8::from(layout.encoding == StringEncoding::Utf16)
+                        } else if offset < 8 {
+                            0
+                        } else {
+                            let data = offset - 8;
+                            match layout.encoding {
+                                StringEncoding::Latin1 => units[data as usize] as u8,
+                                StringEncoding::Utf16 => {
+                                    units[(data / 2) as usize].to_le_bytes()[(data % 2) as usize]
                                 }
                             }
-                        }
+                        };
                     }
-                };
+                    heap.write_reserved(
+                        reservation,
+                        self.written,
+                        &chunk[..(end - self.written) as usize],
+                    )
+                    .map_err(TextError::Fault)?;
+                    self.written = end;
+                    used += 1;
+                }
             }
-            heap.write_reserved(
-                reservation,
-                self.written,
-                &chunk[..(end - self.written) as usize],
-            )
-            .map_err(TextError::Fault)?;
-            self.written = end;
-            used += 1;
+            _ => return Err(TextError::Fault(VmFault::CorruptLifecycle)),
         }
         if self.written < initialized_bytes {
             return Ok((used, None));

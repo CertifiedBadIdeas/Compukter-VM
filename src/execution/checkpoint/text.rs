@@ -302,6 +302,24 @@ mod tests {
     use crate::execution::fixtures;
 
     #[test]
+    fn byte_array_materialization_handles_partial_headers_and_padding() {
+        for len in [0_u32, 1, 7, 8, 9, 15, 16, 17, 31] {
+            let data = (0..len).map(|i| (i * 19 + 1) as u8).collect::<Vec<_>>();
+            let mut expected = len.to_le_bytes().to_vec();
+            expected.extend_from_slice(&[0; 4]);
+            expected.extend_from_slice(&data);
+            expected.extend_from_slice(&[0; 7]);
+            for start in 0..=expected.len() {
+                for end in start..=expected.len() {
+                    let mut dst = vec![0xa5; end - start];
+                    write_byte_array_span(&mut dst, start, &data, len);
+                    assert_eq!(dst, &expected[start..end]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn checkpoint_rejects_foreign_literal_and_invalid_inline_range() {
         let image = ExecutionImage::admit(
             fixtures::literal_string_concat_artifact(),

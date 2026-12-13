@@ -4107,7 +4107,7 @@ impl Machine {
         Ok(length as u32)
     }
 
-    /// One metered host copy unit, including a possible short tail. Never expose padding.
+    /// Copy a budgeted span, including a possible short tail. Never expose padding.
     pub(super) fn copy_capability_bytes(
         &self,
         register: u16,
@@ -4125,8 +4125,8 @@ impl Machine {
         {
             return Err(VmFault::InvalidReference);
         }
-        let bytes = self.heap.read_payload(reference, 8 + index, count)?;
-        destination.copy_from_slice(&bytes[..destination.len()]);
+        let offset = 8_u32.checked_add(index).ok_or(VmFault::InvalidReference)?;
+        destination.copy_from_slice(self.heap.payload_slice(reference, offset, count)?);
         Ok(())
     }
 

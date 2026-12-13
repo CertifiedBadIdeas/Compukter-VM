@@ -1176,7 +1176,22 @@ impl Session {
                 }
             };
             while state.string_offset < length && remaining != 0 {
-                let end = state.string_offset.saturating_add(8).min(length);
+                // One unit still covers at most eight bytes of one argument.
+                // Stop at the accounting limit so the next unit faults at the
+                // same point, after all preceding charges have been recorded.
+                let units = if bytes {
+                    let headroom = u64::MAX - self.machine.consumed_dynamic_cost();
+                    (length - state.string_offset)
+                        .div_ceil(8)
+                        .min(remaining)
+                        .min(u32::try_from(headroom).unwrap_or(u32::MAX).max(1))
+                } else {
+                    1
+                };
+                let end = state
+                    .string_offset
+                    .saturating_add(units.saturating_mul(8))
+                    .min(length);
                 let register = self
                     .machine
                     .capability_suspension()
@@ -1238,10 +1253,10 @@ impl Session {
                         state.string_offset += 1;
                     }
                 }
-                if let Err(fault) = self.machine.charge_capability_dynamic(1) {
+                if let Err(fault) = self.machine.charge_capability_dynamic(units) {
                     return self.establish_fault(fault);
                 }
-                remaining -= 1;
+                remaining -= units;
             }
             if state.string_offset != length {
                 self.preparing_request = Some(state);

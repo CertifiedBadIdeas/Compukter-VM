@@ -26,6 +26,8 @@ const OBJECT_TYPE_ID: u32 = BLOCK_HEADER_BYTES;
 #[derive(Clone, Copy)]
 struct ArenaUnit([u8; 16]);
 
+const _: () = assert!(core::mem::size_of::<ArenaUnit>() == 16);
+
 impl ArenaUnit {
     const ZERO: Self = Self([0; 16]);
 }
@@ -239,34 +241,71 @@ impl Heap {
         self.free_block(reservation.block)
     }
 
+    // Logical free space can extend beyond the backed arena. Prove both
+    // the block-relative span and its physical backing before any access.
+    fn payload_range(
+        &self,
+        block: BlockOffset,
+        offset: u32,
+        length: u32,
+    ) -> Result<core::ops::Range<usize>, VmFault> {
+        let header = self.payload_offset();
+        let capacity = self
+            .block_size(block)?
+            .checked_sub(header)
+            .ok_or(VmFault::CorruptHeap)?;
+        if offset.checked_add(length).is_none_or(|end| end > capacity) {
+            return Err(VmFault::CorruptHeap);
+        }
+        let start = block
+            .0
+            .checked_add(header)
+            .and_then(|base| base.checked_add(offset))
+            .ok_or(VmFault::CorruptHeap)?;
+        let end = start.checked_add(length).ok_or(VmFault::CorruptHeap)?;
+        if end > self.arena_bytes || end as usize > core::mem::size_of_val(self.arena.as_slice()) {
+            return Err(VmFault::CorruptHeap);
+        }
+        Ok(start as usize..end as usize)
+    }
+
+    fn backing(&self) -> &[u8] {
+        // SAFETY: ArenaUnit is repr(C) with exactly 16 initialized bytes
+        // and no padding. The view borrows only the initialized Vec prefix.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.arena.as_ptr().cast(),
+                core::mem::size_of_val(self.arena.as_slice()),
+            )
+        }
+    }
+
+    fn backing_mut(&mut self) -> &mut [u8] {
+        let len = core::mem::size_of_val(self.arena.as_slice());
+        // SAFETY: same layout as backing(), exclusive for the entire borrow.
+        // Every bit pattern is a valid ArenaUnit.
+        unsafe { core::slice::from_raw_parts_mut(self.arena.as_mut_ptr().cast(), len) }
+    }
+
+    pub(super) fn reserved_payload_mut(
+        &mut self,
+        reservation: ReservedAllocation,
+        offset: u32,
+        length: u32,
+    ) -> Result<&mut [u8], VmFault> {
+        self.validate_reservation(reservation)?;
+        let span = self.payload_range(reservation.block, offset, length)?;
+        Ok(&mut self.backing_mut()[span])
+    }
+
     pub(super) fn zero_reserved_payload(
         &mut self,
         reservation: ReservedAllocation,
         offset: u32,
         length: u32,
     ) -> Result<(), VmFault> {
-        self.validate_reservation(reservation)?;
-        let capacity = self
-            .block_size(reservation.block)?
-            .checked_sub(self.payload_offset())
-            .ok_or(VmFault::CorruptHeap)?;
-        let end = offset.checked_add(length).ok_or(VmFault::CorruptHeap)?;
-        if end > capacity {
-            return Err(VmFault::CorruptHeap);
-        }
-        let start = reservation
-            .block
-            .0
-            .checked_add(self.payload_offset())
-            .and_then(|value| value.checked_add(offset))
-            .ok_or(VmFault::CorruptHeap)?;
-        for byte in start..start + length {
-            let unit = self
-                .arena
-                .get_mut((byte / 16) as usize)
-                .ok_or(VmFault::CorruptHeap)?;
-            unit.0[(byte % 16) as usize] = 0;
-        }
+        self.reserved_payload_mut(reservation, offset, length)?
+            .fill(0);
         Ok(())
     }
 
@@ -276,31 +315,7 @@ impl Heap {
         offset: u32,
         value: u32,
     ) -> Result<(), VmFault> {
-        self.validate_reservation(reservation)?;
-        let capacity = self
-            .block_size(reservation.block)?
-            .checked_sub(self.payload_offset())
-            .ok_or(VmFault::CorruptHeap)?;
-        if offset.checked_add(4).ok_or(VmFault::CorruptHeap)? > capacity {
-            return Err(VmFault::CorruptHeap);
-        }
-        let start = reservation
-            .block
-            .0
-            .checked_add(self.payload_offset())
-            .and_then(|base| base.checked_add(offset))
-            .ok_or(VmFault::CorruptHeap)?;
-        for (index, byte) in value.to_le_bytes().into_iter().enumerate() {
-            let position = start
-                .checked_add(index as u32)
-                .ok_or(VmFault::CorruptHeap)?;
-            let unit = self
-                .arena
-                .get_mut((position / 16) as usize)
-                .ok_or(VmFault::CorruptHeap)?;
-            unit.0[(position % 16) as usize] = byte;
-        }
-        Ok(())
+        self.write_reserved(reservation, offset, &value.to_le_bytes())
     }
 
     pub(super) fn write_reserved(
@@ -309,29 +324,9 @@ impl Heap {
         offset: u32,
         bytes: &[u8],
     ) -> Result<(), VmFault> {
-        self.validate_reservation(reservation)?;
-        let capacity = self
-            .block_size(reservation.block)?
-            .checked_sub(self.payload_offset())
-            .ok_or(VmFault::CorruptHeap)?;
         let length = u32::try_from(bytes.len()).map_err(|_| VmFault::CorruptHeap)?;
-        if offset.checked_add(length).ok_or(VmFault::CorruptHeap)? > capacity {
-            return Err(VmFault::CorruptHeap);
-        }
-        let start = reservation
-            .block
-            .0
-            .checked_add(self.payload_offset())
-            .and_then(|base| base.checked_add(offset))
-            .ok_or(VmFault::CorruptHeap)?;
-        for (index, byte) in bytes.iter().copied().enumerate() {
-            let position = start + index as u32;
-            let unit = self
-                .arena
-                .get_mut((position / 16) as usize)
-                .ok_or(VmFault::CorruptHeap)?;
-            unit.0[(position % 16) as usize] = byte;
-        }
+        self.reserved_payload_mut(reservation, offset, length)?
+            .copy_from_slice(bytes);
         Ok(())
     }
 
@@ -369,35 +364,28 @@ impl Heap {
         self.read_type(block)
     }
 
+    pub(super) fn payload_slice(
+        &self,
+        reference: Ref32,
+        offset: u32,
+        length: u32,
+    ) -> Result<&[u8], VmFault> {
+        let span = self.payload_range(self.live_block(reference)?, offset, length)?;
+        Ok(&self.backing()[span])
+    }
+
     pub(super) fn read_payload(
         &self,
         reference: Ref32,
         offset: u32,
         length: u32,
     ) -> Result<[u8; 8], VmFault> {
-        let block = self.live_block(reference)?;
-        let capacity = self
-            .block_size(block)?
-            .checked_sub(self.payload_offset())
-            .ok_or(VmFault::CorruptHeap)?;
-        let end = offset.checked_add(length).ok_or(VmFault::CorruptHeap)?;
-        if length > 8 || end > capacity {
-            return Err(VmFault::CorruptHeap);
-        }
-        let start = block
-            .0
-            .checked_add(self.payload_offset())
-            .and_then(|base| base.checked_add(offset))
-            .ok_or(VmFault::CorruptHeap)?;
+        let src = self.payload_slice(reference, offset, length)?;
         let mut bytes = [0; 8];
-        for index in 0..length {
-            let position = start + index;
-            let unit = self
-                .arena
-                .get((position / 16) as usize)
-                .ok_or(VmFault::CorruptHeap)?;
-            bytes[index as usize] = unit.0[(position % 16) as usize];
-        }
+        bytes
+            .get_mut(..src.len())
+            .ok_or(VmFault::CorruptHeap)?
+            .copy_from_slice(src);
         Ok(bytes)
     }
 
@@ -409,27 +397,8 @@ impl Heap {
     ) -> Result<(), VmFault> {
         let block = self.live_block(reference)?;
         let length = u32::try_from(bytes.len()).map_err(|_| VmFault::CorruptHeap)?;
-        let capacity = self
-            .block_size(block)?
-            .checked_sub(self.payload_offset())
-            .ok_or(VmFault::CorruptHeap)?;
-        let end = offset.checked_add(length).ok_or(VmFault::CorruptHeap)?;
-        if end > capacity {
-            return Err(VmFault::CorruptHeap);
-        }
-        let start = block
-            .0
-            .checked_add(self.payload_offset())
-            .and_then(|base| base.checked_add(offset))
-            .ok_or(VmFault::CorruptHeap)?;
-        for (index, byte) in bytes.iter().copied().enumerate() {
-            let position = start + index as u32;
-            let unit = self
-                .arena
-                .get_mut((position / 16) as usize)
-                .ok_or(VmFault::CorruptHeap)?;
-            unit.0[(position % 16) as usize] = byte;
-        }
+        let span = self.payload_range(block, offset, length)?;
+        self.backing_mut()[span].copy_from_slice(bytes);
         Ok(())
     }
 
@@ -441,43 +410,9 @@ impl Heap {
         destination_offset: u32,
         length: u32,
     ) -> Result<(), VmFault> {
-        let span = |reference, offset: u32| -> Result<usize, VmFault> {
-            let block = self.live_block(reference)?;
-            let capacity = self
-                .block_size(block)?
-                .checked_sub(self.payload_offset())
-                .ok_or(VmFault::CorruptHeap)?;
-            if offset.checked_add(length).is_none_or(|end| end > capacity) {
-                return Err(VmFault::CorruptHeap);
-            }
-            let start = block
-                .0
-                .checked_add(self.payload_offset())
-                .and_then(|base| base.checked_add(offset))
-                .ok_or(VmFault::CorruptHeap)?;
-            if start
-                .checked_add(length)
-                .is_none_or(|end| end > self.arena_bytes)
-            {
-                return Err(VmFault::CorruptHeap);
-            }
-            Ok(start as usize)
-        };
-        let source_start = span(source, source_offset)?;
-        let destination_start = span(destination, destination_offset)?;
-        // SAFETY: ArenaUnit is repr(C), exactly 16 initialized bytes with no
-        // padding. This exclusive byte view covers the same owned allocation;
-        // both payload spans were validated against live managed block bounds.
-        let bytes = unsafe {
-            core::slice::from_raw_parts_mut(
-                self.arena.as_mut_ptr().cast::<u8>(),
-                self.arena.len() * 16,
-            )
-        };
-        bytes.copy_within(
-            source_start..source_start + length as usize,
-            destination_start,
-        );
+        let src = self.payload_range(self.live_block(source)?, source_offset, length)?;
+        let dst = self.payload_range(self.live_block(destination)?, destination_offset, length)?;
+        self.backing_mut().copy_within(src, dst.start);
         Ok(())
     }
 

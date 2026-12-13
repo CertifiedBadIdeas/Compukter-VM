@@ -698,6 +698,93 @@ mod tests {
         ));
     }
     #[test]
+    fn byte_array_batches_match_single_units_and_restore_at_transfer_boundaries() {
+        fn snapshot(session: &Session) -> Vec<u8> {
+            let mut writer = Writer::new(8 * 1024 * 1024);
+            session.write_checkpoint_state(&mut writer).unwrap();
+            writer.finish()
+        }
+
+        let artifact = fixtures::byte_array_capability_artifact_with_arguments(1, 2);
+        let operations = [
+            OperationSchema::asynchronous(&[], HostValueType::ByteArray),
+            OperationSchema::asynchronous(&[HostValueType::ByteArray; 2], HostValueType::Unit),
+        ];
+        let binding = CapabilityBinding::new("app", "entry", 1, 0, &operations);
+        for len in [1, 8, 9, 16, 17, 257, 2047] {
+            let payload = (0..len).map(|i| (i * 37 + 1) as u8).collect::<Vec<_>>();
+            let mut single =
+                Session::admit_untraced(artifact.clone(), profile(), &[binding]).unwrap();
+            single.start(&[]).unwrap();
+            let id = match single.advance(64, 0).unwrap() {
+                AdvanceOutcome::HostRequestBatch(v) => v.get(0).unwrap().id(),
+                other => panic!("{other:?}"),
+            };
+            single
+                .resume(
+                    id,
+                    HostResponse::Success(HostValueInput::ByteArray(&payload)),
+                )
+                .unwrap();
+            let mut batch = round_trip(&single, artifact.clone(), &[binding]);
+            // Compare the entire checkpoint, including partially copied buffers,
+            // reservation bytes, cursors and accounting, before resuming.
+            for outbound in [false, true] {
+                if outbound {
+                    for s in [&mut single, &mut batch] {
+                        assert_eq!(s.advance(64, 0).unwrap(), AdvanceOutcome::SliceExhausted);
+                        assert!(s.preparing_request.is_some());
+                    }
+                }
+                let initial = single.accounting().dynamic_guest_units;
+                for budget in [1, 3, 7, 17, 99, 128, 1, 1024] {
+                    let before = single.accounting().dynamic_guest_units;
+                    for _ in 0..budget {
+                        single.advance(1, 0).unwrap();
+                        if !single.resuming_host_reference && single.preparing_request.is_none() {
+                            break;
+                        }
+                    }
+                    batch.advance(budget, 0).unwrap();
+                    assert_eq!(
+                        snapshot(&single),
+                        snapshot(&batch),
+                        "length={len} outbound={outbound} budget={budget}"
+                    );
+                    let done =
+                        !single.resuming_host_reference && single.preparing_request.is_none();
+                    if !done {
+                        assert_eq!(
+                            single.accounting().dynamic_guest_units - before,
+                            u64::from(budget)
+                        );
+                    }
+                    batch = round_trip(&batch, artifact.clone(), &[binding]);
+                    if done {
+                        break;
+                    }
+                }
+                assert!(!batch.resuming_host_reference && batch.preparing_request.is_none());
+                if outbound {
+                    assert_eq!(
+                        batch.accounting().dynamic_guest_units - initial,
+                        2 * (len as u64).div_ceil(8)
+                    );
+                }
+            }
+            let AdvanceOutcome::HostRequestBatch(v) = batch.advance(64, 0).unwrap() else {
+                panic!("missing echo")
+            };
+            for i in 0..2 {
+                assert_eq!(
+                    v.get(0).unwrap().arguments().get(i),
+                    Some(HostValueView::ByteArray(&payload))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn byte_array_pending_request_and_partial_materialization_restore_exactly() {
         let artifact = fixtures::byte_array_capability_artifact(1);
         let operations = [

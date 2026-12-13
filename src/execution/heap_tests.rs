@@ -125,6 +125,40 @@ fn allocator_request(block_bytes: u32) -> AllocationRequest {
 }
 
 #[test]
+fn byte_array_spans_respect_heap_bounds_lifetime_and_overlap() {
+    for format in [HeaderFormat::Legacy, HeaderFormat::select(65536, 4)] {
+        let plan = StoragePlan::heap_only(65536).with_header_format(format);
+        let mut heap = Heap::new(&plan).unwrap();
+        let reservation = heap.reserve(allocator_request(8192)).unwrap().unwrap();
+        let size = 8192 - heap.payload_offset();
+        let mut expected = (0..size).map(|i| (i * 37) as u8).collect::<Vec<_>>();
+        heap.write_reserved(reservation, 0, &expected).unwrap();
+        heap.zero_reserved_payload(reservation, 15, 4097).unwrap();
+        expected[15..4112].fill(0);
+        assert!(heap.reserved_payload_mut(reservation, size - 2, 3).is_err());
+        let reference = heap.commit(reservation).unwrap();
+        assert!(heap.reserved_payload_mut(reservation, 0, 1).is_err());
+        assert_eq!(heap.payload_slice(reference, 0, size).unwrap(), expected);
+        assert!(heap.payload_slice(reference, u32::MAX, 2).is_err());
+        assert!(heap.payload_slice(reference, size - 1, 2).is_err());
+        assert!(heap.read_payload(reference, 0, 9).is_err());
+        assert!(heap.write_payload(reference, size - 1, &[1, 2]).is_err());
+        assert!(heap
+            .copy_payload_range(reference, 0, reference, 1, size)
+            .is_err());
+        assert_eq!(heap.payload_slice(reference, 0, size).unwrap(), expected);
+        for (src, dst) in [(1, 9), (9, 1)] {
+            heap.copy_payload_range(reference, src, reference, dst, 5001)
+                .unwrap();
+            expected.copy_within(src as usize..src as usize + 5001, dst as usize);
+            assert_eq!(heap.payload_slice(reference, 0, size).unwrap(), expected);
+        }
+        assert!(heap.free(reference).unwrap());
+        assert!(heap.payload_slice(reference, 0, 1).is_err());
+    }
+}
+
+#[test]
 fn demand_grown_heap_validates_backing_and_live_allocation_flags() {
     use super::{layout::BLOCK_HEADER_BYTES, value::Ref32};
 
