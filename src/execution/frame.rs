@@ -136,7 +136,16 @@ impl JitFrame<'_> {
     }
 }
 
-impl PreparedFrame<'_> {
+impl<'a> PreparedFrame<'a> {
+    #[cfg(feature = "baseline-jit")]
+    pub(super) fn window(self, start: usize) -> Self {
+        Self {
+            bytes: &mut self.bytes[start..],
+            #[cfg(test)]
+            initialized: &mut self.initialized[start..],
+        }
+    }
+
     #[cfg(feature = "baseline-jit")]
     pub(super) fn jit_view(&mut self) -> JitFrame<'_> {
         JitFrame {
@@ -196,16 +205,16 @@ pub(super) struct StaticArena {
 }
 
 impl FrameArena {
-    // A non-trapping inlined leaf may borrow the first free region only
+    // Inlined calls may borrow the first free region only
     // when push and pop would neither grow backing nor search the free list.
     #[cfg(feature = "baseline-jit")]
     pub(super) fn jit_windows(
         &mut self,
         frame: FrameReservation,
         spare_bytes: u32,
-    ) -> Option<(PreparedFrame<'_>, &mut [u8])> {
+    ) -> Option<(PreparedFrame<'_>, Option<PreparedFrame<'_>>)> {
         if spare_bytes == 0 {
-            return Some((self.prepared_frame(frame).ok()?, &mut []));
+            return Some((self.prepared_frame(frame).ok()?, None));
         }
         let base = self.free_head?;
         let (_, available) = self.read_free(base).ok()?;
@@ -229,14 +238,41 @@ impl FrameArena {
         } else {
             return None;
         };
+        #[cfg(test)]
+        let (live_init, spare_init) = if live.end <= start {
+            let (left, right) = self.initialized.split_at_mut(start);
+            (&mut left[live.clone()], &mut right[..spare_bytes as usize])
+        } else {
+            let (left, right) = self.initialized.split_at_mut(live.start);
+            (&mut right[..live.len()], &mut left[start..end])
+        };
         Some((
             PreparedFrame {
                 bytes,
                 #[cfg(test)]
-                initialized: &mut self.initialized[live],
+                initialized: live_init,
             },
-            spare,
+            Some(PreparedFrame {
+                bytes: spare,
+                #[cfg(test)]
+                initialized: spare_init,
+            }),
         ))
+    }
+
+    /// The generated calls already wrote their payloads and the remainder
+    /// header. Publish the exact live prefix without replaying push or copies.
+    #[cfg(feature = "baseline-jit")]
+    pub(super) fn materialize_calls(&mut self, bytes: u32) -> u32 {
+        let base = self.free_head.expect("validated inline window");
+        self.free_head = Some(base + bytes);
+        #[cfg(test)]
+        {
+            self.active_bytes += bytes;
+            self.peak_active_bytes = self.peak_active_bytes.max(self.active_bytes);
+            self.initialized[base as usize..(base + bytes) as usize].fill(true);
+        }
+        base
     }
 
     pub(super) fn prepared_frame(

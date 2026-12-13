@@ -30,11 +30,11 @@ fn block_budget_enabled() -> bool {
 
 #[derive(Debug)]
 pub(super) struct RegionBlock {
-    id: usize,
-    first_instruction: usize,
-    start: usize,
-    end: usize,
-    cost: u32,
+    pub(super) id: usize,
+    pub(super) first_instruction: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) cost: u32,
 }
 
 impl Plan {
@@ -49,17 +49,8 @@ impl Plan {
         instruction: usize,
     ) -> Option<Self> {
         let function = image.block(entry)?.function;
-        let mut result = Self {
-            region: Vec::new(),
-            leaves: Vec::new(),
-            ops: Vec::new(),
-            copies: Vec::new(),
-            required_bytes: 0,
-            has_heap: false,
-            #[cfg(test)]
-            writes: Vec::new(),
-        };
-        let mut extra = 0;
+        let mut result = Plan::default();
+        let mut limits = inline::Expansion::default();
         let mut pending = vec![entry];
         let mut seen = Vec::new();
         while let Some(id) = pending.pop() {
@@ -76,7 +67,7 @@ impl Plan {
             if first_instruction == 0 {
                 seen.push(id);
             }
-            if seen.len() > 16 || result.region.len() == 16 || result.ops.len() + extra == MAX_OPS {
+            if seen.len() > 16 || limits.blocks == 16 || limits.ops == MAX_OPS {
                 break;
             }
             let block = image.block(id)?;
@@ -89,22 +80,21 @@ impl Plan {
                 block
                     .instruction_count
                     .checked_sub(first_instruction)?
-                    .min(MAX_OPS - result.ops.len() - extra),
+                    .min(MAX_OPS - limits.ops),
             ) else {
                 continue;
             };
-            if result.copies.len() + prefix.copies.len() > MAX_OPS
-                || (prefix.has_heap && !result.leaves.is_empty())
-            {
+            if limits.copies + prefix.copies.len() > MAX_OPS {
                 continue;
             }
-            if !result.has_heap && result.leaves.len() < 4 {
-                let room = MAX_OPS - result.ops.len() - extra;
-                if let Some(mut leaf) = prefix.extend_leaf(image, id, first_instruction, room) {
-                    leaf.pc += result.ops.len();
-                    extra += leaf.attempts();
-                    result.leaves.push(leaf);
-                }
+            limits.copies += prefix.copies.len();
+            limits.blocks += 1;
+            let base_count = prefix.ops.len();
+            limits.ops += base_count;
+            if let Some(mut call) = prefix.extend_call(image, id, first_instruction, &mut limits) {
+                call.pc += result.ops.len();
+                limits.ops += prefix.ops.len() - base_count - 1;
+                result.calls.push(call);
             }
 
             for op in &mut prefix.ops {
@@ -151,7 +141,7 @@ impl Plan {
             })
         });
         (result.region.first()?.id == entry
-            && (!result.leaves.is_empty() || (connected && result.worth_compiling())))
+            && (!result.calls.is_empty() || (connected && result.worth_compiling())))
         .then_some(result)
     }
     // Native region entry/accounting has a fixed cost. Avoid short acyclic
@@ -261,6 +251,7 @@ pub(in crate::execution) struct RegionRun {
 pub(in crate::execution) struct RegionExecution {
     pub run: RegionRun,
     pub native_attempts: u64,
+    pub site: usize,
     needs_tail: bool,
 }
 
@@ -347,7 +338,7 @@ impl CompiledRun {
         heap: HeapAccess<'_>,
         state: RunState,
     ) -> RegionExecution {
-        self.execute_with_spare(frame, heap, state, &mut [])
+        self.execute_with_spare(frame, heap, state, None)
     }
 
     pub(in super::super) fn execute_with_spare(
@@ -355,7 +346,7 @@ impl CompiledRun {
         frame: &mut PreparedFrame<'_>,
         heap: HeapAccess<'_>,
         mut state: RunState,
-        spare: &mut [u8],
+        spare: Option<PreparedFrame<'_>>,
     ) -> RegionExecution {
         assert!(self.region && frame.jit_bytes().len() >= self.required_bytes as usize);
         let (status, failure) = self.invoke(
@@ -381,6 +372,7 @@ impl CompiledRun {
         };
         RegionExecution {
             native_attempts: state.attempts,
+            site: (status as u32 >> 16) as usize,
             needs_tail: reason == 7,
             run: RegionRun {
                 state,
@@ -397,9 +389,17 @@ pub(super) struct Exit {
     block: usize,
     instruction: usize,
     publish: Block,
+    site: usize,
 }
 impl Exit {
     pub(super) fn return_status(self, b: &mut FunctionBuilder<'_>, status: Value) {
+        // The prefix detail occupies the low 16 bits at most (MAX_OPS).
+        // A nonzero site selects immutable frame metadata for deoptimization.
+        let status = if self.site == 0 {
+            status
+        } else {
+            b.ins().bor_imm_s(status, (self.site as i64) << 16)
+        };
         let block = b.ins().iconst(types::I64, self.block as i64);
         let instruction = b.ins().iconst(types::I64, self.instruction as i64);
         let [attempts, remaining, fixed, entered] = self.counts;
@@ -421,19 +421,19 @@ impl Exit {
     fn charge_leaf(
         &mut self,
         b: &mut FunctionBuilder<'_>,
-        leaf: &leaf::Leaf,
+        leaf: &inline::Call,
         safe_limit: Value,
         remaining: i64,
         block_budget: bool,
     ) {
         // Leave before the call if either quota would split the
         // callee. The ordinary executor can then suspend inside it.
-        let extra = leaf.attempts() as i64;
+        let extra = leaf.body.ops.len() as i64;
         let needed = extra + if block_budget { remaining } else { 1 };
         let left = b.ins().isub(safe_limit, self.counts[0]);
         let short = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, left, needed);
         self.check(b, short, 0);
-        let cost = i64::from(leaf.cost);
+        let cost = i64::from(leaf.body.region[0].cost);
         let short = b
             .ins()
             .icmp_imm_s(IntCC::UnsignedLessThan, self.counts[1], cost);
@@ -484,8 +484,6 @@ fn edge(
 }
 
 pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state: Value) {
-    let plan = emitter.plan;
-    let block_budget = block_budget_enabled();
     // Status, four counters and the exact Guest block/instruction are published
     // once after every side exit, before the shared frame epilogue.
     let publish = b.create_block();
@@ -512,6 +510,136 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
         std::mem::offset_of!(RunState, blocks),
     ]
     .map(|offset| load(b, state, types::I64, offset as u32));
+    let control = Control {
+        state,
+        publish,
+        limit,
+        headroom,
+        safe_limit,
+        block_budget: block_budget_enabled(),
+    };
+    emit_graph(b, emitter, control, initial, None);
+    b.switch_to_block(publish);
+    let values: [Value; 7] = std::array::from_fn(|i| b.block_params(publish)[i]);
+    for (offset, value) in [
+        std::mem::offset_of!(RunState, attempts),
+        std::mem::offset_of!(RunState, remaining),
+        std::mem::offset_of!(RunState, fixed),
+        std::mem::offset_of!(RunState, blocks),
+        std::mem::offset_of!(RunState, block),
+        std::mem::offset_of!(RunState, instruction),
+    ]
+    .into_iter()
+    .zip(&values[1..])
+    {
+        store(b, state, offset as u32, *value);
+    }
+    if let Some(cache) = &emitter.values {
+        b.ins().jump(cache.exit, &[values[0].into()]);
+    } else {
+        b.ins().return_(&[values[0]]);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Control {
+    state: Value,
+    publish: Block,
+    limit: Value,
+    headroom: Value,
+    safe_limit: Value,
+    block_budget: bool,
+}
+
+struct Continuation<'a> {
+    call: &'a inline::Call,
+    caller: Value,
+    header: Value,
+    resume: Block,
+}
+
+fn emit_call(
+    b: &mut FunctionBuilder<'_>,
+    emitter: &mut Emitter<'_>,
+    control: Control,
+    exit: &mut Exit,
+    call: &inline::Call,
+    remaining: usize,
+) {
+    let caller = emitter.base;
+    let fast = exit.site == 0 && call.fast();
+    if fast {
+        exit.charge_leaf(
+            b,
+            call,
+            control.safe_limit,
+            remaining as i64,
+            control.block_budget,
+        );
+    }
+    let (base, header) = call.enter(b, caller, emitter.spare);
+    let mut child = Emitter {
+        base,
+        opaque: emitter.opaque,
+        spare: emitter.spare,
+        window: call.frame.base + 1,
+        plan: &call.body,
+        module: emitter.module,
+        helpers: emitter.helpers,
+        values: None,
+    };
+    if fast {
+        for &op in &call.body.ops {
+            assert!(!child.operation(b, op, 0, None));
+        }
+        inline::leave(b, base, caller, header, call.returns[0].1.as_ref());
+    } else {
+        // Charge the call before entering the callee. A failed quota check
+        // there must leave a live frame just like a suspended ordinary call.
+        exit.counts[0] = b.ins().iadd_imm_s(exit.counts[0], 1);
+        let resume = b.create_block();
+        for _ in 0..4 {
+            b.append_block_param(resume, types::I64);
+        }
+        emit_graph(
+            b,
+            &mut child,
+            control,
+            exit.counts,
+            Some(Continuation {
+                call,
+                caller,
+                header,
+                resume,
+            }),
+        );
+        b.switch_to_block(resume);
+        exit.counts = std::array::from_fn(|i| b.block_params(resume)[i]);
+    }
+    if fast {
+        exit.counts[0] = b.ins().iadd_imm_s(exit.counts[0], 1);
+    }
+}
+
+fn emit_graph(
+    b: &mut FunctionBuilder<'_>,
+    emitter: &mut Emitter<'_>,
+    control: Control,
+    initial: [Value; 4],
+    continuation: Option<Continuation<'_>>,
+) {
+    let Control {
+        state,
+        publish,
+        limit,
+        headroom,
+        safe_limit,
+        block_budget,
+    } = control;
+    #[cfg(not(test))]
+    let _ = state;
+    let plan = emitter.plan;
+    let site = continuation.as_ref().map_or(0, |c| c.call.site);
     let blocks: Vec<_> = plan
         .region
         .iter()
@@ -538,7 +666,10 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
         .collect();
     // Machine has already paid this entry block. Backedges use its normal
     // header, so every later entry still checks and pays the original cost.
-    b.ins().jump(bodies[0], &arguments(initial));
+    b.ins().jump(
+        if site == 0 { bodies[0] } else { blocks[0].1 },
+        &arguments(initial),
+    );
     for ((region, &(_, block)), &body) in plan.region.iter().zip(&blocks).zip(&bodies) {
         b.switch_to_block(block);
         let mut exit = Exit {
@@ -546,11 +677,23 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
             block: region.id,
             instruction: 0,
             publish,
+            site,
         };
         let stopped = b
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, exit.counts[0], limit);
         exit.check(b, stopped, 5);
+        // Deopt before paying a short callee block. The ordinary executor
+        // will enter it once and can stop at any instruction within it.
+        if site != 0 && block_budget {
+            let left = b.ins().isub(safe_limit, exit.counts[0]);
+            let short = b.ins().icmp_imm_s(
+                IntCC::UnsignedLessThan,
+                left,
+                (region.end - region.start) as i64,
+            );
+            exit.check(b, short, 0);
+        }
         let insufficient =
             b.ins()
                 .icmp_imm_s(IntCC::UnsignedLessThan, exit.counts[1], region.cost as i64);
@@ -570,7 +713,7 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
         b.switch_to_block(body);
         exit.counts = std::array::from_fn(|i| b.block_params(body)[i]);
         exit.instruction = region.first_instruction;
-        if block_budget {
+        if block_budget && site == 0 {
             // attempts never exceeds either bound: entry starts at zero and
             // each preceding block proved its complete segment fits.
             let left = b.ins().isub(safe_limit, exit.counts[0]);
@@ -591,11 +734,20 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
                         .icmp(IntCC::UnsignedGreaterThanOrEqual, exit.counts[0], headroom);
                 exit.check(b, overflow, 6);
             }
-            if let Some(leaf) = plan.leaves.iter().find(|leaf| leaf.pc == pc) {
-                exit.charge_leaf(b, leaf, safe_limit, (region.end - pc) as i64, block_budget);
-                leaf.emit(b, emitter);
+            let call = plan.calls.iter().find(|call| call.pc == pc);
+            if let Some(call) = call {
+                emit_call(b, emitter, control, &mut exit, call, region.end - pc);
+            } else {
+                exit.counts[0] = b.ins().iadd_imm_s(exit.counts[0], 1);
             }
-            exit.counts[0] = b.ins().iadd_imm_s(exit.counts[0], 1);
+            if let Some(c) = &continuation {
+                if let Some((_, result)) = c.call.returns.iter().find(|(index, _)| *index == pc) {
+                    inline::leave(b, emitter.base, c.caller, c.header, result.as_ref());
+                    b.ins().jump(c.resume, &arguments(exit.counts));
+                    terminated = true;
+                    break;
+                }
+            }
             let op = plan.ops[pc];
             if matches!(op.opcode, JUMP | BRANCH) {
                 if op.opcode == JUMP {
@@ -621,11 +773,21 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
             }
             assert!(!emitter.operation(b, op, pc, Some(exit)));
             #[cfg(test)]
-            {
+            if site == 0 {
                 let offset = (std::mem::offset_of!(RunState, written) + (pc / 64) * 8) as u32;
                 let value = load(b, state, types::I64, offset);
                 let value = b.ins().bor_imm_s(value, (1_u64 << (pc % 64)) as i64);
                 store(b, state, offset, value);
+            }
+            // A variable-length call invalidates the segment budget proof.
+            // Resume after the call if the remaining suffix no longer fits.
+            if block_budget && call.is_some_and(|c| site != 0 || !c.fast()) && pc + 1 < region.end {
+                let left = b.ins().isub(safe_limit, exit.counts[0]);
+                let short =
+                    b.ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThan, left, (region.end - pc - 1) as i64);
+                exit.instruction += 1;
+                exit.check(b, short, 0);
             }
         }
         if !terminated {
@@ -637,26 +799,6 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
         b.switch_to_block(block);
         exit.counts = std::array::from_fn(|i| b.block_params(block)[i]);
         exit.finish(b);
-    }
-    b.switch_to_block(publish);
-    let values: [Value; 7] = std::array::from_fn(|i| b.block_params(publish)[i]);
-    for (offset, value) in [
-        std::mem::offset_of!(RunState, attempts),
-        std::mem::offset_of!(RunState, remaining),
-        std::mem::offset_of!(RunState, fixed),
-        std::mem::offset_of!(RunState, blocks),
-        std::mem::offset_of!(RunState, block),
-        std::mem::offset_of!(RunState, instruction),
-    ]
-    .into_iter()
-    .zip(&values[1..])
-    {
-        store(b, state, offset as u32, *value);
-    }
-    if let Some(cache) = &emitter.values {
-        b.ins().jump(cache.exit, &[values[0].into()]);
-    } else {
-        b.ins().return_(&[values[0]]);
     }
 }
 

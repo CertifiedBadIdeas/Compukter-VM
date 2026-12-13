@@ -1432,18 +1432,17 @@ impl Machine {
                             .then(|| {
                                 super::jit::try_execute(
                                     self.image.code(),
-                                    |spare| {
-                                        // Only reuse an already observed depth. Otherwise
-                                        // a real call must establish the stack high-water
-                                        // mark, grow records, or report stack overflow.
-                                        if spare != 0
-                                            && (self.frame_depth
-                                                >= self.maximum_observed_frame_depth
-                                                || self.frame_depth
-                                                    >= self.image.maximum_call_depth()
-                                                || self.frame_depth >= self.frames.len())
-                                        {
-                                            return None;
+                                    |spare, depth| {
+                                        // Only reuse previously observed depth with
+                                        // real frame slots and backed arena storage.
+                                        if depth != 0 {
+                                            let needed = self.frame_depth.checked_add(depth)?;
+                                            if needed > self.maximum_observed_frame_depth
+                                                || needed > self.image.maximum_call_depth()
+                                                || needed > self.frames.len()
+                                            {
+                                                return None;
+                                            }
                                         }
                                         self.frame_arena.jit_windows(reservation, spare)
                                     },
@@ -1475,7 +1474,21 @@ impl Machine {
                         #[cfg(feature = "baseline-jit")]
                         let native = match native {
                             Some(super::jit::Execution::Prefix(run)) => Some(run),
-                            Some(super::jit::Execution::Region(run)) => {
+                            Some(super::jit::Execution::Region(run, path)) => {
+                                if let Some(last) = path.last() {
+                                    let base = self
+                                        .frame_arena
+                                        .materialize_calls(last.base + last.byte_len);
+                                    for mut child in path.iter().copied() {
+                                        child.base += base;
+                                        let parent = &mut self.frames[self.frame_depth - 1];
+                                        parent.block = child.caller_block;
+                                        parent.instruction = child.caller_instruction - 1;
+                                        self.frames[self.frame_depth] = child;
+                                        self.frame_depth += 1;
+                                    }
+                                }
+                                let frame_index = self.frame_depth - 1;
                                 self.executed_instructions += run.state.attempts;
                                 self.consumed_fixed_cost = run.state.fixed;
                                 self.entered_blocks = run.state.blocks;

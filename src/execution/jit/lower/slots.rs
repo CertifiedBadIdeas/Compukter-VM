@@ -39,7 +39,7 @@ pub(super) struct Cache {
 }
 
 fn eligible(plan: &Plan) -> Vec<Cell> {
-    if plan.region.is_empty() || plan.has_heap || !plan.leaves.is_empty() {
+    if plan.region.is_empty() || plan.has_heap || !plan.calls.is_empty() {
         return Vec::new();
     }
     let mut cells = BTreeMap::<(u32, u32), Cell>::new();
@@ -48,7 +48,7 @@ fn eligible(plan: &Plan) -> Vec<Cell> {
         // removing arithmetic frame traffic. Keep them memory-backed.
         let computational = numeric_type(op.opcode).is_some()
             || matches!(op.opcode, BRANCH | COPY_BOOL | COPY_CHAR);
-        for access in access::footprint(op, &plan.copies).expect("verified frame footprint") {
+        access::visit(op, &plan.copies, |access| {
             let cell = cells
                 .entry((access.offset, access.ty.bytes()))
                 .or_insert(Cell {
@@ -64,7 +64,8 @@ fn eligible(plan: &Plan) -> Vec<Cell> {
             cell.write |= access.write;
             cell.uses += 1;
             cell.computational |= computational;
-        }
+        })
+        .expect("verified frame footprint");
     }
     let ranges: Vec<_> = cells.keys().copied().collect();
     let mut cells: Vec<_> = cells

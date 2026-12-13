@@ -1,0 +1,369 @@
+/*
+ * The Compukters Developers
+ * Copyright 2026 Vsevolod Petrov (lazyhat)
+ * Licensed under the Apache License, Version 2.0.
+ */
+//! Bounded direct call graphs. Only a complete callee may enter a plan.
+//! Each side exit identifies a static chain of logical frames in the module.
+use super::*;
+use crate::execution::{
+    image::{ExecutionImage, ResolvedInstruction},
+    machine::Frame,
+};
+
+const MAX_DEPTH: usize = 3;
+const MAX_CALLS: usize = 4;
+const MAX_FRAME: u32 = 96;
+const MAX_BODY: usize = 64;
+
+pub(super) struct Call {
+    pub pc: usize,
+    pub frame: Frame,
+    pub args: Vec<ArgumentTransfer>,
+    pub body: Plan,
+    pub returns: Vec<(usize, Option<Copy>)>,
+    pub site: usize,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Expansion {
+    pub ops: usize,
+    pub blocks: usize,
+    pub calls: usize,
+    pub copies: usize,
+}
+
+impl Plan {
+    /// Extend a nonempty prefix so fallback before the call always has a
+    /// nonzero PC in an already paid block. Planning is transactional.
+    pub(super) fn extend_call(
+        &mut self,
+        image: &ExecutionImage,
+        id: usize,
+        first: usize,
+        limits: &mut Expansion,
+    ) -> Option<Call> {
+        let pc = first + self.ops.len();
+        let mut next = *limits;
+        next.ops += 1;
+        let mut call = Call::read(image, id, pc, 0, &mut next)?;
+        let block = image.block(id)?;
+        let suffix = Self::prefix(
+            image.code(),
+            block.code_start + pc + 1,
+            (block.instruction_count - pc - 1).min(MAX_OPS.checked_sub(next.ops)?),
+        )?;
+        if !suffix.copies.is_empty() {
+            return None;
+        }
+        call.pc = self.ops.len();
+        self.required_bytes = self.required_bytes.max(suffix.required_bytes);
+        self.has_heap |= suffix.has_heap || call.body.has_heap;
+        self.call_marker(&call);
+        self.ops.extend(suffix.ops);
+        #[cfg(test)]
+        self.writes.extend(suffix.writes);
+        *limits = next;
+        Some(call)
+    }
+
+    fn call_marker(&mut self, call: &Call) {
+        for a in &call.args {
+            self.required_bytes = self.required_bytes.max(a.src + u32::from(a.width));
+        }
+        let result = call.returns.iter().find_map(|(_, copy)| copy.as_ref());
+        if let Some(copy) = result {
+            self.required_bytes = self.required_bytes.max(copy.dst + copy.width);
+        }
+        self.ops.push(Operation {
+            opcode: NOP,
+            ..Default::default()
+        });
+        #[cfg(test)]
+        self.writes.push(
+            result
+                .map(|copy| vec![(copy.dst, copy.width)])
+                .unwrap_or_default(),
+        );
+    }
+
+    pub(super) fn register_sites(&mut self, stack: &mut Vec<Frame>, sites: &mut Vec<Box<[Frame]>>) {
+        for call in &mut self.calls {
+            call.frame.base = stack.last().map_or(0, |f| f.base + f.byte_len);
+            stack.push(call.frame);
+            sites.push(stack.clone().into_boxed_slice());
+            call.site = sites.len();
+            call.body.register_sites(stack, sites);
+            stack.pop();
+        }
+    }
+
+    pub(super) fn heap_opcodes(&self, out: &mut std::collections::BTreeMap<u32, String>) {
+        for op in &self.ops {
+            if heap_kind(op.opcode).is_some() {
+                out.entry(op.opcode)
+                    .or_insert_with(|| format!("checked_heap_{}", op.opcode));
+            }
+        }
+        for call in &self.calls {
+            call.body.heap_opcodes(out);
+        }
+    }
+}
+
+impl Call {
+    fn read(
+        image: &ExecutionImage,
+        id: usize,
+        instruction: usize,
+        depth: usize,
+        limits: &mut Expansion,
+    ) -> Option<Self> {
+        if depth >= MAX_DEPTH || limits.calls >= MAX_CALLS {
+            return None;
+        }
+        let ResolvedInstruction::PreparedCall {
+            dst,
+            target,
+            transfers_start,
+            transfers_count,
+            resume_block: usize::MAX,
+        } = *image.instruction(id, instruction)?
+        else {
+            return None;
+        };
+        let caller = image.function(image.block(id)?.function)?;
+        let callee = image.function(target)?;
+        if callee.static_owner.is_some()
+            || !callee.handlers.is_empty()
+            || callee.block_count > 8
+            || callee.result.kind > 4
+            || transfers_count > 8
+            || !(1..=MAX_FRAME).contains(&callee.frame_layout.byte_len)
+            || (dst == u16::MAX) != (callee.result.kind == 0)
+        {
+            return None;
+        }
+        limits.calls += 1;
+        limits.blocks += callee.block_count;
+        if limits.blocks > 16 {
+            return None;
+        }
+        let start = transfers_start as usize;
+        let args = image
+            .code()
+            .arguments
+            .get(start..start.checked_add(transfers_count as usize)?)?;
+        let fits = |offset: u32, width: u32, limit: u32| {
+            offset
+                .checked_add(width)
+                .is_some_and(|end| end <= limit && end <= i32::MAX as u32)
+        };
+        let bytes = callee.frame_layout.byte_len;
+        if args.iter().any(|a| {
+            !matches!(a.kind, 1..=4 | 7)
+                || !matches!(a.width, 4 | 8)
+                || !fits(a.src, a.width.into(), caller.frame_layout.byte_len)
+                || !fits(a.dst, a.width.into(), bytes)
+        }) {
+            return None;
+        }
+        let frame = Frame {
+            function: target,
+            base: 0,
+            byte_len: bytes.next_multiple_of(8),
+            block: callee.first_block,
+            instruction: 0,
+            caller_block: id,
+            caller_instruction: instruction + 1,
+            destination: dst,
+            initializer: None,
+        };
+        let mut body = Plan::default();
+        let mut returns = Vec::new();
+        let blocks = callee.first_block..callee.first_block + callee.block_count;
+        for block_id in blocks.clone() {
+            let block = image.block(block_id)?;
+            limits.ops = limits.ops.checked_add(block.instruction_count)?;
+            if block.function != target
+                || limits.ops > MAX_OPS
+                || body.ops.len() + block.instruction_count > MAX_BODY
+            {
+                return None;
+            }
+            let first = body.ops.len();
+            for pc in 0..block.instruction_count {
+                let op = *image.code().operation(block.code_start + pc)?;
+                let last = pc + 1 == block.instruction_count;
+                if op.opcode == 0 {
+                    match *image.instruction(block_id, pc)? {
+                        ResolvedInstruction::PreparedCall { .. } if !last => {
+                            let mut child = Self::read(image, block_id, pc, depth + 1, limits)?;
+                            child.pc = body.ops.len();
+                            body.has_heap |= child.body.has_heap;
+                            body.call_marker(&child);
+                            body.calls.push(child);
+                            continue;
+                        }
+                        ResolvedInstruction::PreparedReturn { value, .. }
+                            if last && dst != u16::MAX =>
+                        {
+                            let [src] = callee
+                                .frame_layout
+                                .values
+                                .get(value as usize)?
+                                .components
+                                .as_ref()
+                            else {
+                                return None;
+                            };
+                            let [dest] = caller
+                                .frame_layout
+                                .values
+                                .get(dst as usize)?
+                                .components
+                                .as_ref()
+                            else {
+                                return None;
+                            };
+                            let width = src.atom.byte_size();
+                            if src.atom != dest.atom
+                                || caller.registers.get(dst as usize)?.kind != callee.result.kind
+                                || !fits(src.offset, width, bytes)
+                                || !fits(dest.offset, width, caller.frame_layout.byte_len)
+                            {
+                                return None;
+                            }
+                            returns.push((
+                                body.ops.len(),
+                                Some(Copy {
+                                    src: src.offset,
+                                    dst: dest.offset,
+                                    width,
+                                }),
+                            ));
+                        }
+                        ResolvedInstruction::Return { value: u16::MAX }
+                            if last && dst == u16::MAX =>
+                        {
+                            returns.push((body.ops.len(), None))
+                        }
+                        _ => return None,
+                    }
+                    body.ops.push(Operation {
+                        opcode: NOP,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                match op.opcode {
+                    JUMP if last && blocks.contains(&(op.dst as usize)) => {}
+                    BRANCH
+                        if last
+                            && blocks.contains(&(op.lhs as usize))
+                            && blocks.contains(&(op.rhs as usize)) => {}
+                    JUMP | BRANCH => return None,
+                    _ if last => return None,
+                    _ => {}
+                }
+                let mut op = op;
+                if op.opcode == COPIES {
+                    let copies = image.code().copies.get(op.dst as usize..op.lhs as usize)?;
+                    limits.copies += copies.len();
+                    if limits.copies > MAX_OPS {
+                        return None;
+                    }
+                    op.dst = body.copies.len() as u32;
+                    body.copies.extend(copies.iter().map(|c| Copy {
+                        src: c.src,
+                        dst: c.dst,
+                        width: c.width,
+                    }));
+                    op.lhs = body.copies.len() as u32;
+                }
+                let mut valid = true;
+                access::visit(op, &body.copies, |a| {
+                    valid &= fits(a.offset, a.ty.bytes(), bytes)
+                })?;
+                if !valid {
+                    return None;
+                }
+                body.has_heap |= heap_kind(op.opcode).is_some();
+                let previous = body.ops[first..].last();
+                body.ops
+                    .push(access::reuse_read(image.code(), previous, op));
+            }
+            body.region.push(regions::RegionBlock {
+                id: block_id,
+                first_instruction: 0,
+                start: first,
+                end: body.ops.len(),
+                cost: block.fixed_cost,
+            });
+        }
+        if returns.is_empty() || body.required_bytes > bytes {
+            return None;
+        }
+        Some(Self {
+            pc: 0,
+            frame,
+            args: args.to_vec(),
+            body,
+            returns,
+            site: 0,
+        })
+    }
+
+    // Retain the single aggregate guard for pure scalar leaves.
+    pub fn fast(&self) -> bool {
+        self.body.region.len() == 1
+            && self.body.calls.is_empty()
+            && self.body.ops.iter().all(|op| {
+                matches!(op.opcode, COPY32 | COPY64 | IMMEDIATE32 | IMMEDIATE64 | NOP)
+                    || (numeric_type(op.opcode).is_some()
+                        && !matches!(op.opcode, 13 | 14 | 17 | 18 | 105 | 106 | 109 | 110))
+            })
+    }
+
+    pub fn enter(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        caller: Value,
+        spare: Value,
+    ) -> (Value, Value) {
+        let frame = b.ins().iadd_imm_s(spare, i64::from(self.frame.base));
+        let header = load(b, frame, types::I64, 0);
+        let bytes = self.frame.byte_len;
+        let remainder = b.ins().iadd_imm_s(header, -(i64::from(bytes) << 32));
+        store(b, frame, bytes, remainder);
+        let zero = b.ins().iconst(types::I64, 0);
+        for offset in (0..bytes).step_by(8) {
+            store(b, frame, offset, zero);
+        }
+        for a in &self.args {
+            let ty = if a.width == 4 { types::I32 } else { types::I64 };
+            let v = load(b, caller, ty, a.src);
+            store(b, frame, a.dst, v);
+        }
+        (frame, header)
+    }
+}
+
+pub(super) fn leave(
+    b: &mut FunctionBuilder<'_>,
+    frame: Value,
+    caller: Value,
+    header: Value,
+    result: Option<&Copy>,
+) {
+    if let Some(copy) = result {
+        let ty = if copy.width == 4 {
+            types::I32
+        } else {
+            types::I64
+        };
+        let v = load(b, frame, ty, copy.src);
+        store(b, caller, copy.dst, v);
+    }
+    store(b, frame, 0, header);
+}

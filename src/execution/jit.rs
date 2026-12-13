@@ -391,14 +391,14 @@ pub(super) struct HeapAccess<'a> {
     pub heap: &'a mut super::heap::Heap,
 }
 
-pub(super) fn try_execute<'a>(
-    code: &PreparedCode,
-    windows: impl FnOnce(u32) -> Option<(PreparedFrame<'a>, &'a mut [u8])>,
+pub(super) fn try_execute<'a, 'code>(
+    code: &'code PreparedCode,
+    windows: impl FnOnce(u32, usize) -> Option<(PreparedFrame<'a>, Option<PreparedFrame<'a>>)>,
     location: Location,
     budget: &RunBudget,
     heap: Option<HeapAccess<'_>>,
     region_state: impl FnOnce() -> Option<RunState>,
-) -> Option<Execution> {
+) -> Option<Execution<'code>> {
     let Location {
         block,
         code_start,
@@ -413,7 +413,7 @@ pub(super) fn try_execute<'a>(
     let index = owner.claim(key)?;
     let slot = &owner.slots[index];
     if let Some(native) = slot.native.get() {
-        let (mut window, spare) = windows(native.spare_bytes)?;
+        let (mut window, spare) = windows(native.spare_bytes, native.depth)?;
         let frame = &mut window;
         if native.is_region() {
             if frame.jit_bytes().len() < native.required_bytes as usize {
@@ -432,6 +432,11 @@ pub(super) fn try_execute<'a>(
                 state,
                 spare,
             );
+            let path = if execution.site == 0 {
+                &[][..]
+            } else {
+                &native.sites[execution.site - 1][..]
+            };
             let native_attempts = execution.native_attempts;
             let result = execution.finish(frame, heap);
             #[cfg(feature = "jit-diagnostics")]
@@ -458,7 +463,7 @@ pub(super) fn try_execute<'a>(
                 owner.exits[category].fetch_add(1, Ordering::Relaxed);
             }
             owner.record_native(native_attempts);
-            return Some(Execution::Region(result));
+            return Some(Execution::Region(result, path));
         }
         if native.len > block_len.checked_sub(instruction)?
             || native.len as u64 > budget.limit.min(budget.headroom)
@@ -630,9 +635,9 @@ pub(crate) fn canceled_jobs() -> u64 {
     admission::CANCELED.load(Ordering::Relaxed)
 }
 
-pub(super) enum Execution {
+pub(super) enum Execution<'code> {
     Prefix(SimpleRun),
-    Region(lower::RegionRun),
+    Region(lower::RegionRun, &'code [super::machine::Frame]),
 }
 
 #[cfg(feature = "guest-benchmark")]

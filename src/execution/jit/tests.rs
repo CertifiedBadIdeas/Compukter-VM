@@ -82,7 +82,9 @@ fn compare_run(
 
 #[test]
 fn generated_numeric_operations_match_interpreter_edge_bits_and_random_inputs() {
-    for opcode in (1..=142).filter(|&op| lower::numeric_type(op).is_some()) {
+    for opcode in (1..=142)
+        .filter(|&op| lower::numeric_type(op).is_some() || matches!(op, I32_TO_F64 | U32_TO_F64))
+    {
         let code = simple_code(
             &(0..4)
                 .map(|i| Operation {
@@ -98,6 +100,7 @@ fn generated_numeric_operations_match_interpreter_edge_bits_and_random_inputs() 
             0_u64,
             1,
             u64::MAX,
+            0x7fff_ffff,
             0x8000_0000,
             0x8000_0000_0000_0000,
             0xffff_ffff,
@@ -249,7 +252,7 @@ fn compiled_entry_checks_short_frames_budgets_and_accounting_headroom() {
         for (limit, headroom) in [(3, 8), (8, 3), (4, 4)] {
             let actual = try_execute(
                 &code,
-                |size| arena.jit_windows(reservation, size),
+                |size, _| arena.jit_windows(reservation, size),
                 Location {
                     block: None,
                     code_start: 0,
@@ -290,7 +293,7 @@ fn hotness_publication_and_executable_lifetime_are_shared_across_threads() {
                 for _ in 0..HOT {
                     let _ = try_execute(
                         &code,
-                        |size| arena.jit_windows(reservation, size),
+                        |size, _| arena.jit_windows(reservation, size),
                         Location {
                             block: None,
                             code_start: 0,
@@ -588,11 +591,6 @@ fn inline_leaf_and_post_call_backedge_preserve_every_cut_and_restore() {
             .get_or_init(|| Arc::new(JitState::default()));
         for instruction in [0, 2] {
             let plan = lower::Plan::region_from(&image, 1, instruction);
-            if divide {
-                // A potentially trapping callee retains the real frame.
-                assert!(plan.is_none());
-                continue;
-            }
             let native = lower::compile(plan.unwrap(), Reservation::acquire().unwrap()).unwrap();
             assert!(native.spare_bytes > 8);
             let key = image.block(1).unwrap().code_start + instruction;
@@ -601,9 +599,7 @@ fn inline_leaf_and_post_call_backedge_preserve_every_cut_and_restore() {
                 .set(Arc::new(native))
                 .unwrap();
         }
-        if divide {
-            continue;
-        }
+
         for limit in 0..=19 {
             for budget in image.minimum_slice_cost()..=image.minimum_slice_cost() + 13 {
                 let mut a = Machine::new_untraced(image.clone()).unwrap();
@@ -658,4 +654,87 @@ fn inline_leaf_and_post_call_backedge_preserve_every_cut_and_restore() {
         assert_eq!(after.hits - before.hits, 1);
         assert_eq!(after.attempts - before.attempts, 11);
     }
+}
+
+#[test]
+fn inline_nested_loop_deoptimizes_after_writes_and_on_bounds_failure() {
+    let image = ExecutionImage::admit(
+        fixtures::jit_nested_array_loop_artifact(),
+        fixtures::profile(),
+    )
+    .unwrap();
+    let owner = image
+        .code()
+        .jit
+        .get_or_init(|| Arc::new(JitState::default()));
+    // Isolate this region from background compilation of other entries.
+    for slot in &owner.slots {
+        slot.progress.store(FINISHED, Ordering::Relaxed);
+    }
+    let compiled = lower::compile(
+        lower::Plan::region(&image, 2).unwrap(),
+        Reservation::acquire().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(compiled.depth, 2);
+    assert!(compiled.has_heap);
+    let key = image.block(2).unwrap().code_start;
+    owner.slots[owner.claim(key).unwrap()]
+        .native
+        .set(Arc::new(compiled))
+        .unwrap();
+    let mut native_fault = false;
+    for limit in 0..=70 {
+        for budget in [
+            image.minimum_slice_cost(),
+            image.minimum_slice_cost() + 4,
+            64,
+            1024,
+        ] {
+            let new = || {
+                let mut vm = Machine::new_untraced(image.clone()).unwrap();
+                vm.start(&[]).unwrap();
+                vm
+            };
+            let mut reference = new();
+            let mut candidate = new();
+            candidate.jit_enabled = true;
+            for (step, cut) in [limit, 1, 7, 23, 128, 128].into_iter().enumerate() {
+                let before = statistics(image.code());
+                let x = reference
+                    .run_slice_with_retirement_limit(budget, 8, cut)
+                    .unwrap();
+                let y = candidate
+                    .run_slice_with_retirement_limit(budget, 8, cut)
+                    .unwrap();
+                assert_eq!(x, y, "limit={limit} budget={budget} step={step}");
+                let bytes = checkpoint(&candidate);
+                let expected = checkpoint(&reference);
+                assert!(
+                    expected == bytes,
+                    "checkpoint at limit={limit} budget={budget} step={step}, first mismatch {:?}",
+                    expected.iter().zip(&bytes).position(|(a, b)| a != b)
+                );
+                if limit == 70 && budget == 1024 && step == 0 {
+                    // The third pass traps in the innermost array load.
+                    // Ordinary exception construction resumes on the next slice.
+                    let stats = statistics(image.code());
+                    assert_eq!(stats.hits - before.hits, 1);
+                    assert_eq!(stats.attempts - before.attempts, 40);
+                }
+                if x.is_terminal() {
+                    assert_eq!(x, Outcome::UncaughtException);
+                    native_fault = true;
+                    break;
+                }
+                let mut reader = Reader::new(&bytes, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+                let mut restored = new();
+                restored.jit_enabled = step % 2 == 1;
+                restored.restore_checkpoint_state(&mut reader).unwrap();
+                reader.finish().unwrap();
+                candidate = restored;
+            }
+        }
+    }
+    assert!(native_fault);
 }

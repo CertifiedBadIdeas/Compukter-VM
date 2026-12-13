@@ -40,6 +40,8 @@ pub(super) const JUMP: u32 = 86;
 pub(super) const BRANCH: u32 = 87;
 pub(super) const COPY_BOOL: u32 = 88;
 pub(super) const COPY_CHAR: u32 = 89;
+pub(super) const I32_TO_F64: u32 = 90;
+pub(super) const U32_TO_F64: u32 = 91;
 pub(super) const FIELD_GET: u32 = 200;
 pub(super) const FIELD_SET: u32 = 208;
 pub(super) const ARRAY_LOAD: u32 = 216;
@@ -495,6 +497,16 @@ fn prepare_extra(
     };
     let simple = || -> Option<Operation> {
         Some(match instruction {
+            Convert {
+                form: form @ (0 | 1),
+                dst,
+                src,
+            } => op(
+                if *form == 0 { I32_TO_F64 } else { U32_TO_F64 },
+                offset(function, u32::from(*dst), 4)?,
+                offset(function, u32::from(*src), 1)?,
+                0,
+            ),
             Nop => op(NOP, 0, 0, 0),
             Jump { target } => op(JUMP, u32::try_from(*target).ok()?, 0, 0),
             Branch {
@@ -931,6 +943,8 @@ pub(super) fn execute_frame(
     }
     match op.opcode {
         NOP => Ok(()),
+        I32_TO_F64 => write!(numeric::i32_to_f64(read!(i32, op.lhs))),
+        U32_TO_F64 => write!(f64::from(read!(u32, op.lhs))),
         COPY32 => write!(read!(u32, op.lhs)),
         COPY64 => write!(read!(u64, op.lhs)),
         COPY_BOOL => {

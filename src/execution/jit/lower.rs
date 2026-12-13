@@ -23,16 +23,18 @@ use std::{io, sync::Mutex};
 mod access;
 #[cfg(feature = "jit-diagnostics")]
 mod dump;
-mod leaf;
+mod inline;
+use crate::execution::machine::Frame;
 mod regions;
 #[cfg(feature = "guest-benchmark")]
 pub(super) use regions::benchmark_block_budget;
 pub(super) mod slots;
 pub(in crate::execution) use regions::{RegionRun, RunState};
 
+#[derive(Default)]
 pub(super) struct Plan {
     region: Vec<regions::RegionBlock>,
-    leaves: Vec<leaf::Leaf>,
+    calls: Vec<inline::Call>,
     ops: Vec<Operation>,
     copies: Vec<Copy>,
     required_bytes: u32,
@@ -74,16 +76,7 @@ impl Plan {
     }
 
     fn prefix(code: &PreparedCode, start: usize, length: usize) -> Option<Self> {
-        let mut result = Self {
-            region: Vec::new(),
-            leaves: Vec::new(),
-            ops: Vec::new(),
-            copies: Vec::new(),
-            required_bytes: 0,
-            has_heap: false,
-            #[cfg(test)]
-            writes: Vec::new(),
-        };
+        let mut result = Self::default();
         for index in 0..length.min(MAX_OPS) {
             let mut op = *code.operation(start.checked_add(index)?)?;
             if op.opcode == COPIES {
@@ -104,26 +97,29 @@ impl Plan {
                 }
                 op.lhs = result.copies.len() as u32;
             }
-            let Some(accesses) = access::footprint(op, &result.copies) else {
-                break;
-            };
-            result.has_heap |= heap_kind(op.opcode).is_some();
-            for access in &accesses {
-                let end = access.offset.checked_add(access.ty.bytes())?;
-                if end > i32::MAX as u32 {
-                    return None;
-                }
+            #[cfg(test)]
+            let mut writes = Vec::new();
+            if access::visit(op, &result.copies, |access| {
+                let end = access.offset.saturating_add(access.ty.bytes());
                 result.required_bytes = result.required_bytes.max(end);
+                #[cfg(test)]
+                if access.write {
+                    writes.push((access.offset, access.ty.bytes()));
+                }
+            })
+            .is_none()
+            {
+                break;
+            }
+            if result.required_bytes > i32::MAX as u32 {
+                return None;
             }
             #[cfg(test)]
-            result.writes.push(
-                accesses
-                    .iter()
-                    .filter(|a| a.write)
-                    .map(|a| (a.offset, a.ty.bytes()))
-                    .collect(),
-            );
-            result.ops.push(op);
+            result.writes.push(writes);
+            result.has_heap |= heap_kind(op.opcode).is_some();
+            result
+                .ops
+                .push(access::reuse_read(code, result.ops.last(), op));
             if matches!(op.opcode, JUMP | BRANCH) {
                 break;
             }
@@ -193,10 +189,12 @@ impl JITMemoryProvider for LimitedMemory {
 pub(super) struct CompiledRun {
     _owner: ModuleOwner,
     _reservation: Reservation,
-    entry: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> u64,
+    entry: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, *mut u8) -> u64,
     pub(super) has_heap: bool,
     region: bool,
     pub(super) spare_bytes: u32,
+    pub(super) depth: usize,
+    pub(super) sites: Vec<Box<[Frame]>>,
     pub len: usize,
     pub required_bytes: u32,
     pub code_bytes: usize,
@@ -225,20 +223,21 @@ impl CompiledRun {
         frame: &mut PreparedFrame<'_>,
         heap: Option<HeapAccess<'_>>,
         state: *mut u8,
-        spare: &mut [u8],
+        mut spare: Option<PreparedFrame<'_>>,
     ) -> (u64, Option<InstructionFailure>) {
-        if self.spare_bytes != 0 {
-            assert!(!self.has_heap && spare.len() >= self.spare_bytes as usize);
-            // SAFETY: the two disjoint windows are borrowed for this call.
-            // Each inlined leaf is bounded by the validated spare window.
-            (
-                unsafe { (self.entry)(frame.jit_bytes().as_mut_ptr(), spare.as_mut_ptr(), state) },
-                None,
-            )
-        } else if self.has_heap {
+        let mut spare = spare.as_mut().map(PreparedFrame::jit_view);
+        let spare_ptr = if self.spare_bytes == 0 {
+            core::ptr::null_mut()
+        } else {
+            let view = spare.as_mut().expect("borrowed inline frames");
+            assert!(view.reborrow().jit_bytes().len() >= self.spare_bytes as usize);
+            view.as_mut_ptr()
+        };
+        if self.has_heap {
             let access = heap.expect("heap plan requires a scoped heap borrow");
             let mut context = HeapContext {
                 frame: frame.jit_view(),
+                spare,
                 image: access.image,
                 heap: access.heap,
                 failure: None,
@@ -248,14 +247,19 @@ impl CompiledRun {
             // SAFETY: Plan bounds all frame operands. Heap callouts borrow the
             // invocation context synchronously, without allocation/GC/frame resize.
             // The module owner and all borrowed storage remain alive until return.
-            let status = unsafe { (self.entry)(base, opaque, state) };
+            let status = unsafe { (self.entry)(base, opaque, state, spare_ptr) };
             (status, context.failure)
         } else {
             // SAFETY: this plan emits bounded frame operations and never reads the
             // unused null context. The private entry has exactly this signature.
             (
                 unsafe {
-                    (self.entry)(frame.jit_bytes().as_mut_ptr(), core::ptr::null_mut(), state)
+                    (self.entry)(
+                        frame.jit_bytes().as_mut_ptr(),
+                        core::ptr::null_mut(),
+                        state,
+                        spare_ptr,
+                    )
                 },
                 None,
             )
@@ -270,7 +274,7 @@ impl CompiledRun {
     ) -> SimpleRun {
         assert!(frame.jit_bytes().len() >= self.required_bytes as usize);
         assert!(!self.region);
-        let (status, failure) = self.invoke(frame, heap, core::ptr::null_mut(), &mut []);
+        let (status, failure) = self.invoke(frame, heap, core::ptr::null_mut(), None);
         let detail = status as u32 as usize;
         let reason = status >> 32;
         let (done, pc, end) = match reason {
@@ -312,6 +316,7 @@ impl CompiledRun {
 // Rust owns rich errors and all admission-specific heap state. Native code sees
 // only an opaque invocation pointer and a success/failure bit, never a heap base.
 struct HeapContext<'frame, 'heap> {
+    spare: Option<crate::execution::frame::JitFrame<'frame>>,
     frame: crate::execution::frame::JitFrame<'frame>,
     image: &'heap crate::execution::image::ExecutionImage,
     heap: &'heap mut crate::execution::heap::Heap,
@@ -323,11 +328,22 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
     dst: u32,
     lhs: u32,
     rhs: u32,
+    window: u32,
 ) -> u32 {
     // SAFETY: only private generated calls use this symbol; execute supplies a
     // live, exclusive context for precisely the synchronous native invocation.
     let context = unsafe { &mut *context.cast::<HeapContext<'_, '_>>() };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut frame = if window == 0 {
+            context.frame.reborrow()
+        } else {
+            context
+                .spare
+                .as_mut()
+                .expect("inline window")
+                .reborrow()
+                .window((window - 1) as usize)
+        };
         crate::execution::machine::prepared_execution::execute_heap_opcode::<OPCODE>(
             Operation {
                 opcode: OPCODE,
@@ -335,7 +351,7 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
                 lhs,
                 rhs,
             },
-            &mut context.frame.reborrow(),
+            &mut frame,
             context.image,
             context.heap,
         )
@@ -561,7 +577,7 @@ fn number(
     }
 }
 
-pub(super) fn compile(plan: Plan, mut reservation: Reservation) -> Result<CompiledRun, String> {
+pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<CompiledRun, String> {
     let mut settings = settings::builder();
     settings
         .set("opt_level", "speed")
@@ -576,12 +592,10 @@ pub(super) fn compile(plan: Plan, mut reservation: Reservation) -> Result<Compil
         .map_err(|e| e.to_string())?;
     let bytes = Arc::new(AtomicUsize::new(0));
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-    let helpers: std::collections::BTreeMap<_, _> = plan
-        .ops
-        .iter()
-        .filter(|op| heap_kind(op.opcode).is_some())
-        .map(|op| (op.opcode, format!("checked_heap_{}", op.opcode)))
-        .collect();
+    let mut helpers = std::collections::BTreeMap::new();
+    plan.heap_opcodes(&mut helpers);
+    let mut sites = Vec::new();
+    plan.register_sites(&mut Vec::new(), &mut sites);
     for (&opcode, name) in &helpers {
         builder.symbol(name, heap_helper(opcode));
     }
@@ -597,7 +611,7 @@ pub(super) fn compile(plan: Plan, mut reservation: Reservation) -> Result<Compil
     helper_signature.params.push(AbiParam::new(pointer_type));
     helper_signature
         .params
-        .extend([AbiParam::new(types::I32); 3]);
+        .extend([AbiParam::new(types::I32); 4]);
     helper_signature.returns.push(AbiParam::new(types::I32));
     let helpers = helpers
         .into_iter()
@@ -615,6 +629,7 @@ pub(super) fn compile(plan: Plan, mut reservation: Reservation) -> Result<Compil
         .push(AbiParam::new(module.target_config().pointer_type()));
     ctx.func.signature.params.push(AbiParam::new(pointer_type));
     ctx.func.signature.params.push(AbiParam::new(pointer_type));
+    ctx.func.signature.params.push(AbiParam::new(pointer_type));
     ctx.func.signature.returns.push(AbiParam::new(types::I64));
     let id = module
         .declare_function("run", Linkage::Local, &ctx.func.signature)
@@ -628,10 +643,13 @@ pub(super) fn compile(plan: Plan, mut reservation: Reservation) -> Result<Compil
         let base = b.block_params(block)[0];
         let opaque = b.block_params(block)[1];
         let state = b.block_params(block)[2];
+        let spare = b.block_params(block)[3];
         let values = slots::Cache::new(&plan, &mut b, base);
         let mut emitter = Emitter {
             base,
             opaque,
+            spare,
+            window: 0,
             plan: &plan,
             module,
             helpers: &helpers,
@@ -676,11 +694,12 @@ pub(super) fn compile(plan: Plan, mut reservation: Reservation) -> Result<Compil
         .len();
     module.finalize_definitions().map_err(|e| e.to_string())?;
     let pointer = module.get_finalized_function(id);
-    // SAFETY: lowering declared exactly fn(frame_pointer, opaque_context) -> u64 with native calling convention.
+    // SAFETY: lowering declared exactly fn(frame_pointer, opaque_context, counters, spare_frames) -> u64 with native calling convention.
     let entry = unsafe {
-        std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> u64>(
-            pointer,
-        )
+        std::mem::transmute::<
+            *const u8,
+            unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, *mut u8) -> u64,
+        >(pointer)
     };
     drop(locked);
     reservation.settle(bytes.load(Ordering::Relaxed));
@@ -690,7 +709,14 @@ pub(super) fn compile(plan: Plan, mut reservation: Reservation) -> Result<Compil
         entry,
         has_heap: plan.has_heap,
         region: !plan.region.is_empty(),
-        spare_bytes: plan.leaves.iter().map(|l| l.bytes + 8).max().unwrap_or(0),
+        spare_bytes: sites
+            .iter()
+            .filter_map(|path| path.last())
+            .map(|f| f.base + f.byte_len + 8)
+            .max()
+            .unwrap_or(0),
+        depth: sites.iter().map(|p| p.len()).max().unwrap_or(0),
+        sites,
         len: plan.ops.len(),
         required_bytes: plan.required_bytes,
         code_bytes,
@@ -705,6 +731,8 @@ pub(super) fn compile(plan: Plan, mut reservation: Reservation) -> Result<Compil
 struct Emitter<'a> {
     base: Value,
     opaque: Value,
+    spare: Value,
+    window: u32,
     plan: &'a Plan,
     module: &'a mut JITModule,
     helpers: &'a std::collections::BTreeMap<u32, cranelift_module::FuncId>,
@@ -725,6 +753,8 @@ impl Emitter<'_> {
             module,
             helpers,
             values,
+            window,
+            ..
         } = self;
         let (base, opaque) = (*base, *opaque);
         if let Some(ty) = numeric_type(op.opcode) {
@@ -736,9 +766,11 @@ impl Emitter<'_> {
             let helper = module.declare_func_in_func(helpers[&op.opcode], b.func);
             let operands =
                 [op.dst, op.lhs, op.rhs].map(|value| b.ins().iconst(types::I32, value as i64));
-            let call = b
-                .ins()
-                .call(helper, &[opaque, operands[0], operands[1], operands[2]]);
+            let offset = b.ins().iconst(types::I32, i64::from(*window));
+            let call = b.ins().call(
+                helper,
+                &[opaque, operands[0], operands[1], operands[2], offset],
+            );
             let failed = b.inst_results(call)[0];
             guard(b, failed, 4, pc, exit);
             return false;
@@ -760,6 +792,15 @@ impl Emitter<'_> {
                     );
                     guard(b, bad, 2, pc, exit);
                 }
+                slots::write(b, base, values.as_ref(), op.dst, value);
+            }
+            I32_TO_F64 | U32_TO_F64 => {
+                let input = slots::read(b, base, values.as_ref(), types::I32, op.lhs);
+                let value = if op.opcode == I32_TO_F64 {
+                    b.ins().fcvt_from_sint(types::F64, input)
+                } else {
+                    b.ins().fcvt_from_uint(types::F64, input)
+                };
                 slots::write(b, base, values.as_ref(), op.dst, value);
             }
             IMMEDIATE32 | IMMEDIATE64 => {

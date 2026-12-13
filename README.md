@@ -343,7 +343,10 @@ selects the tier again during restore. Checkpoints contain only logical state.
 
 Checked field and array prefixes are eligible even with just one to three operations.
 Short numerical prefixes still need four operations or a qualifying connected region.
-All storage accesses retain the same heap, type, null and bounds checks.
+The first storage access performs the original heap, type, null and bounds
+checks. An identical adjacent read can reuse the checked result when its
+receiver and index have not been overwritten, including partial aliases.
+The second instruction still retires and writes its own destination.
 
 A prepared program lazily owns 256 hot-entry slots. Each entry probes its
 hashed slot and one adjacent slot before falling back. Claims remain permanent
@@ -366,7 +369,7 @@ then must become hot again. Unsupported entries and compiler errors finish their
 slots and retain interpretation. Plan construction and submission use a cold outlined helper; the ready native
 entry retains its thin dispatch path. No compile
 job owns a Guest heap, frame, host binding or strong program reference.
-Untraced entries prefer connected regions spanning at most 16 same-function blocks,
+Untraced entries prefer connected regions spanning at most 16 blocks including inline callees,
 including loops. A continuation inside a paid block can start a region.
 Control-flow edges to the same block always target its full, charged entry.
 Admission prefers a reachable native cycle, or an acyclic plan
@@ -418,16 +421,25 @@ heap packing is embedded in shared code. A failed callout exits at its exact PC
 with earlier frame and heap writes retained. Allocation, initialization, host
 operations, GC and general calls remain interpreter boundaries.
 
-Heap-free regions can inline up to four direct scalar calls, one per block,
-between supported caller segments. The callee must consist of a single
-non-trapping block of at most 16 operations plus return, with at most eight
-scalar arguments and a frame of at most 64 bytes. All callee instructions
-count toward the region limit. The executor requires an already observed
-stack depth and a backed free window disjoint from the caller. Generated
-code reproduces frame allocation and release bytes for exact checkpoints.
-If the budget or accounting headroom cannot cover the callee, execution
-returns to the call site before charging it. The ordinary call path can then
-suspend inside the callee and checkpoint its real frame.
+A region can inline up to four direct call sites and three nested levels.
+The outer site must have supported instructions on both sides within its
+block. A callee must fit in eight blocks, 64 operations and a 96-byte frame,
+with at most eight numeric or reference arguments and a numeric or Unit
+result. Every expansion counts against the shared region limits. Branches,
+loops, checked arithmetic and checked heap operations are eligible. Static
+initialization, suspension, local exception handlers and operations requiring
+allocation keep the ordinary call path.
+
+Inline execution requires already observed stack depth, available frame
+records and backed free storage disjoint from the caller. The generated
+code writes the same frame and free-list bytes as ordinary push and pop.
+Straight-line non-trapping scalar leaves can use a single guard before the
+call. Other callees check block entry and recheck the caller's remaining
+budget on return. A short callee block exits before payment. Each native
+exit identifies the active call chain using immutable module metadata.
+The executor publishes those frames and the exact PC before handling a
+fault, suspending or continuing in the interpreter. Prior writes stay in
+place. The checkpoint format contains only ordinary VM state.
 
 Heap-free numeric regions without inlined calls promote at most 64 exact typed frame ranges to SSA
 for the current invocation. Arithmetic and checked values are selected; copy-only

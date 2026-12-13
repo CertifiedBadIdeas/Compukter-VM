@@ -156,6 +156,17 @@ fn native_mixed_heap_regions_preserve_checks_fault_order_and_prior_effects() {
             let store = *code.operation(1).unwrap();
             let load = *code.operation(2).unwrap();
             let mut variants = vec![code, simple_code(&[load]), simple_code(&[store, load])];
+            // Test real reuse and invalidation by partial receiver/index aliases.
+            let mut repeated = simple_code(&[store, load, Operation { dst: 24, ..load }]);
+            if let Some(field) = field {
+                repeated.fields = vec![*field].into_boxed_slice();
+            }
+            variants.push(repeated);
+            if field.is_none() {
+                for dst in [1, 5] {
+                    variants.push(simple_code(&[store, Operation { dst, ..load }, load]));
+                }
+            }
             if kind == 7 {
                 // Reads of zero-initialized non-null references must trap even
                 // without a preceding store. This also exercises NON_NULL flags.
