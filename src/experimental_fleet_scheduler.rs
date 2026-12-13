@@ -3310,7 +3310,7 @@ fn run_worker(
                     discovered = true;
                     let native = if request.namespace.as_ref() == "compukters"
                         && request.name.as_ref() == "network"
-                        && (request.abi_major, request.abi_minor) == (1, 0)
+                        && (request.abi_major, request.abi_minor) == (2, 0)
                     {
                         let mut net = network.lock().unwrap_or_else(|e| e.into_inner());
                         net.handles(id).then(|| {

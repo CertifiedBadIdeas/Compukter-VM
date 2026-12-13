@@ -85,6 +85,7 @@ impl Topology {
 }
 
 struct Frame {
+    last: bool,
     source: u64,
     bytes: Box<[u8]>,
 }
@@ -179,8 +180,9 @@ impl Network {
     fn purge(&mut self, changed: impl Fn(u64) -> bool) {
         // Purge original identities before reusing a machine or address.
         self.tx.retain(|&src, send| {
+            let had_targets = !send.targets.is_empty();
             send.targets.retain(|&target| !changed(target));
-            if changed(src) || send.targets.is_empty() {
+            if changed(src) || (had_targets && send.targets.is_empty()) {
                 self.ready
                     .push_back((src, send.key, failure("Detached frame port")));
                 return false;
@@ -238,8 +240,18 @@ impl Network {
         self.calls += 1;
         let key = (r.task_id, r.id);
         let invalid = || Some(failure("Invalid frame request"));
-        if matches!((r.operation, r.arguments.as_ref()), (0, [])) {
-            return Some(ReplyValue::Bool(self.endpoints.contains_key(&id)));
+        let port = self.topology.ports.get(&id);
+        let connected = port.is_some_and(|p| self.topology.segments[&p.segment].members.len() >= 2);
+        match (r.operation, r.arguments.as_ref()) {
+            (0, []) => return Some(ReplyValue::Bool(connected)),
+            (3, []) => {
+                return Some(port.map_or_else(
+                    || failure("Detached frame port"),
+                    |p| ReplyValue::I64(p.address as i64),
+                ))
+            }
+            _ if !connected => return Some(failure("Disconnected frame port")),
+            _ => {}
         }
         let Some(endpoint) = self.endpoints.get_mut(&id) else {
             return Some(failure("Detached frame port"));
@@ -271,8 +283,10 @@ impl Network {
                     }
                     _ => return invalid(),
                 };
-                if targets.is_empty() {
-                    return Some(failure("No frame peer"));
+                // An unknown unicast still occupies the cable. Transmission success must
+                // not disclose which other interfaces are listening.
+                if b[0] == 1 && address == port.address {
+                    return invalid();
                 }
                 self.tx.insert(
                     id,
@@ -316,9 +330,13 @@ impl Network {
                 .is_some_and(|f| f.source == peer && f.bytes.len() == size)
         {
             data[1] += 1;
-            data.extend_from_slice(&inbox.pop_front().unwrap().bytes);
+            let frame = inbox.pop_front().unwrap();
+            data.extend_from_slice(&frame.bytes);
             self.copies -= 1;
             self.bytes -= size;
+            if frame.last {
+                break;
+            }
         }
         ReplyValue::Bytes(data.into())
     }
@@ -363,7 +381,7 @@ impl Network {
                 continue;
             }
             let tx = self.tx.remove(&id).unwrap();
-            let copies = tx.count * tx.targets.len();
+            let copies = tx.count * tx.targets.len().max(1);
             let bytes = tx.data.len() * tx.targets.len();
             if admitted + copies > COPIES
                 || self.copies + copies > RETAINED
@@ -377,6 +395,9 @@ impl Network {
             usage.0 += tx.count;
             usage.1 += tx.data.len();
             admitted += copies;
+            if tx.targets.is_empty() {
+                self.dropped += tx.count as u64;
+            }
             let size = tx.data.len() / tx.count;
             for to in tx.targets {
                 if port.directional && !self.topology.links.contains(&(id, to)) {
@@ -387,6 +408,7 @@ impl Network {
                     self.copies += 1;
                     self.bytes += size;
                     let frame = Frame {
+                        last: n + 1 == tx.count,
                         source: port.address,
                         bytes: tx.data[n * size..(n + 1) * size].into(),
                     };
@@ -512,7 +534,7 @@ mod tests {
             id: operation.into(),
             namespace: "compukters".into(),
             name: "network".into(),
-            abi_major: 1,
+            abi_major: 2,
             abi_minor: 0,
         }
     }
@@ -630,5 +652,40 @@ mod tests {
         );
         net.remove(3);
         assert!(!net.handles(3));
+    }
+
+    #[test]
+    fn address_survives_disconnect_and_unknown_peers_are_not_an_oracle() {
+        let mut net = Network::default();
+        net.replace(topology(1, 1, None));
+        assert!(matches!(
+            net.request(1, &call(3, vec![])),
+            Some(ReplyValue::I64(1))
+        ));
+        assert!(matches!(
+            net.request(1, &call(0, vec![])),
+            Some(ReplyValue::Bool(false))
+        ));
+        assert!(matches!(
+            net.request(1, &call(2, vec![])),
+            Some(ReplyValue::Failure(..))
+        ));
+        net.replace(topology(3, 1, None));
+        assert!(net.request(1, &send(99, 1, &[42])).is_none());
+        net.advance();
+        assert!(matches!(
+            net.ready.pop_front(),
+            Some((1, _, ReplyValue::Unit))
+        ));
+        assert_eq!((net.delivered, net.dropped, net.copies), (0, 1, 0));
+        for n in 1..=2 {
+            assert!(net.request(1, &send(2, 1, &[n])).is_none());
+            net.advance();
+        }
+        // Separate IP packets must not silently become one envelope.
+        for n in 1..=2 {
+            assert!(matches!(net.read(2), ReplyValue::Bytes(b) if b[1]==1 && b[10..]==[n]));
+        }
+        assert!(net.endpoints[&3].inbox.is_empty());
     }
 }
