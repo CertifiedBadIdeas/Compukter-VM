@@ -43,6 +43,7 @@ pub(crate) enum InputPredicate {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RedstoneWaiter {
+    scope: u64,
     task: TaskId,
     request: RequestId,
     side: u8,
@@ -51,6 +52,7 @@ struct RedstoneWaiter {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RedstoneWakeup {
+    pub scope: u64,
     pub task: TaskId,
     pub request: RequestId,
     pub level: u8,
@@ -89,15 +91,13 @@ impl RedstoneDevice {
         self.confirmed_output
     }
 
-    pub(crate) fn cancel_requests(&mut self, mut matches: impl FnMut(TaskId, RequestId) -> bool) {
-        self.waiters
-            .retain(|waiter| !matches(waiter.task, waiter.request));
+    pub(crate) fn cancel_scope(&mut self, scope: u64) {
+        self.waiters.retain(|w| w.scope != scope);
     }
-
-    pub(crate) fn contains_waiter(&self, task: TaskId, request: RequestId) -> bool {
+    pub(crate) fn contains_waiter(&self, scope: u64, task: TaskId, request: RequestId) -> bool {
         self.waiters
             .iter()
-            .any(|waiter| waiter.task == task && waiter.request == request)
+            .any(|waiter| waiter.scope == scope && waiter.task == task && waiter.request == request)
     }
 
     pub(crate) fn confirm_output(&mut self, packed: u32) -> Result<(), RedstoneError> {
@@ -127,6 +127,7 @@ impl RedstoneDevice {
             let level = self.input(waiter.side)?;
             if predicate_matches(waiter.predicate, level) {
                 ready.push(RedstoneWakeup {
+                    scope: waiter.scope,
                     task: waiter.task,
                     request: waiter.request,
                     level,
@@ -142,45 +143,72 @@ impl RedstoneDevice {
 
     pub(crate) fn register_changed(
         &mut self,
+        scope: u64,
         task: TaskId,
         request: RequestId,
         side: u8,
     ) -> Result<WaitRegistration, RedstoneError> {
-        self.register(task, request, side, InputPredicate::Changed, false)
+        self.register(scope, task, request, side, InputPredicate::Changed, false)
     }
 
     pub(crate) fn register_exact(
         &mut self,
+        scope: u64,
         task: TaskId,
         request: RequestId,
         side: u8,
         signal: u8,
     ) -> Result<WaitRegistration, RedstoneError> {
-        self.register(task, request, side, InputPredicate::Exact(signal), true)
+        self.register(
+            scope,
+            task,
+            request,
+            side,
+            InputPredicate::Exact(signal),
+            true,
+        )
     }
 
     pub(crate) fn register_at_least(
         &mut self,
+        scope: u64,
         task: TaskId,
         request: RequestId,
         side: u8,
         signal: u8,
     ) -> Result<WaitRegistration, RedstoneError> {
-        self.register(task, request, side, InputPredicate::AtLeast(signal), true)
+        self.register(
+            scope,
+            task,
+            request,
+            side,
+            InputPredicate::AtLeast(signal),
+            true,
+        )
     }
 
     pub(crate) fn register_at_most(
         &mut self,
+        scope: u64,
         task: TaskId,
         request: RequestId,
         side: u8,
         signal: u8,
     ) -> Result<WaitRegistration, RedstoneError> {
-        self.register(task, request, side, InputPredicate::AtMost(signal), true)
+        self.register(
+            scope,
+            task,
+            request,
+            side,
+            InputPredicate::AtMost(signal),
+            true,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register(
         &mut self,
+        scope: u64,
         task: TaskId,
         request: RequestId,
         side: u8,
@@ -197,7 +225,7 @@ impl RedstoneDevice {
         if self
             .waiters
             .iter()
-            .any(|waiter| waiter.task == task && waiter.request == request)
+            .any(|waiter| waiter.scope == scope && waiter.task == task && waiter.request == request)
         {
             return Err(RedstoneError::DuplicateWaiter);
         }
@@ -209,6 +237,7 @@ impl RedstoneDevice {
             return Err(RedstoneError::WaiterLimit);
         }
         self.waiters.push(RedstoneWaiter {
+            scope,
             task,
             request,
             side,
@@ -290,7 +319,7 @@ mod tests {
         device
             .submit_input(input_packet(1, [7, 0, 0, 0, 0, 0]))
             .unwrap();
-        device.register_changed(task(1), request(1), 0).unwrap();
+        device.register_changed(0, task(1), request(1), 0).unwrap();
 
         assert!(device
             .submit_input(input_packet(2, [7, 3, 0, 0, 0, 0]))
@@ -298,6 +327,7 @@ mod tests {
             .is_empty());
         assert_eq!(
             vec![RedstoneWakeup {
+                scope: 0,
                 task: task(1),
                 request: request(1),
                 level: 8,
@@ -317,19 +347,25 @@ mod tests {
 
         assert_eq!(
             WaitRegistration::Ready(7),
-            device.register_exact(task(3), request(3), 0, 7).unwrap(),
+            device.register_exact(0, task(3), request(3), 0, 7).unwrap(),
         );
         assert_eq!(
             WaitRegistration::Pending,
-            device.register_at_least(task(2), request(2), 0, 8).unwrap(),
+            device
+                .register_at_least(0, task(2), request(2), 0, 8)
+                .unwrap(),
         );
         assert_eq!(
             WaitRegistration::Pending,
-            device.register_at_least(task(1), request(1), 0, 8).unwrap(),
+            device
+                .register_at_least(0, task(1), request(1), 0, 8)
+                .unwrap(),
         );
         assert_eq!(
             WaitRegistration::Ready(7),
-            device.register_at_most(task(4), request(4), 0, 7).unwrap(),
+            device
+                .register_at_most(0, task(4), request(4), 0, 7)
+                .unwrap(),
         );
         assert_eq!(
             vec![task(1), task(2)],
@@ -352,15 +388,15 @@ mod tests {
         assert_eq!(Err(RedstoneError::InvalidSide), device.input(6));
         assert_eq!(
             WaitRegistration::Pending,
-            device.register_exact(task(1), request(1), 0, 1).unwrap(),
+            device.register_exact(0, task(1), request(1), 0, 1).unwrap(),
         );
         assert_eq!(
             Err(RedstoneError::DuplicateWaiter),
-            device.register_changed(task(1), request(1), 1),
+            device.register_changed(0, task(1), request(1), 1),
         );
         assert_eq!(
             Err(RedstoneError::WaiterLimit),
-            device.register_changed(task(2), request(2), 1),
+            device.register_changed(0, task(2), request(2), 1),
         );
         assert_eq!(
             Err(RedstoneError::ReservedBits),

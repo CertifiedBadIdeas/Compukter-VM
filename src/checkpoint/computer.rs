@@ -197,9 +197,11 @@ impl ComputerMachine {
         Self::checkpoint_binding_identity(&self.addon_bindings)?.write(writer)?;
         self.initial_file_capability.write(writer)?;
         self.inspection_file_capability.write(writer)?;
+        self.local.write(writer)?;
         self.sessions.len().write(writer)?;
         for frame in &self.sessions {
             frame.scope_id.write(writer)?;
+            frame.local.write(writer)?;
             frame.executable.is_some().write(writer)?;
             if let Some((path, artifact)) = &frame.executable {
                 path.write(writer)?;
@@ -256,6 +258,7 @@ impl ComputerMachine {
         {
             return Err(CheckpointError::Incompatible);
         }
+        let local = LocalRuntime::read(reader)?;
         let count = usize::read(reader)?;
         if count == 0 || count > process_limits.maximum_depth as usize {
             return Err(CheckpointError::Limit);
@@ -267,6 +270,7 @@ impl ComputerMachine {
             .map_err(|_| CheckpointError::Allocation)?;
         for index in 0..count {
             let scope_id = u64::read(reader)?;
+            let state = LocalProcess::read(reader)?;
             let executable = if bool::read(reader)? {
                 Some((VirtualPath::read(reader)?, VerifiedArtifact::read(reader)?))
             } else {
@@ -283,6 +287,7 @@ impl ComputerMachine {
                     .map_err(|_| CheckpointError::Incompatible)?;
             let session = Session::read_checkpoint_state(admitted, reader)?;
             sessions.push(ProcessFrame {
+                local: state,
                 scope_id,
                 session,
                 executable,
@@ -318,6 +323,7 @@ impl ComputerMachine {
             root_artifact,
             machine_identity: Arc::new(()),
             sessions,
+            local,
             terminal,
             standard_streams,
             redstone,
@@ -362,7 +368,8 @@ impl ComputerMachine {
             return Err(CheckpointError::Limit);
         }
         let count = self.sessions.len() as u64;
-        if self.process_starts == 0
+        if !self.local_valid()
+            || self.process_starts == 0
             || self.process_starts > self.process_limits.maximum_starts
             || self.process_starts > i64::MAX as u64
             || count.checked_mul(u64::from(self.profile.heap_bytes))
@@ -410,14 +417,15 @@ impl ComputerMachine {
         } else if self.active_terminal_event.is_some() {
             return Err(invalid());
         }
-        for (task, request) in self.redstone.checkpoint_waiters() {
+        for (scope, task, request) in self.redstone.checkpoint_waiters() {
             if !self.sessions.iter().any(|frame| {
-                matches!(
-                    frame
-                        .session
-                        .checkpoint_host_request_operation(task, request),
-                    Some((TERMINAL_NAMESPACE, REDSTONE_NAME, REDSTONE_ABI_MAJOR, 1..=4))
-                )
+                frame.scope_id == scope
+                    && matches!(
+                        frame
+                            .session
+                            .checkpoint_host_request_operation(task, request),
+                        Some((TERMINAL_NAMESPACE, REDSTONE_NAME, REDSTONE_ABI_MAJOR, 1..=4))
+                    )
             }) {
                 return Err(invalid());
             }
@@ -425,7 +433,6 @@ impl ComputerMachine {
         let mut scopes = std::collections::BTreeSet::new();
         for (frame_index, frame) in self.sessions.iter().enumerate() {
             if frame.scope_id >= self.process_starts
-                || (frame_index > 0 && self.sessions[frame_index - 1].scope_id >= frame.scope_id)
                 || !scopes.insert(frame.scope_id)
                 || frame.compiler_diagnostics.len()
                     > self.process_limits.maximum_diagnostic_utf16_code_units
@@ -594,6 +601,57 @@ mod tests {
         let restored = ComputerMachine::read_checkpoint_state(context, &mut reader).unwrap();
         reader.finish().unwrap();
         restored
+    }
+
+    #[test]
+    fn supervised_processes_resume_with_a_single_retirement_budget() {
+        let limits = FileSystemLimits::default();
+        let owner = FileCapability::new(VirtualPath::root(), FileRights::OWNER);
+        let mut fs = ComputerFileSystem::with_limits(limits);
+        let child = fixtures::two_block_artifact(1, 1);
+        let bytes = crate::test_encode::encode_artifact(child.decoded()).unwrap();
+        fs.write_file(
+            &owner,
+            &VirtualPath::parse_utf8("/home/child", &limits).unwrap(),
+            &bytes,
+            true,
+        )
+        .unwrap();
+        let parent =
+            fixtures::process_v4_spawn_artifact(&"/home/child".encode_utf16().collect::<Vec<_>>());
+        let mut c =
+            ComputerMachine::start_in_filesystem(parent, profile(), &[], &[], fs, owner).unwrap();
+        for _ in 0..32 {
+            let (event, n) = c
+                .advance_with_retirement_count(10000, 10000, 16, 2)
+                .unwrap();
+            assert!(n <= 2);
+            if event == ComputerAdvanceOutcome::ProcessEntered(1) {
+                break;
+            }
+        }
+        assert_eq!(2, c.sessions.len());
+        assert!(c.sessions[0].pending_process.is_none());
+        assert!(c.sessions[1].local.background);
+        let mut restored = round_trip(&c);
+        assert_same_state(&c, &restored);
+        for _ in 0..32 {
+            let event = c
+                .advance_with_retirement_count(10000, 10000, 16, 2)
+                .unwrap();
+            assert_eq!(
+                event,
+                restored
+                    .advance_with_retirement_count(10000, 10000, 16, 2)
+                    .unwrap()
+            );
+            assert!(event.1 <= 2);
+            if let ComputerAdvanceOutcome::Halted(Some(ComputerValue::I32(pid))) = event.0 {
+                assert_eq!(pid, 2);
+                return;
+            }
+        }
+        panic!("parent never received its child pid");
     }
 
     fn assert_same_state(first: &ComputerMachine, second: &ComputerMachine) {
@@ -1162,7 +1220,7 @@ mod tests {
             ComputerMachine::start(fixtures::nested_call_artifact(), profile(), &[], &[]).unwrap();
         original
             .redstone
-            .register_changed(TaskId::ROOT, RequestId::new(99).unwrap(), 0)
+            .register_changed(0, TaskId::ROOT, RequestId::new(99).unwrap(), 0)
             .unwrap();
         assert_eq!(
             Err(CheckpointError::InvalidState),

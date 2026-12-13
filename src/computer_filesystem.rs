@@ -232,6 +232,68 @@ pub(super) fn copy_request(request: HostRequestView<'_>) -> Result<TerminalReque
     })
 }
 
+enum DeviceEntry {
+    Directory(Vec<Box<str>>),
+    Description(String),
+}
+
+impl ComputerMachine {
+    pub(super) fn writable_path(&self, units: &[u16]) -> Result<VirtualPath, FileSystemError> {
+        let path = self.parse_path(units)?;
+        if path.components().next() == Some("dev") {
+            return Err(FileSystemError::ReadOnly);
+        }
+        Ok(path)
+    }
+
+    // Snapshot device descriptions on open. Reading a node never consumes input or packets.
+    fn device_entry(
+        &self,
+        path: &VirtualPath,
+        rights: FileRights,
+    ) -> Result<DeviceEntry, FileSystemError> {
+        use DeviceEntry::*;
+        if !self.initial_file_capability.permits(path, rights) {
+            return Err(FileSystemError::PermissionDenied);
+        }
+        let dir = |entries: &[&str]| Directory(entries.iter().map(|s| Box::from(*s)).collect());
+        let parts: Vec<_> = path.components().collect();
+        let sides = ["front", "back", "left", "right", "top", "bottom"];
+        match parts.as_slice() {
+            ["dev"] => Ok(dir(&[
+                "by-name", "by-side", "net", "redstone", "tty0", "virtual",
+            ])),
+            ["dev", "tty0"] => Ok(Description("foreground terminal\n".into())),
+            ["dev", "redstone"] => Ok(Description("local redstone I/O\n".into())),
+            ["dev", "net"] => Ok(dir(&["eth0", "eth1"])),
+            ["dev", "net", nic @ ("eth0" | "eth1")] => {
+                Ok(Description(format!("network interface slot {nic}\n")))
+            }
+            ["dev", "by-side"] => Ok(dir(&sides)),
+            ["dev", "by-side", side] if sides.contains(side) => {
+                Ok(Description(format!("peripheral slot {side}\n")))
+            }
+            ["dev", "by-name"] => Ok(dir(&[])),
+            ["dev", "virtual"] => {
+                let mut names: Vec<Box<str>> = self
+                    .sessions
+                    .iter()
+                    .filter_map(|f| f.local.device_name().map(Into::into))
+                    .collect();
+                names.sort_unstable();
+                Ok(Directory(names))
+            }
+            ["dev", "virtual", name] => self
+                .sessions
+                .iter()
+                .find(|f| f.local.device_name() == Some(*name))
+                .map(|f| Description(format!("local mailbox pid {}\n", f.local.pid)))
+                .ok_or(FileSystemError::NotFound),
+            _ => Err(FileSystemError::NotFound),
+        }
+    }
+}
+
 impl ComputerMachine {
     pub(super) fn transfer_capacity(
         &self,
@@ -259,9 +321,16 @@ impl ComputerMachine {
         Ok(())
     }
     fn open_read_transfer(&mut self, path: VirtualPath) -> Result<i32, FileSystemError> {
-        let bytes = self
-            .filesystem
-            .read_snapshot(&self.initial_file_capability, &path)?;
+        let bytes = if path.components().next() == Some("dev") {
+            let entry = self.device_entry(&path, FileRights::READ)?;
+            let DeviceEntry::Description(text) = entry else {
+                return Err(FileSystemError::IsDirectory);
+            };
+            crate::shared_bytes::SharedBytes::new(text.into_bytes().into())
+        } else {
+            self.filesystem
+                .read_snapshot(&self.initial_file_capability, &path)?
+        };
         if bytes.len() as u64 > self.filesystem.limits().maximum_file_bytes {
             return Err(FileSystemError::QuotaExceeded);
         }
@@ -355,7 +424,7 @@ impl ComputerMachine {
             return Err(FileSystemError::QuotaExceeded);
         }
         // Borrow the separate fields directly: no repeated whole-file cloning.
-        let index = self.sessions.len() - 1;
+        let index = self.local.active;
         let (path, revision) = (path.clone(), *revision);
         let FileTransfer::Write { bytes, .. } = self.sessions[index].file_transfers.get(id)? else {
             unreachable!()
@@ -392,7 +461,22 @@ impl ComputerMachine {
         Ok(result)
     }
     fn open_directory_transfer(&mut self, path: VirtualPath) -> Result<i32, FileSystemError> {
-        let names = self.filesystem.list(&self.initial_file_capability, &path)?;
+        let names = if path.components().next() == Some("dev") {
+            let DeviceEntry::Directory(names) = self.device_entry(&path, FileRights::LIST)? else {
+                return Err(FileSystemError::NotDirectory);
+            };
+            names
+        } else {
+            let mut names = self.filesystem.list(&self.initial_file_capability, &path)?;
+            if path == VirtualPath::root() && !names.iter().any(|n| &**n == "dev") {
+                names.push("dev".into());
+                names.sort_unstable();
+            }
+            names
+        };
+        if names.len() > self.filesystem.limits().maximum_directory_entries as usize {
+            return Err(FileSystemError::QuotaExceeded);
+        }
         let resource = FileTransfer::Directory {
             path,
             names,
@@ -466,9 +550,21 @@ impl ComputerMachine {
         use FileSystemV2Operation::*;
         match operation {
             Stat(units) => {
-                let metadata = self
-                    .parse_path(&units)
-                    .and_then(|p| self.filesystem.stat(&self.initial_file_capability, &p));
+                let metadata = self.parse_path(&units).and_then(|p| {
+                    if p.components().next() != Some("dev") {
+                        return self.filesystem.stat(&self.initial_file_capability, &p);
+                    }
+                    let (kind, logical_size) = match self.device_entry(&p, FileRights::INSPECT)? {
+                        DeviceEntry::Description(text) => (NodeKind::File, text.len() as u64),
+                        DeviceEntry::Directory(_) => (NodeKind::Directory, 0),
+                    };
+                    Ok(NodeMetadata {
+                        kind,
+                        logical_size,
+                        executable: false,
+                        generation: self.filesystem.generation(),
+                    })
+                });
                 let bytes = match metadata {
                     Ok(NodeMetadata {
                         kind,
@@ -518,12 +614,14 @@ impl ComputerMachine {
                     Validate(p) => self.parse_path(&p).map(|_| 0),
                     OpenRead(p) => self.parse_path(&p).and_then(|p| self.open_read_transfer(p)),
                     OpenWrite(p) => self
-                        .parse_path(&p)
+                        .writable_path(&p)
                         .and_then(|p| self.open_write_transfer(p)),
                     OpenDirectory(p) => self
                         .parse_path(&p)
                         .and_then(|p| self.open_directory_transfer(p)),
-                    OpenMove(p) => self.parse_path(&p).and_then(|p| self.open_move_transfer(p)),
+                    OpenMove(p) => self
+                        .writable_path(&p)
+                        .and_then(|p| self.open_move_transfer(p)),
                     Size(h) => self
                         .active_frame()
                         .file_transfers
@@ -537,18 +635,18 @@ impl ComputerMachine {
                     Commit(h) => self.commit_transfer(h).map(|_| 0),
                     Close(h) => self.active_frame_mut().file_transfers.close(h).map(|_| 0),
                     CreateDirectory(p) => self
-                        .parse_path(&p)
+                        .writable_path(&p)
                         .and_then(|p| {
                             self.filesystem
                                 .create_directory(&self.initial_file_capability, &p)
                         })
                         .map(|_| 0),
                     Remove(p) => self
-                        .parse_path(&p)
+                        .writable_path(&p)
                         .and_then(|p| self.filesystem.remove(&self.initial_file_capability, &p))
                         .map(|_| 0),
                     Move(h, p, replace) => self
-                        .parse_path(&p)
+                        .writable_path(&p)
                         .and_then(|p| self.move_transfer(h, p, replace))
                         .map(|_| 0),
                     Stat(_) | Read(..) | NextEntry(_) => unreachable!(),

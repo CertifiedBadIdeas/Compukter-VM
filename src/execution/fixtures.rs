@@ -4747,14 +4747,17 @@ pub(crate) fn process_copy_executable_artifact() -> VerifiedArtifact {
 }
 
 pub(crate) fn process_v2_run_artifact(path: &[u16], encoded_args: &[u16]) -> VerifiedArtifact {
-    process_launch_artifact(path, encoded_args, false)
+    process_launch_artifact(path, encoded_args, 0)
 }
 
 pub(crate) fn process_v3_exec_artifact(path: &[u16], encoded_args: &[u16]) -> VerifiedArtifact {
-    process_launch_artifact(path, encoded_args, true)
+    process_launch_artifact(path, encoded_args, 3)
 }
 
-fn process_launch_artifact(path: &[u16], encoded_args: &[u16], replace: bool) -> VerifiedArtifact {
+pub(crate) fn process_v4_spawn_artifact(path: &[u16]) -> VerifiedArtifact {
+    process_launch_artifact(path, &[0, 0], 4)
+}
+fn process_launch_artifact(path: &[u16], encoded_args: &[u16], operation: u32) -> VerifiedArtifact {
     let string = ValueType {
         kind: 7,
         flags: 0,
@@ -4778,7 +4781,7 @@ fn process_launch_artifact(path: &[u16], encoded_args: &[u16], replace: bool) ->
                 Instruction::CapabilityCallAsync {
                     dst: 2,
                     capability: 0,
-                    operation: if replace { 3 } else { 0 },
+                    operation,
                     args: Box::new([0, 1]),
                     resume_block: 1,
                 },
@@ -4839,10 +4842,18 @@ fn process_launch_artifact(path: &[u16], encoded_args: &[u16], replace: bool) ->
             artifact.capabilities.push(crate::artifact::Capability {
                 namespace: 0,
                 name: 1,
-                abi_major: if replace { 3 } else { 2 },
+                abi_major: match operation {
+                    0 => 2,
+                    3 => 3,
+                    _ => 4,
+                },
                 minimum_abi_minor: 0,
                 flags: 1,
-                operation_count: if replace { 4 } else { 3 },
+                operation_count: match operation {
+                    0 => 3,
+                    3 => 4,
+                    _ => 19,
+                },
             });
             artifact.manifest.required_capabilities = 1;
             artifact.manifest.maximum_host_requests = 1;

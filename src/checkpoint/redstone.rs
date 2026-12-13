@@ -20,6 +20,7 @@ use super::*;
 use crate::execution::checkpoint::{checkpoint_enum, checkpoint_struct, CheckpointError, Result};
 checkpoint_enum!(InputPredicate { 0 => Changed; 1 => Exact(v0); 2 => AtLeast(v0); 3 => AtMost(v0); });
 checkpoint_struct!(RedstoneWaiter {
+    scope,
     task,
     request,
     side,
@@ -32,10 +33,10 @@ checkpoint_struct!(RedstoneDevice {
     maximum_waiters
 });
 impl RedstoneDevice {
-    pub(crate) fn checkpoint_waiters(&self) -> impl Iterator<Item = (TaskId, RequestId)> + '_ {
+    pub(crate) fn checkpoint_waiters(&self) -> impl Iterator<Item = (u64, TaskId, RequestId)> + '_ {
         self.waiters
             .iter()
-            .map(|waiter| (waiter.task, waiter.request))
+            .map(|waiter| (waiter.scope, waiter.task, waiter.request))
     }
     pub(crate) fn validate_checkpoint(&self, expected: &Self) -> Result<()> {
         let mut identities = std::collections::BTreeSet::new();
@@ -46,7 +47,7 @@ impl RedstoneDevice {
             || self.waiters.iter().any(|waiter| {
                 waiter.task.get() == 0
                     || waiter.request.get() == 0
-                    || !identities.insert((waiter.task, waiter.request))
+                    || !identities.insert((waiter.scope, waiter.task, waiter.request))
                     || validate_side(waiter.side).is_err()
                     || match waiter.predicate {
                         InputPredicate::Changed => false,
@@ -71,10 +72,16 @@ mod tests {
         let mut original = RedstoneDevice::new(4);
         original.confirm_output(123).unwrap();
         original
-            .register_changed(TaskId::ROOT, RequestId::new(7).unwrap(), 2)
+            .register_changed(0, TaskId::ROOT, RequestId::new(7).unwrap(), 2)
             .unwrap();
         original
-            .register_exact(TaskId::new(2).unwrap(), RequestId::new(8).unwrap(), 2, 10)
+            .register_exact(
+                0,
+                TaskId::new(2).unwrap(),
+                RequestId::new(8).unwrap(),
+                2,
+                10,
+            )
             .unwrap();
         let mut writer = Writer::new(4096);
         original.write(&mut writer).unwrap();

@@ -1019,6 +1019,10 @@ impl Encoder {
     }
 
     fn request(&mut self, request: &OwnedRequest) {
+        if request.scope != 0 {
+            self.u32(0);
+            self.u64(request.scope);
+        }
         self.u32(request.task_id);
         self.u64(request.id);
         self.bytes(request.namespace.as_bytes());
@@ -1393,6 +1397,7 @@ mod tests {
     #[test]
     fn request_wire_form_owns_exact_utf16_code_units() {
         let outcome = OwnedOutcome::HostRequestBatch(vec![OwnedRequest {
+            scope: 0,
             task_id: 1,
             id: 9,
             namespace: "c".to_owned(),
@@ -1417,6 +1422,7 @@ mod tests {
     #[test]
     fn request_batch_wire_keeps_lww_group_and_entries() {
         let outcome = OwnedOutcome::HostRequestBatch(vec![OwnedRequest {
+            scope: 0,
             task_id: 2,
             id: 11,
             namespace: "c".to_owned(),

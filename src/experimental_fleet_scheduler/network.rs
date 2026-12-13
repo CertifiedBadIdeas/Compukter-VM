@@ -697,6 +697,7 @@ mod tests {
     }
     fn call(operation: u32, arguments: Vec<ComputerValue>) -> ComputerHostRequest {
         ComputerHostRequest {
+            scope: 0,
             merge: crate::ComputerHostMerge::Ordinary,
             operation,
             arguments: arguments.into(),

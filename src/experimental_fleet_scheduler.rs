@@ -3180,7 +3180,7 @@ fn run_worker(
                 }
             }
             ComputerAdvanceOutcome::SliceExhausted => {
-                if !progressed {
+                if !progressed && !actor.machine.ready_peer() {
                     // A genuinely empty slice must not spin through the frame.
                     actor.remaining = 0;
                 } else {
@@ -3229,9 +3229,7 @@ fn run_worker(
                             }
                         } else {
                             if actor.inspecting.insert(key) {
-                                actor
-                                    .request_scopes
-                                    .insert(key, *actor.scopes.last().expect("root scope"));
+                                actor.request_scopes.insert(key, request.scope);
                                 discovered = true;
                                 if !publish(
                                     &events,
@@ -3304,9 +3302,7 @@ fn run_worker(
                     actor.requests_left -= cost.units;
                     actor.inspected.remove(&key);
                     actor.pending.insert(key);
-                    actor
-                        .request_scopes
-                        .insert(key, *actor.scopes.last().expect("root scope"));
+                    actor.request_scopes.insert(key, request.scope);
                     discovered = true;
                     let native = if request.namespace.as_ref() == "compukters"
                         && request.name.as_ref() == "network"
@@ -3432,7 +3428,7 @@ fn run_worker(
                 if budget_exhausted {
                     actor.request_budget_exhausted = true;
                     actor.parked = false;
-                } else if !progressed && !discovered {
+                } else if !progressed && !discovered && !actor.machine.ready_peer() {
                     actor.parked = true;
                 } else {
                     ready(id, actor, &mut queue);
@@ -3451,21 +3447,25 @@ fn run_worker(
                         }
                     }
                     ComputerAdvanceOutcome::ProcessExited(scope) => {
-                        if actor.scopes.len() <= 1 || actor.scopes.last() != Some(scope) {
+                        if actor.scopes.len() <= 1
+                            || !actor.scopes.contains(scope)
+                            || actor.scopes.first() == Some(scope)
+                        {
                             Some(Err("process exit scope mismatch"))
                         } else {
-                            actor.scopes.pop();
+                            actor.scopes.retain(|s| s != scope);
                             Some(Ok(*scope))
                         }
                     }
                     ComputerAdvanceOutcome::ProcessReplaced { previous, current } => {
-                        if actor.scopes.last() != Some(previous)
+                        if !actor.scopes.contains(previous)
                             || current <= previous
                             || actor.scopes.contains(current)
                         {
                             Some(Err("process replacement scope mismatch"))
                         } else {
-                            *actor.scopes.last_mut().expect("root scope") = *current;
+                            actor.scopes.retain(|s| s != previous);
+                            actor.scopes.push(*current);
                             Some(Ok(*previous))
                         }
                     }

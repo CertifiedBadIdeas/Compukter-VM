@@ -18,6 +18,9 @@
 
 use std::sync::Arc;
 
+mod local;
+use local::{LocalProcess, LocalRuntime};
+
 use crate::filesystem::ExecutableRevision;
 use crate::process::{OwnedCapabilityBinding, MAXIMUM_ADDON_CAPABILITIES};
 use crate::redstone::{RedstoneDevice, RedstoneError, WaitRegistration};
@@ -131,6 +134,7 @@ pub enum ComputerValue {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputerHostRequest {
+    pub scope: u64,
     pub task_id: u32,
     pub id: u64,
     pub namespace: Box<str>,
@@ -349,6 +353,7 @@ pub struct ComputerMachine {
     root_artifact: VerifiedArtifact,
     machine_identity: Arc<()>,
     sessions: Vec<ProcessFrame>,
+    local: LocalRuntime,
     terminal: TerminalDevice,
     standard_streams: StandardStreams,
     redstone: RedstoneDevice,
@@ -374,6 +379,7 @@ pub struct ComputerMachine {
 
 #[derive(Debug)]
 struct ProcessFrame {
+    local: LocalProcess,
     scope_id: u64,
     session: Session,
     executable: Option<(VirtualPath, VerifiedArtifact)>,
@@ -462,6 +468,7 @@ impl ComputerMachine {
             frame.session.fleet_quiescent(|task, request| {
                 let identity = Some((task, request));
                 frame.pending_process == identity
+                    || frame.local.receiving == identity
                     || frame.pending_terminal_event == identity
                     || frame.pending_stdio_read == identity
                     || self.pending_compilation.as_ref().is_some_and(|pending| {
@@ -469,8 +476,7 @@ impl ComputerMachine {
                             && pending.task == task
                             && pending.request == request
                     })
-                    || (index + 1 == self.sessions.len()
-                        && self.redstone.contains_waiter(task, request))
+                    || self.redstone.contains_waiter(frame.scope_id, task, request)
                     || self.external_requests.iter().any(|route| {
                         route.scope_id == frame.scope_id
                             && route.task_id == task.get()
@@ -482,7 +488,9 @@ impl ComputerMachine {
 
     #[cfg(feature = "experimental-fleet-scheduler")]
     pub fn fleet_process_scopes(&self) -> Vec<u64> {
-        self.sessions.iter().map(|frame| frame.scope_id).collect()
+        let mut scopes: Vec<_> = self.sessions.iter().map(|frame| frame.scope_id).collect();
+        scopes.sort_unstable();
+        scopes
     }
 
     /// Confirmed world output after accepted fleet commands have drained.
@@ -661,7 +669,9 @@ impl ComputerMachine {
         Ok(Self {
             root_artifact: artifact,
             machine_identity: Arc::new(()),
+            local: LocalRuntime::default(),
             sessions: vec![ProcessFrame {
+                local: LocalProcess::root(),
                 scope_id: 0,
                 session,
                 executable: None,
@@ -721,7 +731,11 @@ impl ComputerMachine {
             .submit_input(packet)
             .map_err(|_| ComputerError::InvalidRedstoneRequest)?;
         for wakeup in wakeups {
-            self.active_session_mut()
+            self.sessions
+                .iter_mut()
+                .find(|f| f.scope_id == wakeup.scope)
+                .ok_or(ComputerError::InvalidRedstoneRequest)?
+                .session
                 .resume_internal_for(
                     wakeup.task,
                     wakeup.request,
@@ -760,7 +774,8 @@ impl ComputerMachine {
         add_counter(
             &mut snapshot.mutable_execution_resident_bytes,
             (self.external_requests.capacity() as u64)
-                .saturating_mul(std::mem::size_of::<ExternalRequestRoute>() as u64),
+                .saturating_mul(std::mem::size_of::<ExternalRequestRoute>() as u64)
+                .saturating_add(self.local.retained_log_bytes()),
             &mut snapshot.counters_saturated,
         );
         if let Some(compilation) = &self.pending_compilation {
@@ -773,7 +788,10 @@ impl ComputerMachine {
         for frame in &self.sessions {
             add_counter(
                 &mut snapshot.mutable_execution_resident_bytes,
-                frame.file_transfers.resident_bytes(),
+                frame
+                    .file_transfers
+                    .resident_bytes()
+                    .saturating_add(frame.local.resident()),
                 &mut snapshot.counters_saturated,
             );
             let resource = frame.session.resource_snapshot();
@@ -1039,6 +1057,7 @@ impl ComputerMachine {
         &mut self,
         line: &[u16],
     ) -> Result<(), CanonicalLineSubmissionError> {
+        self.local.active = self.foreground();
         if !self.terminal.input_is_empty() || self.active_terminal_event.is_some() {
             return Err(CanonicalLineSubmissionError::InputBusy);
         }
@@ -1057,7 +1076,7 @@ impl ComputerMachine {
             if limit <= 0 {
                 return Err(CanonicalLineSubmissionError::PartialInput);
             }
-            let owner = InputOwner::new(self.sessions.len(), task);
+            let owner = InputOwner::new(self.local.active + 1, task);
             self.standard_streams
                 .ensure_raw_owner(owner)
                 .map_err(|_| CanonicalLineSubmissionError::InputBusy)?;
@@ -1085,7 +1104,7 @@ impl ComputerMachine {
             .active_frame()
             .pending_stdio_read
             .ok_or(CanonicalLineSubmissionError::NoPendingRead)?;
-        let owner = InputOwner::new(self.sessions.len(), task);
+        let owner = InputOwner::new(self.local.active + 1, task);
         let line = self
             .standard_streams
             .submit_complete_line(owner, line, &mut self.terminal)?;
@@ -1109,14 +1128,20 @@ impl ComputerMachine {
             && event.modifiers().bits() & TerminalModifiers::CONTROL != 0
         {
             if event.action() == TerminalKeyAction::Press && self.pending_termination.is_none() {
-                let shell = self.sessions.iter().rposition(|frame| {
-                    frame
-                        .executable
-                        .as_ref()
-                        .is_some_and(|(path, _)| path.to_string() == "/bin/shell")
-                });
+                let shell = self.sessions[..=self.foreground()]
+                    .iter()
+                    .rposition(|frame| {
+                        frame
+                            .executable
+                            .as_ref()
+                            .is_some_and(|(path, _)| path.to_string() == "/bin/shell")
+                    });
                 let index = shell.map_or(1, |index| index + 1);
-                self.pending_termination = self.sessions.get(index).map(|frame| frame.scope_id);
+                self.pending_termination = self
+                    .sessions
+                    .get(index)
+                    .filter(|frame| !frame.local.background)
+                    .map(|frame| frame.scope_id);
                 if self.pending_termination.is_some() {
                     // Input queued for the killed command must not be replayed into its parent shell.
                     while self.terminal.poll_input().is_some() {}
@@ -1152,7 +1177,7 @@ impl ComputerMachine {
         if self.active_terminal_event.is_some() {
             return Err(ComputerError::ActiveTerminalEvent);
         }
-        let owner = InputOwner::new(self.sessions.len(), task);
+        let owner = InputOwner::new(self.local.active + 1, task);
         self.standard_streams
             .begin_raw_wait(owner)
             .map_err(ComputerError::TerminalInputBusy)?;
@@ -1211,7 +1236,7 @@ impl ComputerMachine {
     }
 
     fn terminal_finish_event_for(&mut self, task: TaskId) -> Result<(), ComputerError> {
-        let owner = InputOwner::new(self.sessions.len(), task);
+        let owner = InputOwner::new(self.local.active + 1, task);
         if self.active_terminal_event_owner != Some(owner) {
             return Err(ComputerError::NoActiveTerminalEvent);
         }
@@ -1332,8 +1357,9 @@ impl ComputerMachine {
                 {
                     self.pending_compilation = None;
                 }
+                self.local.active = self.foreground();
                 let outcome = self.finish_child(ProcessCompletion::Exited(130))?;
-                if self.sessions.len() == index {
+                if self.foreground() + 1 == index {
                     self.pending_termination = None;
                     // A raw-terminal child may leave its cursor inside an editor grid.
                     // Resume below its visible output before the parent shell resumes.
@@ -1357,6 +1383,15 @@ impl ComputerMachine {
         if let Some(outcome) = self.advance_termination()? {
             return Ok(outcome);
         }
+        self.select_process();
+        if self.active_frame().local.killed {
+            return self.finish_child(ProcessCompletion::Exited(137));
+        }
+        let retirement_limit = if self.local.supervised {
+            retirement_limit.min(4096)
+        } else {
+            retirement_limit
+        };
         if self.active_frame().pending_stdio_read.is_some()
             && self.advance_pending_stdio()? != ComputerAdvanceOutcome::WaitingForTerminalEvent
         {
@@ -1378,14 +1413,12 @@ impl ComputerMachine {
         let pending_stdio_read = self.active_frame().pending_stdio_read;
         let pending_terminal_event = self.active_frame().pending_terminal_event;
         let compilation_pending = self.pending_compilation.is_some();
+        let pending_receive = self.active_frame().local.receiving;
         let redstone = &self.redstone;
         let scope_id = self.active_frame().scope_id;
         let external_requests = &self.external_requests;
         let (internal, mut external) = {
-            let (outcome, count) = self
-                .sessions
-                .last_mut()
-                .expect("a computer always has a root process")
+            let (outcome, count) = self.sessions[self.local.active]
                 .session
                 .advance_with_retired(guest_budget, maintenance_budget, retirement_limit)
                 .map_err(ComputerError::Run)?;
@@ -1403,8 +1436,9 @@ impl ComputerMachine {
                         (is_raw_terminal(request) && pending_terminal_event == Some(identity))
                             || (is_stdio(request) && pending_stdio_read == Some(identity))
                             || (is_compiler(request) && compilation_pending)
+                            || (is_process(request) && pending_receive == Some(identity))
                             || (is_redstone_local(request)
-                                && redstone.contains_waiter(identity.0, identity.1))
+                                && redstone.contains_waiter(scope_id, identity.0, identity.1))
                     };
                     for index in 0..batch.len() {
                         let request = batch
@@ -1498,7 +1532,7 @@ impl ComputerMachine {
                     return Ok(ComputerAdvanceOutcome::SliceExhausted)
                 }
                 AdvanceOutcome::AllocationExhausted(value) => {
-                    if self.sessions.len() > 1 {
+                    if self.local.active > 0 {
                         let diagnostic = self.child_allocation_diagnostic(value);
                         return self.finish_child(
                             self.process_failure(ProcessFailureReason::LimitExceeded, &diagnostic),
@@ -1508,7 +1542,7 @@ impl ComputerMachine {
                     return Ok(ComputerAdvanceOutcome::AllocationExhausted(value));
                 }
                 AdvanceOutcome::QuotaExhausted(value) => {
-                    if self.sessions.len() > 1 {
+                    if self.local.active > 0 {
                         return self.finish_child(self.process_failure(
                             ProcessFailureReason::LimitExceeded,
                             "child execution quota exceeded",
@@ -1519,14 +1553,14 @@ impl ComputerMachine {
                 }
                 AdvanceOutcome::Halted(value) => {
                     let value = value.map(copy_value);
-                    if self.sessions.len() > 1 {
+                    if self.local.active > 0 {
                         return self.finish_child(ProcessCompletion::Exited(0));
                     }
                     self.active_frame_mut().file_transfers.release_all();
                     return Ok(ComputerAdvanceOutcome::Halted(value));
                 }
                 AdvanceOutcome::Crashed(value) => {
-                    if self.sessions.len() > 1 {
+                    if self.local.active > 0 {
                         return self.finish_child(self.process_failure(
                             ProcessFailureReason::Trapped,
                             &format!("guest trapped: {value:?}\n{}", self.failure_stacktrace()),
@@ -1547,7 +1581,7 @@ impl ComputerMachine {
                         frame.session.exception_diagnostic(artifact),
                         self.failure_stacktrace()
                     );
-                    if self.sessions.len() > 1 {
+                    if self.local.active > 0 {
                         return self.finish_child(
                             self.process_failure(ProcessFailureReason::Trapped, &diagnostic),
                         );
@@ -1556,7 +1590,7 @@ impl ComputerMachine {
                     return Ok(ComputerAdvanceOutcome::UncaughtException(diagnostic));
                 }
                 AdvanceOutcome::Faulted(value) => {
-                    if self.sessions.len() > 1 {
+                    if self.local.active > 0 {
                         return self.finish_child(self.process_failure(
                             ProcessFailureReason::VmFault,
                             &format!(
@@ -1570,7 +1604,7 @@ impl ComputerMachine {
                 }
                 AdvanceOutcome::HostFailed(value) => {
                     let value = OwnedHostFailure::copy_from(value);
-                    if self.sessions.len() > 1 {
+                    if self.local.active > 0 {
                         return self.finish_child(self.process_failure(
                             ProcessFailureReason::HostFailure,
                             &format!("host operation failed: {}", value.detail()),
@@ -1593,8 +1627,10 @@ impl ComputerMachine {
         }
         let Some(internal) = internal else {
             return Ok(
-                if (self.active_frame().pending_stdio_read.is_some()
-                    || self.active_frame().pending_terminal_event.is_some())
+                if !self.ready_peer()
+                    && (self.active_frame().pending_stdio_read.is_some()
+                        || self.active_frame().pending_terminal_event.is_some()
+                        || self.active_frame().local.receiving.is_some())
                     && !self.active_frame().session.has_runnable_work()
                 {
                     ComputerAdvanceOutcome::WaitingForTerminalEvent
@@ -1603,6 +1639,25 @@ impl ComputerMachine {
                 },
             );
         };
+        if self.active_frame().local.background {
+            match &internal {
+                TerminalRequest::Raw { task, id, .. }
+                | TerminalRequest::Compiler { task, id, .. } => {
+                    self.active_session_mut()
+                        .resume_internal_for(
+                            *task,
+                            *id,
+                            HostResponse::Failure(HostFailure::new(
+                                HostFailureKind::Unavailable,
+                                "foreground only",
+                            )),
+                        )
+                        .map_err(ComputerError::Resume)?;
+                    return Ok(ComputerAdvanceOutcome::SliceExhausted);
+                }
+                _ => {}
+            }
+        }
         match internal {
             TerminalRequest::Raw {
                 task,
@@ -1648,7 +1703,8 @@ impl ComputerMachine {
         id: RequestId,
         operation: RedstoneOperation,
     ) -> Result<ComputerAdvanceOutcome, ComputerError> {
-        if self.redstone.contains_waiter(task, id) {
+        let scope = self.active_frame().scope_id;
+        if self.redstone.contains_waiter(scope, task, id) {
             return Ok(ComputerAdvanceOutcome::SliceExhausted);
         }
         let registration = match operation {
@@ -1658,19 +1714,19 @@ impl ComputerMachine {
             }
             RedstoneOperation::AwaitChange(side) => self
                 .redstone
-                .register_changed(task, id, side)
+                .register_changed(scope, task, id, side)
                 .map_err(redstone_request_error)?,
             RedstoneOperation::AwaitExact(side, signal) => self
                 .redstone
-                .register_exact(task, id, side, signal)
+                .register_exact(scope, task, id, side, signal)
                 .map_err(redstone_request_error)?,
             RedstoneOperation::AwaitAtLeast(side, signal) => self
                 .redstone
-                .register_at_least(task, id, side, signal)
+                .register_at_least(scope, task, id, side, signal)
                 .map_err(redstone_request_error)?,
             RedstoneOperation::AwaitAtMost(side, signal) => self
                 .redstone
-                .register_at_most(task, id, side, signal)
+                .register_at_most(scope, task, id, side, signal)
                 .map_err(redstone_request_error)?,
             RedstoneOperation::Outputs => {
                 WaitRegistration::Ready((self.redstone.confirmed_output() & 0xff) as u8)
@@ -1695,7 +1751,10 @@ impl ComputerMachine {
         id: RequestId,
         operation: StdioOperation,
     ) -> Result<ComputerAdvanceOutcome, ComputerError> {
-        let owner = InputOwner::new(self.sessions.len(), task);
+        let owner = InputOwner::new(self.local.active + 1, task);
+        if self.active_frame().local.background {
+            return self.background_stdio(task, id, operation);
+        }
         match operation {
             StdioOperation::ReadLine => {
                 if let Err(error) = self.standard_streams.begin_read(owner) {
@@ -1743,7 +1802,7 @@ impl ComputerMachine {
             .active_frame()
             .pending_stdio_read
             .expect("stdio advance requires a pending read");
-        let owner = InputOwner::new(self.sessions.len(), task);
+        let owner = InputOwner::new(self.local.active + 1, task);
         while let Some(event) = self.terminal.poll_input() {
             let result = match event {
                 TerminalInputEvent::Text(text) => {
@@ -1804,7 +1863,7 @@ impl ComputerMachine {
                 | RawTerminalOperation::FinishEvent
         ) {
             self.standard_streams
-                .ensure_raw_owner(InputOwner::new(self.sessions.len(), task))
+                .ensure_raw_owner(InputOwner::new(self.local.active + 1, task))
                 .map_err(ComputerError::TerminalInputBusy)?;
         }
         let response = match operation {
@@ -1937,7 +1996,7 @@ impl ComputerMachine {
         match operation {
             FileSystemOperation::Stat(path) => {
                 let result = self
-                    .parse_path(&path)
+                    .writable_path(&path)
                     .and_then(|path| self.filesystem.stat(&self.initial_file_capability, &path))
                     .map(|metadata| match metadata.kind {
                         NodeKind::File => 1,
@@ -1952,7 +2011,7 @@ impl ComputerMachine {
             }
             FileSystemOperation::List(path) => {
                 let result = self
-                    .parse_path(&path)
+                    .writable_path(&path)
                     .and_then(|path| self.filesystem.list(&self.initial_file_capability, &path));
                 match result {
                     Ok(names) => {
@@ -1985,7 +2044,7 @@ impl ComputerMachine {
             }
             FileSystemOperation::ReadText(path) => {
                 match self
-                    .parse_path(&path)
+                    .writable_path(&path)
                     .and_then(|path| self.read_file(&path))
                 {
                     Ok(bytes) => match std::str::from_utf8(&bytes) {
@@ -2018,7 +2077,7 @@ impl ComputerMachine {
                 }
             }
             FileSystemOperation::WriteText(path, value) => {
-                let result = self.parse_path(&path).and_then(|path| {
+                let result = self.writable_path(&path).and_then(|path| {
                     String::from_utf16(&value)
                         .map_err(|_| FileSystemError::InvalidPath)
                         .and_then(|value| {
@@ -2037,7 +2096,7 @@ impl ComputerMachine {
                 )?;
             }
             FileSystemOperation::CreateDirectory(path) => {
-                let result = self.parse_path(&path).and_then(|path| {
+                let result = self.writable_path(&path).and_then(|path| {
                     self.filesystem
                         .create_directory(&self.initial_file_capability, &path)
                 });
@@ -2049,7 +2108,7 @@ impl ComputerMachine {
             }
             FileSystemOperation::Remove(path) => {
                 let result = self
-                    .parse_path(&path)
+                    .writable_path(&path)
                     .and_then(|path| self.filesystem.remove(&self.initial_file_capability, &path));
                 self.resume_filesystem(
                     task,
@@ -2058,8 +2117,8 @@ impl ComputerMachine {
                 )?;
             }
             FileSystemOperation::Rename(source, destination) => {
-                let result = self.parse_path(&source).and_then(|source| {
-                    self.parse_path(&destination).and_then(|destination| {
+                let result = self.writable_path(&source).and_then(|source| {
+                    self.writable_path(&destination).and_then(|destination| {
                         self.filesystem.rename(
                             &self.initial_file_capability,
                             &source,
@@ -2075,8 +2134,8 @@ impl ComputerMachine {
                 )?;
             }
             FileSystemOperation::CopyExecutable(source, destination) => {
-                let result = self.parse_path(&source).and_then(|source| {
-                    self.parse_path(&destination).and_then(|destination| {
+                let result = self.writable_path(&source).and_then(|source| {
+                    self.writable_path(&destination).and_then(|destination| {
                         self.filesystem.copy_executable(
                             &self.initial_file_capability,
                             &source,
@@ -2226,6 +2285,7 @@ impl ComputerMachine {
         request: &mut ComputerHostRequest,
     ) -> Result<(), ComputerError> {
         let scope_id = self.active_frame().scope_id;
+        request.scope = scope_id;
         if let Some(route) = self.external_requests.iter().find(|route| {
             route.scope_id == scope_id
                 && route.task_id == request.task_id
@@ -2266,9 +2326,11 @@ impl ComputerMachine {
             path,
             encoded_args,
             replace,
+            mode,
         } = operation
         else {
             return match operation {
+                ProcessOperation::Local(call) => self.handle_local(task, id, call),
                 ProcessOperation::TakeFailureDiagnostic => {
                     let diagnostic = self.take_process_diagnostic(task).unwrap_or_default();
                     self.active_session_mut()
@@ -2282,13 +2344,13 @@ impl ComputerMachine {
                 }
                 ProcessOperation::Exit(code) => {
                     if let Ok(code) = u8::try_from(code) {
-                        if self.sessions.len() > 1 {
+                        if self.local.active > 0 {
                             self.finish_child(ProcessCompletion::Exited(code))
                         } else {
                             self.active_frame_mut().file_transfers.release_all();
                             Ok(ComputerAdvanceOutcome::Halted(None))
                         }
-                    } else if self.sessions.len() > 1 {
+                    } else if self.local.active > 0 {
                         self.finish_child(self.process_failure(
                             ProcessFailureReason::Trapped,
                             "exit code must be in 0..255",
@@ -2301,6 +2363,16 @@ impl ComputerMachine {
                 ProcessOperation::Run { .. } => unreachable!(),
             };
         };
+        if (mode == 5 && (self.local.active != 0 || self.foreground() != 0))
+            || (replace && self.local.active == 0 && self.sessions.len() > 1)
+        {
+            return self.resume_process_failure(
+                task,
+                id,
+                ProcessFailureReason::AccessDenied,
+                "foreground already in use",
+            );
+        }
         let arguments = match decode_process_arguments(&encoded_args, self.process_limits) {
             Ok(arguments) => arguments,
             Err(diagnostic) => {
@@ -2346,7 +2418,10 @@ impl ComputerMachine {
                 )
             }
         };
-        if !replace && self.sessions.len() >= self.process_limits.maximum_depth as usize {
+        if !replace
+            && self.sessions.len() + usize::from(mode == 4)
+                >= self.process_limits.maximum_depth as usize
+        {
             return self.resume_process_failure(
                 task,
                 id,
@@ -2355,6 +2430,7 @@ impl ComputerMachine {
             );
         }
         if self.process_starts >= self.process_limits.maximum_starts
+            || self.process_starts >= i32::MAX as u64
             || self.process_starts >= i64::MAX as u64
         {
             return self.resume_process_failure(
@@ -2441,18 +2517,20 @@ impl ComputerMachine {
             };
             return self.resume_process_failure(task, id, reason, diagnostic);
         }
-        if !replace {
+        if mode == 0 {
             self.active_frame_mut().pending_process = Some((task, id));
         }
         let scope_id = self.process_starts;
         self.process_starts += 1;
         self.reserved_heap_bytes = reserved_heap_bytes;
         self.reserved_frame_storage_bytes = reserved_frame_storage_bytes;
-        let root = replace && self.sessions.len() == 1;
+        let root = replace && self.local.active == 0;
         if root {
             self.root_artifact = artifact.clone();
         }
+        let local = LocalProcess::child(&self.active_frame().local, scope_id, mode);
         let frame = ProcessFrame {
+            local,
             scope_id,
             session: child,
             executable: (!root).then_some((path, artifact)),
@@ -2464,7 +2542,7 @@ impl ComputerMachine {
             file_transfers: FileTransfers::default(),
         };
         if replace {
-            let depth = self.sessions.len();
+            let depth = self.local.active + 1;
             let mut previous = std::mem::replace(self.active_frame_mut(), frame);
             self.retire_frame_resources(&mut previous, depth);
             Ok(ComputerAdvanceOutcome::ProcessReplaced {
@@ -2472,7 +2550,17 @@ impl ComputerMachine {
                 current: scope_id,
             })
         } else {
-            self.sessions.push(frame);
+            if mode == 4 || mode == 5 {
+                self.local.supervised = true;
+                self.local_result(task, id, HostValueInput::I32(frame.local.pid))?;
+            }
+            let at = if mode == 4 {
+                self.sessions.len()
+            } else {
+                self.local.active + 1
+            };
+            self.sessions.insert(at, frame);
+            self.local.active = at;
             Ok(ComputerAdvanceOutcome::ProcessEntered(scope_id))
         }
     }
@@ -2503,7 +2591,7 @@ impl ComputerMachine {
             Ok(path) if path.file_name().is_some_and(|name| name.ends_with(".kt")) => path,
             _ => return self.reject_compilation(task, id, "source must be a canonical .kt file"),
         };
-        let output = match self.parse_path(&output) {
+        let output = match self.writable_path(&output) {
             Ok(path) if path != source => path,
             _ => {
                 return self.reject_compilation(
@@ -2543,7 +2631,7 @@ impl ComputerMachine {
             token,
             task,
             request: id,
-            owner_depth: self.sessions.len(),
+            owner_depth: self.local.active + 1,
             source: source.clone(),
             source_revision: source_metadata.generation,
             source_bytes: source_bytes.clone().into_boxed_slice(),
@@ -2668,7 +2756,7 @@ impl ComputerMachine {
         if transaction.token != token {
             return Err(ComputerError::InvalidCompilationToken);
         }
-        if transaction.owner_depth != self.sessions.len() {
+        if transaction.owner_depth != self.local.active + 1 {
             return Err(ComputerError::NoActiveCompilation);
         }
         Ok(self
@@ -2750,12 +2838,7 @@ impl ComputerMachine {
             .retain(|request| request.scope_id != frame.scope_id);
         self.retired_execution.add(frame.session.accounting());
         frame.file_transfers.release_all();
-        self.redstone.cancel_requests(|task, request| {
-            frame
-                .session
-                .pending_host_request_for(task, request)
-                .is_some_and(|request| is_redstone(request) && matches!(request.operation(), 1..=4))
-        });
+        self.redstone.cancel_scope(frame.scope_id);
         if self
             .pending_compilation
             .as_ref()
@@ -2777,11 +2860,17 @@ impl ComputerMachine {
         &mut self,
         completion: ProcessCompletion,
     ) -> Result<ComputerAdvanceOutcome, ComputerError> {
-        let child_depth = self.sessions.len();
-        let mut child = self.sessions.pop().expect("a child session is active");
+        let child_depth = self.local.active + 1;
+        let mut child = self.sessions.remove(self.local.active);
+        self.local.active -= 1;
         self.retire_frame_resources(&mut child, child_depth);
         self.reserved_heap_bytes -= u64::from(self.profile.heap_bytes);
         self.reserved_frame_storage_bytes -= self.profile.frame_storage_bytes;
+        if child.local.independent {
+            self.complete_independent(child.local, completion)?;
+            self.local.active = self.foreground();
+            return Ok(ComputerAdvanceOutcome::ProcessExited(child.scope_id));
+        }
         let (task, request) = self
             .active_frame_mut()
             .pending_process
@@ -2851,15 +2940,11 @@ impl ComputerMachine {
     }
 
     fn active_frame(&self) -> &ProcessFrame {
-        self.sessions
-            .last()
-            .expect("a computer always has a root process")
+        &self.sessions[self.local.active]
     }
 
     fn active_frame_mut(&mut self) -> &mut ProcessFrame {
-        self.sessions
-            .last_mut()
-            .expect("a computer always has a root process")
+        &mut self.sessions[self.local.active]
     }
 
     fn active_session_mut(&mut self) -> &mut Session {
@@ -2981,7 +3066,9 @@ enum ProcessOperation {
         path: Vec<u16>,
         encoded_args: Box<[u16]>,
         replace: bool,
+        mode: u32,
     },
+    Local(local::Call),
     TakeFailureDiagnostic,
     Exit(i32),
 }
@@ -3081,6 +3168,24 @@ fn admit_session(
         OperationSchema::synchronous(&[], HostValueType::String),
         OperationSchema::synchronous(&process_exit_arguments, HostValueType::Unit),
         OperationSchema::asynchronous(&process_arguments, HostValueType::I32),
+        OperationSchema::asynchronous(&process_arguments, HostValueType::I32),
+        OperationSchema::asynchronous(&process_arguments, HostValueType::I32),
+        OperationSchema::synchronous(&[], HostValueType::I32),
+        OperationSchema::synchronous(&process_exit_arguments, HostValueType::I32),
+        OperationSchema::synchronous(&process_exit_arguments, HostValueType::Bool),
+        OperationSchema::synchronous(&process_exit_arguments, HostValueType::String),
+        OperationSchema::synchronous(&string_argument, HostValueType::Bool),
+        OperationSchema::synchronous(&string_argument, HostValueType::I32),
+        OperationSchema::synchronous(
+            &[HostValueType::I32, HostValueType::ByteArray],
+            HostValueType::Bool,
+        ),
+        OperationSchema::asynchronous(&[HostValueType::Bool], HostValueType::ByteArray),
+        OperationSchema::synchronous(&[], HostValueType::I32),
+        OperationSchema::synchronous(&[], HostValueType::String),
+        OperationSchema::synchronous(&[], HostValueType::String),
+        OperationSchema::synchronous(&process_exit_arguments, HostValueType::Bool),
+        OperationSchema::synchronous(&[], HostValueType::Bool),
     ];
     let compiler_operations = [
         OperationSchema::asynchronous(&compiler_arguments, HostValueType::I32),
@@ -3189,6 +3294,13 @@ fn admit_session(
         PROCESS_NAME,
         PROCESS_V3_ABI_MAJOR,
         0,
+        &process_operations[..4],
+    ));
+    bindings.push(CapabilityBinding::new(
+        TERMINAL_NAMESPACE,
+        PROCESS_NAME,
+        4,
+        0,
         &process_operations,
     ));
     bindings.push(CapabilityBinding::new(
@@ -3262,7 +3374,7 @@ fn is_process(request: HostRequestView<'_>) -> bool {
         && request.name() == PROCESS_NAME
         && matches!(
             request.abi_major(),
-            PROCESS_ABI_MAJOR | PROCESS_V3_ABI_MAJOR
+            PROCESS_ABI_MAJOR | PROCESS_V3_ABI_MAJOR | 4
         )
 }
 
@@ -3347,7 +3459,7 @@ fn redstone_request_error(_: RedstoneError) -> ComputerError {
 fn copy_process_request(request: HostRequestView<'_>) -> Result<TerminalRequest, ComputerError> {
     let arguments = request.arguments();
     let operation = match (request.operation(), request.asynchronous(), arguments.len()) {
-        (operation @ (0 | 3), true, 2) => {
+        (operation @ (0 | 3 | 4 | 5), true, 2) => {
             let Some(HostValueView::String(path)) = arguments.get(0) else {
                 return Err(ComputerError::InvalidProcessRequest);
             };
@@ -3358,8 +3470,10 @@ fn copy_process_request(request: HostRequestView<'_>) -> Result<TerminalRequest,
                 path: path.to_vec(),
                 encoded_args: encoded_args.into(),
                 replace: operation == 3,
+                mode: operation,
             }
         }
+        (6.., _, _) if request.abi_major() == 4 => ProcessOperation::Local(local::decode(request)?),
         (1, false, 0) => ProcessOperation::TakeFailureDiagnostic,
         (2, false, 1) => match arguments.get(0) {
             Some(HostValueView::I32(code)) => ProcessOperation::Exit(code),
@@ -3940,6 +4054,7 @@ fn copy_host_request(request: HostRequestView<'_>) -> ComputerHostRequest {
         }
     };
     ComputerHostRequest {
+        scope: 0,
         task_id: request.task_id().get(),
         id: request.id().get(),
         namespace: request.namespace().into(),
@@ -6988,8 +7103,10 @@ mod tests {
         let mut frame = child.sessions.pop().unwrap();
         frame.scope_id = 1;
         computer.sessions.push(frame);
+        computer.local.active = 1;
         let child_request = external_request(&mut computer);
         assert_eq!(parent.task_id, child_request.task_id);
+        assert_eq!((parent.scope, child_request.scope), (0, 1));
         assert_ne!(parent.id, child_request.id);
         computer
             .resume_host_request_for(
@@ -7016,6 +7133,7 @@ mod tests {
             )
             .unwrap();
         computer.sessions.pop().unwrap();
+        computer.local.active = 0;
         computer
             .external_requests
             .retain(|request| request.scope_id != 1);

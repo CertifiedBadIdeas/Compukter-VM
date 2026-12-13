@@ -53,6 +53,7 @@ pub(crate) enum OwnedValue {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OwnedRequest {
+    pub(crate) scope: u64,
     pub task_id: u32,
     pub id: u64,
     pub namespace: String,
@@ -1110,6 +1111,7 @@ pub(crate) fn copy_outcome(outcome: ComputerAdvanceOutcome) -> OwnedOutcome {
                 .into_vec()
                 .into_iter()
                 .map(|request| OwnedRequest {
+                    scope: request.scope,
                     task_id: request.task_id,
                     id: request.id,
                     namespace: request.namespace.into(),
