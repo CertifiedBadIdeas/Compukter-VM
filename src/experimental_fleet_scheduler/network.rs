@@ -29,7 +29,7 @@ pub struct NetworkPort {
     pub address: u64,
     pub delay: u32,
     pub directional: bool,
-    /// Zero for a plain bus, 1..=6 for the ingress face of a learning switch.
+    /// Zero for a plain bus, 1..=4 for the ingress face of a learning switch.
     pub branch: u8,
 }
 
@@ -70,7 +70,7 @@ impl Topology {
             if !(1..=65535).contains(&p.delay)
                 || group.delay != p.delay
                 || group.directional != p.directional
-                || p.branch > 6
+                || p.branch > 4
                 || (p.directional && p.branch != 0)
                 || group.switched != (p.branch != 0)
                 || group.members.len() >= 1024
@@ -128,6 +128,7 @@ pub(super) struct Network {
     waiting: usize,
     deadlines: BTreeMap<u64, u64>,
     monitors: BTreeMap<u64, Key>,
+    activity: HashMap<u64, u8>,
     flights: BTreeMap<u64, Vec<Flight>>,
     ready: VecDeque<(u64, Key, ReplyValue)>,
     tick: u64,
@@ -454,6 +455,11 @@ impl Network {
         } else {
             None
         };
+        if group.switched {
+            // Include ingress. Unknown unicast and broadcast flood all four ports.
+            let mask = learned.map_or(15, |branch| (1 << (branch - 1)) | (1 << (port.branch - 1)));
+            *self.activity.entry(port.segment).or_default() |= mask;
+        }
         if self.monitors.is_empty() || port.directional {
             return;
         }
@@ -489,6 +495,7 @@ impl Network {
     }
 
     fn advance(&mut self) {
+        self.activity.clear();
         self.tick += 1;
         let mut receivers = Vec::new();
         if let Some(due) = self.flights.remove(&self.tick) {
@@ -592,6 +599,16 @@ impl Network {
 }
 
 impl FleetScheduler {
+    /// One slot per requested switch. A tick publishes port activity without frame data.
+    pub fn network_activity(&self, slots: &mut [[u8; 8]]) {
+        let net = self.network.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots {
+            let segment = u64::from_le_bytes(*slot);
+            *slot =
+                u64::from(net.activity.get(&segment).copied().unwrap_or_default()).to_le_bytes();
+        }
+    }
+
     pub fn network_status(&self) -> [u64; 9] {
         self.network
             .lock()
@@ -884,6 +901,7 @@ mod tests {
             .any(|(to, _, v)| *to == 4
                 && matches!(v,ReplyValue::Bytes(b) if b[9]==1 && b[17..]==[2,42])));
         assert_eq!(net.topology.segments[&1].learned.len(), 1);
+        assert_eq!(net.activity[&1], 15);
         net.ready.clear();
         assert!(net.request(2, &send(1, 1, &[24])).is_none());
         net.advance();
@@ -894,6 +912,7 @@ mod tests {
             .ready
             .iter()
             .any(|(to, _, v)| *to == 4 && matches!(v,ReplyValue::Bytes(b) if b.is_empty())));
+        assert_eq!(net.activity[&1], 3);
         assert!(net.request(4, &wait(0, 2, true)).is_none());
         assert!(net.request(3, &send(2, 1, &[10])).is_none());
         net.advance();

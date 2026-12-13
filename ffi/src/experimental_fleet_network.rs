@@ -20,6 +20,15 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
     let result = match word(0) {
         0 if packet.len() == NETWORK_USAGE => Ok(fleet.scheduler.network_status()),
         1 if packet.len() == NETWORK_USAGE => fleet.scheduler.network_control(None),
+        4 if packet.len() <= NETWORK_USAGE + 8192 * 8 && packet.len().is_multiple_of(8) => {
+            let result = fleet.scheduler.network_control(None);
+            if result.is_ok() {
+                fleet
+                    .scheduler
+                    .network_activity(packet[NETWORK_USAGE..].as_chunks_mut::<8>().0);
+            }
+            result
+        }
         2 | 3 => {
             let extended = word(0) == 3;
             let stride = if extended { 40 } else { 32 };
@@ -36,7 +45,7 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
             for _ in 0..ports {
                 if long(offset) > i64::MAX as u64
                     || word(offset + 28) > 1
-                    || (extended && (word(offset + 32) > 1 || word(offset + 36) > 6))
+                    || (extended && (word(offset + 32) > 1 || word(offset + 36) > 4))
                 {
                     return FfiStatus::InvalidArgument;
                 }
