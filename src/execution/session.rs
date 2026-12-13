@@ -1185,50 +1185,58 @@ impl Session {
                     .get(state.argument)
                     .copied()
                     .ok_or(RunError::NotRunnable)?;
-                while state.string_offset < end {
-                    let unit = if bytes {
-                        u16::from(
-                            self.machine
-                                .capability_byte_array_byte(register, state.string_offset)
-                                .map_err(|_| RunError::NotRunnable)?,
-                        )
-                    } else if let Some(super::host::HostValueType::CharArrayRange { start, end }) =
-                        self.capabilities
+                if bytes {
+                    let from = start
+                        .checked_add(state.string_offset)
+                        .ok_or(RunError::NotRunnable)?;
+                    let to = start.checked_add(end).ok_or(RunError::NotRunnable)?;
+                    let destination = self
+                        .outbound_bytes
+                        .get_mut(from as usize..to as usize)
+                        .ok_or(RunError::NotRunnable)?;
+                    self.machine
+                        .copy_capability_bytes(register, state.string_offset, destination)
+                        .map_err(|_| RunError::NotRunnable)?;
+                    state.string_offset = end;
+                } else {
+                    while state.string_offset < end {
+                        let unit = if let Some(super::host::HostValueType::CharArrayRange {
+                            start,
+                            end,
+                        }) = self
+                            .capabilities
                             .get(state.capability as usize)
                             .and_then(Option::as_ref)
                             .and_then(|capability| {
                                 capability.operations.get(state.operation as usize)
                             })
                             .and_then(|operation| operation.arguments.get(state.argument))
-                    {
-                        let (offset, _) = self
-                            .machine
-                            .capability_char_array_range(register, *start, *end)
-                            .map_err(|_| RunError::NotRunnable)?;
-                        self.machine
-                            .capability_char_array_code_unit(register, offset + state.string_offset)
-                            .map_err(|_| RunError::NotRunnable)?
-                    } else {
-                        self.machine
-                            .capability_string_code_unit(register, state.string_offset)
-                            .map_err(|_| RunError::NotRunnable)?
-                    };
-                    let destination = start
-                        .checked_add(state.string_offset)
-                        .and_then(|index| usize::try_from(index).ok())
-                        .ok_or(RunError::NotRunnable)?;
-                    if bytes {
-                        *self
-                            .outbound_bytes
-                            .get_mut(destination)
-                            .ok_or(RunError::NotRunnable)? = unit as u8;
-                    } else {
+                        {
+                            let (offset, _) = self
+                                .machine
+                                .capability_char_array_range(register, *start, *end)
+                                .map_err(|_| RunError::NotRunnable)?;
+                            self.machine
+                                .capability_char_array_code_unit(
+                                    register,
+                                    offset + state.string_offset,
+                                )
+                                .map_err(|_| RunError::NotRunnable)?
+                        } else {
+                            self.machine
+                                .capability_string_code_unit(register, state.string_offset)
+                                .map_err(|_| RunError::NotRunnable)?
+                        };
+                        let destination = start
+                            .checked_add(state.string_offset)
+                            .and_then(|index| usize::try_from(index).ok())
+                            .ok_or(RunError::NotRunnable)?;
                         *self
                             .outbound_utf16
                             .get_mut(destination)
                             .ok_or(RunError::NotRunnable)? = unit;
+                        state.string_offset += 1;
                     }
-                    state.string_offset += 1;
                 }
                 if let Err(fault) = self.machine.charge_capability_dynamic(1) {
                     return self.establish_fault(fault);

@@ -1900,6 +1900,60 @@ fn byte_arrays_preserve_all_bits_and_copy_response_before_returning() {
 }
 
 #[test]
+fn byte_array_partial_blocks_keep_argument_boundaries_and_slice_costs() {
+    let operations = [
+        OperationSchema::asynchronous(&[], HostValueType::ByteArray),
+        OperationSchema::asynchronous(
+            &[HostValueType::ByteArray, HostValueType::ByteArray],
+            HostValueType::Unit,
+        ),
+    ];
+    let binding = CapabilityBinding::new("app", "entry", 1, 0, &operations);
+    for len in [1, 7, 8, 9, 15, 16, 17, 257, 2047, 2048] {
+        let data = (0..len).map(|i| (i * 43) as u8).collect::<Vec<_>>();
+        let mut totals = Vec::new();
+        for budget in [8, 1024] {
+            let mut session = Session::admit(
+                fixtures::byte_array_capability_artifact_with_arguments(1, 2),
+                profile(),
+                &[binding],
+            )
+            .unwrap();
+            session.start(&[]).unwrap();
+            let id = only_request(session.advance(64, 0).unwrap()).id();
+            session
+                .resume(id, HostResponse::Success(HostValueInput::ByteArray(&data)))
+                .unwrap();
+            for _ in 0..1024 {
+                let before = session.accounting().dynamic_guest_units;
+                let done = match session.advance(budget, 64).unwrap() {
+                    AdvanceOutcome::SliceExhausted => false,
+                    AdvanceOutcome::HostRequestBatch(batch) => {
+                        let request = batch.get(0).unwrap();
+                        for argument in 0..2 {
+                            assert_eq!(
+                                request.arguments().get(argument),
+                                Some(HostValueView::ByteArray(&data))
+                            );
+                        }
+                        true
+                    }
+                    other => panic!("unexpected byte-array outcome {other:?}"),
+                };
+                let total = session.accounting().dynamic_guest_units;
+                assert!(total - before <= u64::from(budget));
+                if done {
+                    totals.push(total);
+                    break;
+                }
+            }
+        }
+        assert_eq!(totals.len(), 2);
+        assert_eq!(totals[0], totals[1]);
+    }
+}
+
+#[test]
 fn byte_array_wrong_type_and_oversize_leave_request_retryable() {
     let operations = byte_array_operations();
     let binding = CapabilityBinding::new("app", "entry", 1, 0, &operations);

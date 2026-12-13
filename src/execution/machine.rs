@@ -4089,18 +4089,27 @@ impl Machine {
         Ok(length as u32)
     }
 
-    pub(super) fn capability_byte_array_byte(
+    /// One metered host copy unit, including a possible short tail. Never expose padding.
+    pub(super) fn copy_capability_bytes(
         &self,
         register: u16,
         index: u32,
-    ) -> Result<u8, VmFault> {
+        destination: &mut [u8],
+    ) -> Result<(), VmFault> {
         let (reference, _, element, length) = self
             .resolve_array(self.capability_argument(register)?)
             .map_err(|_| VmFault::InvalidValueType)?;
-        if element != ValueWidth::I8 || index >= length as u32 {
+        let count = u32::try_from(destination.len()).map_err(|_| VmFault::InvalidReference)?;
+        if element != ValueWidth::I8
+            || index
+                .checked_add(count)
+                .is_none_or(|end| end > length as u32)
+        {
             return Err(VmFault::InvalidReference);
         }
-        Ok(self.heap.read_payload(reference, 8 + index, 1)?[0])
+        let bytes = self.heap.read_payload(reference, 8 + index, count)?;
+        destination.copy_from_slice(&bytes[..destination.len()]);
+        Ok(())
     }
 
     pub(super) fn capability_char_array_range(
