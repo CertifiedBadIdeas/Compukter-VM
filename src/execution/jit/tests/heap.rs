@@ -435,3 +435,59 @@ fn array_windows_follow_aliases_eviction_and_receiver_reuse() {
         assert_eq!(run(false), run(true));
     }
 }
+
+#[test]
+fn type_tests_and_casts_match_reference_at_every_cut() {
+    for wrong in [false, true] {
+        for test in [false, true] {
+            for nullable in [false, true] {
+                let image = ExecutionImage::admit(
+                    fixtures::array_root_cast_artifact(wrong, test, nullable),
+                    fixtures::profile(),
+                )
+                .unwrap();
+                let owner = image
+                    .code()
+                    .jit
+                    .get_or_init(|| Arc::new(JitState::default()));
+                let block = image.block(2).unwrap();
+                let key = block.code_start;
+                assert_eq!(
+                    image.code().operation(key).unwrap().opcode,
+                    if nullable { CAST } else { CAST_NONNULL }
+                );
+                assert_eq!(
+                    image.code().operation(key + 1).unwrap().opcode,
+                    if test { IS_TYPE } else { CAST_NONNULL }
+                );
+                let plan = lower::Plan::read(image.code(), key, block.instruction_count).unwrap();
+                let compiled = lower::compile(plan, Reservation::acquire().unwrap()).unwrap();
+                owner.slots[owner.claim(key).unwrap()]
+                    .native
+                    .set(Arc::new(compiled))
+                    .unwrap();
+                for limit in 0..=12 {
+                    let mut a = Machine::new_untraced(image.clone()).unwrap();
+                    let mut b = Machine::new_untraced(image.clone()).unwrap();
+                    a.use_reference_execution();
+                    b.jit_enabled = true;
+                    a.start(&[]).unwrap();
+                    b.start(&[]).unwrap();
+                    for cut in [limit, 1, 128, 128, 128] {
+                        let x = a.run_slice_with_retirement_limit(1024, 8, cut).unwrap();
+                        let y = b.run_slice_with_retirement_limit(1024, 8, cut).unwrap();
+                        assert_eq!(x, y);
+                        assert!(
+                            checkpoint(&a) == checkpoint(&b),
+                            "limit={limit} wrong={wrong} test={test} nullable={nullable}"
+                        );
+                        if x.is_terminal() {
+                            break;
+                        }
+                    }
+                }
+                assert!(statistics(image.code()).hits > 0);
+            }
+        }
+    }
+}

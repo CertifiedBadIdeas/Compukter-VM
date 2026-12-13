@@ -567,6 +567,30 @@ fn emit_call(
     remaining: usize,
 ) {
     let caller = emitter.base;
+    if let Some(expected) = call.receiver_type {
+        let guard_function = emitter
+            .module
+            .declare_func_in_func(emitter.helpers[&RECEIVER_GUARD], b.func);
+        let receiver = load(b, caller, types::I32, call.args[0].src);
+        let expected = b.ins().iconst(types::I32, i64::from(expected));
+        let zero = b.ins().iconst(types::I32, 0);
+        let check = b.ins().call(
+            guard_function,
+            &[emitter.opaque, receiver, expected, zero, zero],
+        );
+        let miss = b.inst_results(check)[0];
+        exit.check(b, miss, 0);
+    }
+    for arg in &call.args {
+        if matches!(arg.kind, 5 | 6) {
+            let bits = load(b, caller, types::I32, arg.src);
+            let max = if arg.kind == 5 { 1 } else { 65535 };
+            let invalid = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, bits, max);
+            let mut failed = *exit;
+            failed.counts[0] = b.ins().iadd_imm_s(failed.counts[0], 1);
+            failed.check(b, invalid, 2);
+        }
+    }
     let fast = exit.site == 0 && call.fast();
     if fast {
         exit.charge_leaf(

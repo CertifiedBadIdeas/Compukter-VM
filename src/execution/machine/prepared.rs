@@ -100,6 +100,29 @@ pub(in crate::execution) fn execute_heap_opcode<const OPCODE: u32>(
             let width = width_for_type(field.value_type).ok_or(fault(VmFault::InvalidValueType))?;
             store_value(heap, receiver, offset, width, value).map_err(fault)?;
         }
+        code::IS_TYPE | code::CAST | code::CAST_NONNULL => {
+            let bits = read!(u32, op.lhs);
+            let accepted = if let Some(reference) = Ref32::from_bits(bits) {
+                let actual = reference_type(image, heap, reference).map_err(fault)?;
+                let expected = image
+                    .type_key(op.rhs as usize)
+                    .ok_or(fault(VmFault::InvalidResolvedId))?;
+                image.is_assignable(actual, expected)
+            } else {
+                false
+            };
+            if op.opcode == code::IS_TYPE {
+                write!(op.dst, u32::from(accepted));
+            } else {
+                if bits == 0 && op.opcode == code::CAST_NONNULL {
+                    return Err(InstructionFailure::Trap(GuestTrap::NullReference));
+                }
+                if bits != 0 && !accepted {
+                    return Err(InstructionFailure::Trap(GuestTrap::ClassCast));
+                }
+                write!(op.dst, bits);
+            }
+        }
         code::ARRAY_LENGTH => {
             let array = read_value(frame, op.lhs, 7).map_err(fault)?;
             let (_, _, _, length) = resolve_array(image, heap, array)?;

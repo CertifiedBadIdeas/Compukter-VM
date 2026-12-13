@@ -49,6 +49,9 @@ pub(super) const FIELD_SET: u32 = 208;
 pub(super) const ARRAY_LOAD: u32 = 216;
 pub(super) const ARRAY_STORE: u32 = 224;
 pub(super) const ARRAY_LENGTH: u32 = 232;
+pub(super) const IS_TYPE: u32 = 233;
+pub(super) const CAST: u32 = 234;
+pub(super) const CAST_NONNULL: u32 = 235;
 pub(super) const NON_NULL: u32 = 1 << 16;
 
 #[derive(Debug)]
@@ -104,6 +107,8 @@ impl CodeBuilder {
         function: &ResolvedFunction,
         functions: &[ResolvedFunction],
         constants: &[RuntimeValue],
+        dispatch_hint: impl Fn(super::TypeKey, usize) -> Option<(super::TypeKey, usize)>,
+        type_offsets: &[usize],
     ) -> Result<usize, AdmissionError> {
         let start = self.operations.len();
         let allocation = |_| AdmissionError::AllocationFailed;
@@ -123,14 +128,21 @@ impl CodeBuilder {
         for instruction in instructions {
             let operation = match prepare_numeric(&instruction, function) {
                 Some(operation) => Some(operation),
-                None => prepare_extra(&instruction, function, constants, &mut self.plans)?,
+                None => prepare_extra(
+                    &instruction,
+                    function,
+                    constants,
+                    &mut self.plans,
+                    type_offsets,
+                )?,
             };
             let operation = match operation {
                 Some(operation) => operation,
                 None => {
                     let descriptor = u32::try_from(self.cold.len())
                         .map_err(|_| AdmissionError::StoragePlanOverflow)?;
-                    let instruction = self.prepare_lifecycle(instruction, function, functions)?;
+                    let instruction =
+                        self.prepare_lifecycle(instruction, function, functions, &dispatch_hint)?;
                     self.cold.push(instruction);
                     Operation {
                         dst: descriptor,
@@ -148,9 +160,44 @@ impl CodeBuilder {
         instruction: ResolvedInstruction,
         caller: &ResolvedFunction,
         functions: &[ResolvedFunction],
+        dispatch_hint: impl Fn(super::TypeKey, usize) -> Option<(super::TypeKey, usize)>,
     ) -> Result<ResolvedInstruction, AdmissionError> {
         use ResolvedInstruction::*;
+        let dispatch = match &instruction {
+            CallVirtual {
+                declaration, args, ..
+            }
+            | CallInterface {
+                declaration, args, ..
+            } => {
+                let candidate = args
+                    .first()
+                    .and_then(|&r| caller.registers.get(r as usize))
+                    .and_then(|r| r.nominal)
+                    .and_then(|ty| dispatch_hint(ty, *declaration))
+                    .filter(|&(_, target)| {
+                        let callee = &functions[target];
+                        callee.static_owner.is_none()
+                            && callee.parameter_count == args.len()
+                            && args.iter().enumerate().all(|(i, &r)| {
+                                let kind = caller.registers[r as usize].kind;
+                                (1..=7).contains(&kind) && callee.registers[i].kind == kind
+                            })
+                    });
+                let Some((expected, target)) = candidate else {
+                    return Ok(instruction);
+                };
+                Some((*declaration, expected, target))
+            }
+            _ => None,
+        };
         let (dst, target, args, resume_block) = match instruction {
+            CallVirtual { dst, args, .. } | CallInterface { dst, args, .. } => (
+                dst,
+                dispatch.expect("selected dispatch target").2,
+                args,
+                usize::MAX,
+            ),
             CallDirect { dst, target, args } => (dst, target, args, usize::MAX),
             CallSuspend {
                 dst,
@@ -230,6 +277,17 @@ impl CodeBuilder {
         }
         let end =
             u32::try_from(self.arguments.len()).map_err(|_| AdmissionError::StoragePlanOverflow)?;
+        if let Some((declaration, expected, _)) = dispatch {
+            return Ok(PreparedDispatch {
+                dst,
+                declaration,
+                args,
+                expected,
+                target,
+                transfers_start: start,
+                transfers_count: end - start,
+            });
+        }
         Ok(PreparedCall {
             dst,
             target,
@@ -266,6 +324,12 @@ impl CodeBuilder {
 }
 
 impl PreparedCode {
+    pub(super) fn transfers(&self, start: u32, count: u32) -> Option<&[ArgumentTransfer]> {
+        let start = start as usize;
+        self.arguments
+            .get(start..start.checked_add(count as usize)?)
+    }
+
     /// Counts slots/plans, excluding variable payloads of lifecycle descriptors.
     #[cfg(feature = "guest-benchmark")]
     pub(super) fn statistics(&self) -> [usize; 6] {
@@ -489,6 +553,7 @@ fn prepare_extra(
     function: &ResolvedFunction,
     constants: &[RuntimeValue],
     plans: &mut Plans,
+    type_offsets: &[usize],
 ) -> Result<Option<Operation>, AdmissionError> {
     use ResolvedInstruction::*;
     let op = |opcode, dst, lhs, rhs| Operation {
@@ -620,6 +685,21 @@ fn prepare_extra(
                 )
             }
             Null { dst } => op(IMMEDIATE32, scalar(function, *dst)?.1, 0, 0),
+            IsType { dst, value, ty } | CheckedCast { dst, value, ty } => {
+                let (opcode, kind) = if matches!(instruction, IsType { .. }) {
+                    (IS_TYPE, 5)
+                } else if function.registers.get(*dst as usize)?.nullable {
+                    (CAST, 7)
+                } else {
+                    (CAST_NONNULL, 7)
+                };
+                op(
+                    opcode,
+                    offset(function, u32::from(*dst), kind)?,
+                    offset(function, u32::from(*value), 7)?,
+                    u32::try_from(super::image::checked_global_index(type_offsets, *ty)?).ok()?,
+                )
+            }
             ArrayLength { dst, array } => op(
                 ARRAY_LENGTH,
                 offset(function, u32::from(*dst), 1)?,

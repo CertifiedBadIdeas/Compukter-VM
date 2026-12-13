@@ -424,14 +424,26 @@ Shared code contains no instance addresses or heap packing. A failed callout exi
 with earlier frame and heap writes retained. Allocation, initialization, host
 operations, GC and general calls remain interpreter boundaries.
 
-A region can inline up to four direct call sites and three nested levels.
+Admission selects a guarded target for eligible virtual and interface calls.
+It tries the declared receiver class, then a sole concrete receiver in the
+dispatch table. The interpreter checks the actual class before reusing the
+argument transfers. A mismatch uses the original registers and dynamic
+lookup, including overrides. Native code checks the live managed receiver
+before charging the call or writing its frame. On a miss it resumes at the
+original call inside the paid block. Calls at PC zero retain normal dispatch
+when this guard is needed.
+
+A region can inline up to five call sites and three nested levels.
 The outer site must have supported instructions on both sides within its
-block. A callee must fit in eight blocks, 64 operations and a 96-byte frame,
-with at most eight numeric or reference arguments and a numeric or Unit
-result. Every expansion counts against the shared region limits. Branches,
-loops, checked arithmetic and checked heap operations are eligible. Static
-initialization, suspension, local exception handlers and operations requiring
-allocation keep the ordinary call path.
+block. A callee can have up to eight blocks and a 96-byte frame, with
+at most eight scalar or reference arguments and a numeric or Unit result.
+The compiled part is limited to 64 operations. Boolean and Char arguments
+are checked before frame creation. Every expansion counts against the shared region limits. Branches,
+loops, checked arithmetic, type tests, checked casts and checked heap operations are eligible.
+A validation helper can branch to an omitted block containing allocation
+or a throw. The interpreter enters that block at PC zero with a materialized
+stack, before its first charge or effect. Local exception handlers and
+callee initialization keep the ordinary call path.
 
 Inline execution requires already observed stack depth, available frame
 records and backed free storage disjoint from the caller. The generated

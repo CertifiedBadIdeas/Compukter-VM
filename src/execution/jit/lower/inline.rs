@@ -3,7 +3,7 @@
  * Copyright 2026 Vsevolod Petrov (lazyhat)
  * Licensed under the Apache License, Version 2.0.
  */
-//! Bounded direct call graphs. Only a complete callee may enter a plan.
+//! Bounded call graphs. Unsupported branches exit before paying the target block.
 //! Each side exit identifies a static chain of logical frames in the module.
 use super::*;
 use crate::execution::{
@@ -12,7 +12,7 @@ use crate::execution::{
 };
 
 const MAX_DEPTH: usize = 3;
-const MAX_CALLS: usize = 4;
+const MAX_CALLS: usize = 5;
 const MAX_FRAME: u32 = 96;
 const MAX_BODY: usize = 64;
 
@@ -20,6 +20,7 @@ pub(super) struct Call {
     pub pc: usize,
     pub frame: Frame,
     pub args: Vec<ArgumentTransfer>,
+    pub receiver_type: Option<u32>,
     pub body: Plan,
     pub returns: Vec<(usize, Option<Copy>)>,
     pub site: usize,
@@ -106,6 +107,10 @@ impl Plan {
             }
         }
         for call in &self.calls {
+            if call.receiver_type.is_some() {
+                out.entry(RECEIVER_GUARD)
+                    .or_insert_with(|| "check_call_receiver".into());
+            }
             call.body.heap_opcodes(out);
         }
     }
@@ -122,16 +127,33 @@ impl Call {
         if depth >= MAX_DEPTH || limits.calls >= MAX_CALLS {
             return None;
         }
-        let ResolvedInstruction::PreparedCall {
-            dst,
-            target,
-            transfers_start,
-            transfers_count,
-            resume_block: usize::MAX,
-        } = *image.instruction(id, instruction)?
-        else {
-            return None;
-        };
+        let (dst, target, transfers_start, transfers_count, receiver_type) =
+            match *image.instruction(id, instruction)? {
+                ResolvedInstruction::PreparedCall {
+                    dst,
+                    target,
+                    transfers_start,
+                    transfers_count,
+                    resume_block: usize::MAX,
+                } => (dst, target, transfers_start, transfers_count, None),
+                // A miss must resume inside the paid block. PC zero would
+                // charge the same block again when the interpreter resumes.
+                ResolvedInstruction::PreparedDispatch {
+                    dst,
+                    target,
+                    transfers_start,
+                    transfers_count,
+                    expected,
+                    ..
+                } if instruction != 0 => (
+                    dst,
+                    target,
+                    transfers_start,
+                    transfers_count,
+                    Some(image.type_id(expected)?),
+                ),
+                _ => return None,
+            };
         let caller = image.function(image.block(id)?.function)?;
         let callee = image.function(target)?;
         if callee.static_owner.is_some()
@@ -145,23 +167,18 @@ impl Call {
             return None;
         }
         limits.calls += 1;
-        limits.blocks += callee.block_count;
-        if limits.blocks > 16 {
-            return None;
-        }
-        let start = transfers_start as usize;
-        let args = image
-            .code()
-            .arguments
-            .get(start..start.checked_add(transfers_count as usize)?)?;
+        let args = image.code().transfers(transfers_start, transfers_count)?;
         let fits = |offset: u32, width: u32, limit: u32| {
             offset
                 .checked_add(width)
                 .is_some_and(|end| end <= limit && end <= i32::MAX as u32)
         };
         let bytes = callee.frame_layout.byte_len;
+        if receiver_type.is_some() && args.first()?.kind != 7 {
+            return None;
+        }
         if args.iter().any(|a| {
-            !matches!(a.kind, 1..=4 | 7)
+            !matches!(a.kind, 1..=7)
                 || !matches!(a.width, 4 | 8)
                 || !fits(a.src, a.width.into(), caller.frame_layout.byte_len)
                 || !fits(a.dst, a.width.into(), bytes)
@@ -179,13 +196,56 @@ impl Call {
             destination: dst,
             initializer: None,
         };
-        let mut body = Plan::default();
+        let mut body = Plan {
+            has_heap: receiver_type.is_some(),
+            ..Plan::default()
+        };
         let mut returns = Vec::new();
         let blocks = callee.first_block..callee.first_block + callee.block_count;
-        for block_id in blocks.clone() {
+        let mut pending = vec![callee.first_block];
+        let mut visited = 0_u8;
+        while let Some(block_id) = pending.pop() {
+            if !blocks.contains(&block_id) {
+                return None;
+            }
+            let bit = 1 << (block_id - callee.first_block);
+            if visited & bit != 0 {
+                continue;
+            }
+            visited |= bit;
             let block = image.block(block_id)?;
+            if block.function != target {
+                return None;
+            }
+            // Never execute the prefix of an omitted block. A branch to it
+            // materializes the active frames at PC zero before any effects.
+            if block.instruction_count > MAX_BODY
+                || (0..block.instruction_count).any(|pc| {
+                    image
+                        .code()
+                        .operation(block.code_start + pc)
+                        .is_some_and(|op| op.opcode == 0)
+                        && !matches!(
+                            image.instruction(block_id, pc),
+                            Some(
+                                ResolvedInstruction::PreparedCall {
+                                    resume_block: usize::MAX,
+                                    ..
+                                } | ResolvedInstruction::PreparedDispatch { .. }
+                                    | ResolvedInstruction::PreparedReturn { .. }
+                                    | ResolvedInstruction::Return { value: u16::MAX }
+                            )
+                        )
+                })
+            {
+                if block_id == callee.first_block {
+                    return None;
+                }
+                continue;
+            }
+            limits.blocks += 1;
             limits.ops = limits.ops.checked_add(block.instruction_count)?;
-            if block.function != target
+            if limits.blocks > 16
                 || limits.ops > MAX_OPS
                 || body.ops.len() + block.instruction_count > MAX_BODY
             {
@@ -197,7 +257,10 @@ impl Call {
                 let last = pc + 1 == block.instruction_count;
                 if op.opcode == 0 {
                     match *image.instruction(block_id, pc)? {
-                        ResolvedInstruction::PreparedCall { .. } if !last => {
+                        ResolvedInstruction::PreparedCall { .. }
+                        | ResolvedInstruction::PreparedDispatch { .. }
+                            if !last =>
+                        {
                             let mut child = Self::read(image, block_id, pc, depth + 1, limits)?;
                             child.pc = body.ops.len();
                             body.has_heap |= child.body.has_heap;
@@ -257,11 +320,8 @@ impl Call {
                     continue;
                 }
                 match op.opcode {
-                    JUMP if last && blocks.contains(&(op.dst as usize)) => {}
-                    BRANCH
-                        if last
-                            && blocks.contains(&(op.lhs as usize))
-                            && blocks.contains(&(op.rhs as usize)) => {}
+                    JUMP if last => pending.push(op.dst as usize),
+                    BRANCH if last => pending.extend([op.rhs as usize, op.lhs as usize]),
                     JUMP | BRANCH => return None,
                     _ if last => return None,
                     _ => {}
@@ -308,6 +368,7 @@ impl Call {
             pc: 0,
             frame,
             args: args.to_vec(),
+            receiver_type,
             body,
             returns,
             site: 0,

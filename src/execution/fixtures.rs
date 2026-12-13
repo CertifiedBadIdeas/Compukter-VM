@@ -123,6 +123,18 @@ fn nested_call_program(fault: bool) -> VerifiedArtifact {
 }
 
 pub(super) fn dynamic_dispatch_artifact() -> VerifiedArtifact {
+    dispatch_fixture(DispatchProbe::Original)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DispatchProbe {
+    Original,
+    Interface,
+    Virtual,
+    Override,
+}
+
+pub(super) fn dispatch_fixture(probe: DispatchProbe) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         let i32_type = primitive(1);
         let reference = |ty| ValueType {
@@ -185,13 +197,17 @@ pub(super) fn dynamic_dispatch_artifact() -> VerifiedArtifact {
         artifact.modules[0].declared_types = 9;
         artifact.modules[0].constants =
             vec![Constant::I32(10), Constant::I32(20), Constant::I32(22)];
+        let first = match probe {
+            DispatchProbe::Override => reference(5),
+            _ => reference(6),
+        };
         artifact.modules[0].functions = vec![
             Function {
                 block_count: 3,
                 ..function(
                     0,
                     0,
-                    vec![reference(6), reference(8), i32_type, i32_type, i32_type],
+                    vec![first, reference(8), i32_type, i32_type, i32_type],
                     0,
                 )
             },
@@ -219,7 +235,7 @@ pub(super) fn dynamic_dispatch_artifact() -> VerifiedArtifact {
             },
         ];
         artifact.modules[0].declared_functions = 5;
-        let programs = vec![
+        let mut programs = vec![
             (
                 0,
                 vec![
@@ -293,32 +309,21 @@ pub(super) fn dynamic_dispatch_artifact() -> VerifiedArtifact {
                 ],
             ),
         ];
-        let mut blocks = Vec::new();
-        let mut code = Vec::new();
-        let mut maximum_block_cost = 0;
-        for (block_id, (owner, instructions)) in programs.into_iter().enumerate() {
-            let fixed_cost = instructions
-                .iter()
-                .map(|instruction| instruction.fixed_cost().unwrap())
-                .sum();
-            maximum_block_cost = maximum_block_cost.max(fixed_cost);
-            blocks.push(Block {
-                owner_function: FunctionId(owner),
-                code_record: BlockId(block_id as u32),
-                instruction_count: instructions.len() as u32,
-                declared_fixed_cost: fixed_cost,
-                flags: 0,
-            });
-            code.push(DecodedCode {
-                bytes: ByteRange { start: 0, end: 0 },
-                instructions: instructions.into_boxed_slice(),
-                fixed_cost,
-            });
+        if probe != DispatchProbe::Original {
+            // The first call establishes stack depth. The second has a
+            // supported prefix and suffix so execution can enter a region.
+            if probe != DispatchProbe::Interface {
+                programs[2].1.swap(0, 1);
+            }
+            programs[2].1.insert(1, Instruction::Nop);
         }
-        artifact.modules[0].blocks = blocks;
-        artifact.modules[0].code = code;
-        artifact.manifest.maximum_block_cost = maximum_block_cost;
-        artifact.manifest.minimum_slice_cost = maximum_block_cost;
+        install_owned_blocks(
+            artifact,
+            programs
+                .into_iter()
+                .map(|(owner, code)| (FunctionId(owner), code))
+                .collect(),
+        );
         configure_stack(artifact, 5, 2);
     })
 }
@@ -9167,5 +9172,119 @@ pub(super) fn jit_nested_array_loop_artifact() -> VerifiedArtifact {
         artifact.modules[0].blocks[2].flags = 1;
         artifact.modules[0].blocks[5].flags = 1;
         configure_stack(artifact, 6, 3);
+    })
+}
+
+#[cfg(all(test, feature = "baseline-jit"))]
+pub(super) fn jit_validation_artifact() -> VerifiedArtifact {
+    verified_mutated(|artifact| {
+        use Instruction::*;
+        let int = primitive(1);
+        let boolean = primitive(5);
+        let unit = primitive(0);
+        let m = &mut artifact.modules[0];
+        let array = ValueType {
+            kind: 7,
+            flags: 0,
+            nominal_type: TypeId(2),
+        };
+        m.types = vec![
+            function_type(unit, vec![]),
+            function_type(unit, vec![boolean]),
+            NominalType::Array {
+                storage: 0,
+                name: 0,
+                super_type: None,
+                element: int,
+            },
+        ];
+        m.declared_types = 3;
+        m.constants = vec![
+            Constant::I32(0),
+            Constant::I32(1),
+            Constant::I32(2),
+            Constant::I32(-1),
+        ];
+        m.functions = vec![
+            function(0, 0, vec![int, int, int, boolean], 0),
+            function(1, 1, vec![boolean, int, array], 2),
+        ];
+        m.functions[0].block_count = 2;
+        m.functions[1].block_count = 3;
+        m.declared_functions = 2;
+        install_owned_blocks(
+            artifact,
+            vec![
+                (
+                    FunctionId(0),
+                    vec![
+                        Const {
+                            dst: 0,
+                            constant: 0,
+                        },
+                        Const {
+                            dst: 1,
+                            constant: 1,
+                        },
+                        Const {
+                            dst: 2,
+                            constant: 2,
+                        },
+                        Jump { target: 1 },
+                    ],
+                ),
+                (
+                    FunctionId(0),
+                    vec![
+                        Add {
+                            form: 1,
+                            dst: 0,
+                            lhs: 0,
+                            rhs: 1,
+                        },
+                        Less {
+                            form: 1,
+                            dst: 3,
+                            lhs: 0,
+                            rhs: 2,
+                        },
+                        CallDirect {
+                            dst: u16::MAX,
+                            function_ref: 1,
+                            args: Box::new([3]),
+                        },
+                        Jump { target: 1 },
+                    ],
+                ),
+                (
+                    FunctionId(1),
+                    vec![
+                        Const {
+                            dst: 1,
+                            constant: 3,
+                        },
+                        Branch {
+                            condition: 0,
+                            true_block: 3,
+                            false_block: 4,
+                        },
+                    ],
+                ),
+                (FunctionId(1), vec![Return { value: u16::MAX }]),
+                (
+                    FunctionId(1),
+                    vec![
+                        NewArray {
+                            dst: 2,
+                            type_ref: 2,
+                            length: 1,
+                        },
+                        Return { value: u16::MAX },
+                    ],
+                ),
+            ],
+        );
+        artifact.modules[0].blocks[1].flags = 1;
+        configure_stack(artifact, 4, 3);
     })
 }

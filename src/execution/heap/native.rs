@@ -52,6 +52,12 @@ impl<'a> NativeHeap<'a> {
         }
     }
 
+    // A speculative target is valid only for this exact live class. A
+    // different domain, invalid reference or mismatch takes normal dispatch.
+    pub(in crate::execution) fn matches_receiver(&self, bits: u32, expected: u32) -> bool {
+        Ref32::from_bits(bits).and_then(|r| self.heap.runtime_type(r)) == Some(expected)
+    }
+
     #[inline]
     fn array(&mut self, receiver: Ref32) -> Option<Array> {
         let image = self.image;
@@ -92,8 +98,10 @@ impl<'a> NativeHeap<'a> {
         // error order, reference assignability checks and packed encodings.
         let done = if OP < ARRAY_LOAD {
             self.try_field::<OP>(op, frame)
-        } else {
+        } else if OP & 0xffff <= ARRAY_LENGTH {
             self.try_array::<OP>(op, frame)
+        } else {
+            None
         };
         if done.is_some() {
             return Ok(());

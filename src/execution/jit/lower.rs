@@ -61,6 +61,8 @@ fn heap_kind(opcode: u32) -> Option<u32> {
         217..=223 => Some(opcode - ARRAY_LOAD),
         225..=231 => Some(opcode - ARRAY_STORE),
         ARRAY_LENGTH => Some(1),
+        IS_TYPE => Some(5),
+        CAST | CAST_NONNULL => Some(7),
         flagged if (217..=223).contains(&(flagged ^ NON_NULL)) => {
             Some((flagged ^ NON_NULL) - ARRAY_LOAD)
         }
@@ -321,6 +323,10 @@ struct HeapContext<'frame, 'heap> {
     failure: Option<InstructionFailure>,
 }
 
+// Private helper key, outside the prepared opcode space. A failed
+// speculation resumes at the original call without publishing an error.
+const RECEIVER_GUARD: u32 = u32::MAX;
+
 unsafe extern "C" fn checked_heap<const OPCODE: u32>(
     context: *mut u8,
     dst: u32,
@@ -331,6 +337,14 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
     // SAFETY: only private generated calls use this symbol; execute supplies a
     // live, exclusive context for precisely the synchronous native invocation.
     let context = unsafe { &mut *context.cast::<HeapContext<'_, '_>>() };
+    if OPCODE == RECEIVER_GUARD {
+        return u32::from(
+            !std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                context.heap.matches_receiver(dst, lhs)
+            }))
+            .unwrap_or(false),
+        );
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut frame = if window == 0 {
             context.frame.reborrow()
@@ -364,6 +378,7 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
 
 fn heap_helper(opcode: u32) -> *const u8 {
     match opcode {
+        RECEIVER_GUARD => checked_heap::<RECEIVER_GUARD> as *const u8,
         201 => checked_heap::<201> as *const u8,
         202 => checked_heap::<202> as *const u8,
         203 => checked_heap::<203> as *const u8,
@@ -393,6 +408,9 @@ fn heap_helper(opcode: u32) -> *const u8 {
         230 => checked_heap::<230> as *const u8,
         231 => checked_heap::<231> as *const u8,
         232 => checked_heap::<232> as *const u8,
+        IS_TYPE => checked_heap::<IS_TYPE> as *const u8,
+        CAST => checked_heap::<CAST> as *const u8,
+        CAST_NONNULL => checked_heap::<CAST_NONNULL> as *const u8,
         65753 => checked_heap::<65753> as *const u8,
         65754 => checked_heap::<65754> as *const u8,
         65755 => checked_heap::<65755> as *const u8,

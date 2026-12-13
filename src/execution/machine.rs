@@ -1767,6 +1767,7 @@ impl Machine {
                     ResolvedInstruction::CallDirect { .. }
                     | ResolvedInstruction::CallVirtual { .. }
                     | ResolvedInstruction::CallInterface { .. }
+                    | ResolvedInstruction::PreparedDispatch { .. }
                     | ResolvedInstruction::CallSuspend { .. }
                     | ResolvedInstruction::PreparedCall { .. } => {
                         let (dst, target, args, caller_block, caller_instruction) =
@@ -1795,6 +1796,12 @@ impl Machine {
                                     declaration,
                                     args,
                                 }
+                                | ResolvedInstruction::PreparedDispatch {
+                                    dst,
+                                    declaration,
+                                    args,
+                                    ..
+                                }
                                 | ResolvedInstruction::CallInterface {
                                     dst,
                                     declaration,
@@ -1821,18 +1828,31 @@ impl Machine {
                                         Ok(actual) => actual,
                                         Err(fault) => return Ok(self.fault(fault)),
                                     };
-                                    let Some(target) =
-                                        self.image.dispatch_target(actual, *declaration)
-                                    else {
-                                        return Ok(self.fault(VmFault::InvalidResolvedId));
+                                    let (target, arguments) = match instruction {
+                                        ResolvedInstruction::PreparedDispatch {
+                                            expected,
+                                            target,
+                                            transfers_start,
+                                            transfers_count,
+                                            ..
+                                        } if *expected == actual => {
+                                            let transfers = self
+                                                .image
+                                                .code()
+                                                .transfers(*transfers_start, *transfers_count)
+                                                .ok_or(RunError::NotRunnable)?;
+                                            (*target, CallArguments::Prepared(transfers))
+                                        }
+                                        _ => {
+                                            let Some(target) =
+                                                self.image.dispatch_target(actual, *declaration)
+                                            else {
+                                                return Ok(self.fault(VmFault::InvalidResolvedId));
+                                            };
+                                            (target, CallArguments::Registers(args.as_ref()))
+                                        }
                                     };
-                                    (
-                                        *dst,
-                                        target,
-                                        CallArguments::Registers(args.as_ref()),
-                                        block_index,
-                                        instruction_index + 1,
-                                    )
+                                    (*dst, target, arguments, block_index, instruction_index + 1)
                                 }
                                 ResolvedInstruction::PreparedCall {
                                     dst,
@@ -1841,15 +1861,10 @@ impl Machine {
                                     transfers_count,
                                     resume_block,
                                 } => {
-                                    let start = *transfers_start as usize;
-                                    let end = start
-                                        .checked_add(*transfers_count as usize)
-                                        .ok_or(RunError::NotRunnable)?;
                                     let transfers = self
                                         .image
                                         .code()
-                                        .arguments
-                                        .get(start..end)
+                                        .transfers(*transfers_start, *transfers_count)
                                         .ok_or(RunError::NotRunnable)?;
                                     let (block, instruction) = if *resume_block == usize::MAX {
                                         (block_index, instruction_index + 1)

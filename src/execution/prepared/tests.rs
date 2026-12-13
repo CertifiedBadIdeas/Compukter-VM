@@ -265,6 +265,8 @@ fn wide_inline_arguments_transfer_without_an_encoding_size_limit() {
             &functions[0],
             &functions,
             &[],
+            |_, _| None,
+            &[],
         )
         .unwrap();
     let code = builder.finish().unwrap();

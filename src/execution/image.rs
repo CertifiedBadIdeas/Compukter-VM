@@ -386,6 +386,17 @@ pub(super) enum ResolvedInstruction {
         // usize::MAX means the next instruction in the current block.
         resume_block: usize,
     },
+    // The prepared transfers belong only to this receiver type. Retain the
+    // original register list for a different implementation and frame layout.
+    PreparedDispatch {
+        dst: u16,
+        declaration: usize,
+        args: Box<[u16]>,
+        expected: TypeKey,
+        target: usize,
+        transfers_start: u32,
+        transfers_count: u32,
+    },
     PreparedReturn {
         value: u16,
         access: FrameValueAccess,
@@ -835,13 +846,12 @@ impl ExecutionImage {
 
     pub(super) fn dispatch_target(&self, actual: TypeKey, declaration: usize) -> Option<usize> {
         let actual_type = self.type_index(actual)?;
-        let start = *self.program.dispatch_offsets.get(actual_type)?;
-        let end = *self.program.dispatch_offsets.get(actual_type + 1)?;
-        let entries = self.program.dispatch_entries.get(start..end)?;
-        entries
-            .binary_search_by_key(&declaration, |entry| entry.declaration)
-            .ok()
-            .map(|index| entries[index].implementation)
+        lookup_dispatch(
+            &self.program.dispatch_entries,
+            &self.program.dispatch_offsets,
+            actual_type,
+            declaration,
+        )
     }
 
     pub(super) fn code(&self) -> &super::prepared::PreparedCode {
@@ -1396,6 +1406,28 @@ pub(crate) fn prepare_program(
     )?;
 
     let dispatch_offsets = resolve_dispatch_offsets(&dispatch_entries, type_keys.len())?;
+    // One linear pass per program, never a scan of all classes per call.
+    // Prefer a concrete declared receiver. For an interface, use the sole
+    // receiver in this image if one exists. Both choices require a guard.
+    let mut sole = reserved(functions.len())?;
+    sole.resize(functions.len(), None);
+    for entry in &dispatch_entries {
+        let slot = &mut sole[entry.declaration];
+        *slot = Some(if slot.is_none() {
+            entry.actual_type
+        } else {
+            usize::MAX
+        });
+    }
+    let dispatch_hint = |receiver: TypeKey, declaration: usize| {
+        let declared = checked_global_index(&type_offsets, receiver)?;
+        let lookup = |id: usize| {
+            let key = *type_keys.get(id)?;
+            let target = lookup_dispatch(&dispatch_entries, &dispatch_offsets, id, declaration)?;
+            Some((key, target))
+        };
+        lookup(declared).or_else(|| lookup((*sole.get(declaration)?)?))
+    };
 
     let mut blocks = reserved(*block_offsets.last().ok_or(AdmissionError::InvalidEntry)?)?;
     let instruction_resolution = InstructionResolution {
@@ -1441,6 +1473,8 @@ pub(crate) fn prepare_program(
                 &functions[function],
                 &functions,
                 &constants,
+                dispatch_hint,
+                &type_offsets,
             )?;
             blocks.push(ResolvedBlock {
                 function,
@@ -1821,7 +1855,7 @@ fn global_index(offsets: &[usize], key: TypeKey) -> Result<usize, AdmissionError
     checked_global_index(offsets, key).ok_or(AdmissionError::InvalidEntry)
 }
 
-fn checked_global_index(offsets: &[usize], key: TypeKey) -> Option<usize> {
+pub(super) fn checked_global_index(offsets: &[usize], key: TypeKey) -> Option<usize> {
     let module = key.module as usize;
     let start = *offsets.get(module)?;
     let end = *offsets.get(module.checked_add(1)?)?;
@@ -3007,6 +3041,21 @@ fn host_type_matches(
 
 // Entries are emitted in global type order, then declaration order. Index the
 // immutable table once so calls search only methods applicable to their receiver.
+fn lookup_dispatch(
+    entries: &[DispatchEntry],
+    offsets: &[usize],
+    actual_type: usize,
+    declaration: usize,
+) -> Option<usize> {
+    let start = *offsets.get(actual_type)?;
+    let end = *offsets.get(actual_type + 1)?;
+    let entries = entries.get(start..end)?;
+    let index = entries
+        .binary_search_by_key(&declaration, |entry| entry.declaration)
+        .ok()?;
+    Some(entries[index].implementation)
+}
+
 fn resolve_dispatch_offsets(
     entries: &[DispatchEntry],
     type_count: usize,

@@ -739,3 +739,154 @@ fn inline_nested_loop_deoptimizes_after_writes_and_on_bounds_failure() {
     }
     assert!(native_fault);
 }
+
+#[test]
+fn guarded_dispatch_preserves_overrides_nulls_and_every_budget_cut() {
+    use fixtures::DispatchProbe::*;
+    for probe in [Interface, Virtual, Override] {
+        let image =
+            ExecutionImage::admit(fixtures::dispatch_fixture(probe), fixtures::profile()).unwrap();
+        let owner = image
+            .code()
+            .jit
+            .get_or_init(|| Arc::new(JitState::default()));
+        for slot in &owner.slots {
+            slot.progress.store(FINISHED, Ordering::Relaxed);
+        }
+        let plan = lower::Plan::region_from(&image, 2, 1).unwrap();
+        let compiled = lower::compile(plan, Reservation::acquire().unwrap()).unwrap();
+        assert_eq!(compiled.depth, 1);
+        assert!(compiled.has_heap);
+        // Null receivers are rejected by the verifier. Exercise the native
+        // guard directly on a zeroed frame and verify no call has retired.
+        let mut arena = backed_arena(128);
+        let mut spare = backed_arena(128);
+        let range = FrameReservation {
+            base: 0,
+            byte_len: 128,
+        };
+        let mut frame = arena.prepared_frame(range).unwrap();
+        frame.jit_bytes().fill(0);
+        let mut heap = crate::execution::heap::Heap::new(&image.storage_plan()).unwrap();
+        let miss = compiled.execute_with_spare(
+            &mut frame,
+            HeapAccess {
+                image: &image,
+                heap: &mut heap,
+            },
+            RunState::new(1024, 1024, 1024, 0, 0),
+            Some(spare.prepared_frame(range).unwrap()),
+        );
+        assert_eq!(
+            (
+                miss.site,
+                miss.run.state.instruction,
+                miss.run.state.attempts
+            ),
+            (0, 2, 1)
+        );
+        assert!(miss.run.failure.is_none());
+        let key = image.block(2).unwrap().code_start + 1;
+        owner.slots[owner.claim(key).unwrap()]
+            .native
+            .set(Arc::new(compiled))
+            .unwrap();
+        for limit in 0..=20 {
+            let mut reference = Machine::new_untraced(image.clone()).unwrap();
+            let mut candidate = Machine::new_untraced(image.clone()).unwrap();
+            reference.use_reference_execution();
+            candidate.jit_enabled = true;
+            reference.start(&[]).unwrap();
+            candidate.start(&[]).unwrap();
+            let before = statistics(image.code());
+            for cut in [limit, 1, 128, 128, 128] {
+                let x = reference
+                    .run_slice_with_retirement_limit(1024, 8, cut)
+                    .unwrap();
+                let y = candidate
+                    .run_slice_with_retirement_limit(1024, 8, cut)
+                    .unwrap();
+                assert_eq!(x, y, "{probe:?} limit={limit}");
+                assert!(
+                    checkpoint(&candidate) == checkpoint(&reference),
+                    "{probe:?} limit={limit}"
+                );
+                if x.is_terminal() {
+                    assert!(matches!(x, Outcome::Halted(_)));
+                    break;
+                }
+            }
+            if limit == 20 {
+                let after = statistics(image.code());
+                assert_eq!(after.hits - before.hits, 1, "{probe:?}");
+                assert_eq!(
+                    after.attempts - before.attempts,
+                    if probe == Override { 1 } else { 5 },
+                    "{probe:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn validation_failure_enters_cold_block_once_with_live_callee() {
+    let image =
+        ExecutionImage::admit(fixtures::jit_validation_artifact(), fixtures::profile()).unwrap();
+    let owner = image
+        .code()
+        .jit
+        .get_or_init(|| Arc::new(JitState::default()));
+    for slot in &owner.slots {
+        slot.progress.store(FINISHED, Ordering::Relaxed);
+    }
+    let compiled = lower::compile(
+        lower::Plan::region(&image, 1).unwrap(),
+        Reservation::acquire().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(compiled.depth, 1);
+    let key = image.block(1).unwrap().code_start;
+    owner.slots[owner.claim(key).unwrap()]
+        .native
+        .set(Arc::new(compiled))
+        .unwrap();
+    for budget in [image.minimum_slice_cost(), 1024] {
+        for limit in 0..=24 {
+            let mut reference = Machine::new_untraced(image.clone()).unwrap();
+            let mut candidate = Machine::new_untraced(image.clone()).unwrap();
+            candidate.jit_enabled = true;
+            reference.start(&[]).unwrap();
+            candidate.start(&[]).unwrap();
+            let before = statistics(image.code());
+            for step in 0..32 {
+                let cut = if step == 0 { limit } else { 128 };
+                let x = reference
+                    .run_slice_with_retirement_limit(budget, 8, cut)
+                    .unwrap();
+                let y = candidate
+                    .run_slice_with_retirement_limit(budget, 8, cut)
+                    .unwrap();
+                assert_eq!(x, y);
+                let bytes = checkpoint(&candidate);
+                assert!(
+                    bytes == checkpoint(&reference),
+                    "budget={budget} limit={limit} step={step}"
+                );
+                if x.is_terminal() {
+                    assert_eq!(x, Outcome::UncaughtException);
+                    break;
+                }
+                assert!(step < 31);
+                let mut reader = Reader::new(&bytes, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+                candidate.restore_checkpoint_state(&mut reader).unwrap();
+                reader.finish().unwrap();
+            }
+            if budget == 1024 && limit == 24 {
+                let after = statistics(image.code());
+                assert_eq!(after.hits - before.hits, 1);
+                assert_eq!(after.attempts - before.attempts, 5);
+            }
+        }
+    }
+}
