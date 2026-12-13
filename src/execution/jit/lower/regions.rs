@@ -31,16 +31,27 @@ fn block_budget_enabled() -> bool {
 #[derive(Debug)]
 pub(super) struct RegionBlock {
     id: usize,
+    first_instruction: usize,
     start: usize,
     end: usize,
     cost: u32,
 }
 
 impl Plan {
+    #[cfg(any(test, feature = "guest-benchmark"))]
     pub(in super::super) fn region(image: &ExecutionImage, entry: usize) -> Option<Self> {
+        Self::region_from(image, entry, 0)
+    }
+
+    pub(in super::super) fn region_from(
+        image: &ExecutionImage,
+        entry: usize,
+        instruction: usize,
+    ) -> Option<Self> {
         let function = image.block(entry)?.function;
         let mut result = Self {
             region: Vec::new(),
+            leaves: Vec::new(),
             ops: Vec::new(),
             copies: Vec::new(),
             required_bytes: 0,
@@ -48,14 +59,24 @@ impl Plan {
             #[cfg(test)]
             writes: Vec::new(),
         };
+        let mut extra = 0;
         let mut pending = vec![entry];
         let mut seen = Vec::new();
         while let Some(id) = pending.pop() {
             if seen.contains(&id) {
                 continue;
             }
-            seen.push(id);
-            if seen.len() > 16 || result.ops.len() == MAX_OPS {
+            // A continuation is entered only once. A backedge to this block
+            // must compile and charge the full block, starting at PC zero.
+            let first_instruction = if result.region.is_empty() {
+                instruction
+            } else {
+                0
+            };
+            if first_instruction == 0 {
+                seen.push(id);
+            }
+            if seen.len() > 16 || result.region.len() == 16 || result.ops.len() + extra == MAX_OPS {
                 break;
             }
             let block = image.block(id)?;
@@ -64,14 +85,28 @@ impl Plan {
             }
             let Some(mut prefix) = Self::prefix(
                 image.code(),
-                block.code_start,
-                block.instruction_count.min(MAX_OPS - result.ops.len()),
+                block.code_start + first_instruction,
+                block
+                    .instruction_count
+                    .checked_sub(first_instruction)?
+                    .min(MAX_OPS - result.ops.len() - extra),
             ) else {
                 continue;
             };
-            if result.copies.len() + prefix.copies.len() > MAX_OPS {
+            if result.copies.len() + prefix.copies.len() > MAX_OPS
+                || (prefix.has_heap && !result.leaves.is_empty())
+            {
                 continue;
             }
+            if !result.has_heap && result.leaves.len() < 4 {
+                let room = MAX_OPS - result.ops.len() - extra;
+                if let Some(mut leaf) = prefix.extend_leaf(image, id, first_instruction, room) {
+                    leaf.pc += result.ops.len();
+                    extra += leaf.attempts();
+                    result.leaves.push(leaf);
+                }
+            }
+
             for op in &mut prefix.ops {
                 if op.opcode == COPIES {
                     op.dst += result.copies.len() as u32;
@@ -87,6 +122,7 @@ impl Plan {
             }
             result.region.push(RegionBlock {
                 id,
+                first_instruction,
                 start: result.ops.len(),
                 end: result.ops.len() + prefix.ops.len(),
                 cost: block.fixed_cost,
@@ -98,7 +134,8 @@ impl Plan {
             #[cfg(test)]
             result.writes.extend(prefix.writes);
         }
-        // Never displace the prefix tier without at least one connected edge.
+        // Crossing a direct call removes two dispatcher transitions. Other
+        // candidates still need a profitable connected control-flow graph.
         let connected = result.region.iter().any(|block| {
             let last = result.ops[block.end - 1];
             let targets = match last.opcode {
@@ -106,12 +143,16 @@ impl Plan {
                 BRANCH => [last.lhs, last.rhs],
                 _ => return false,
             };
-            targets
-                .iter()
-                .any(|target| result.region.iter().any(|b| b.id == *target as usize))
+            targets.iter().any(|target| {
+                result
+                    .region
+                    .iter()
+                    .any(|b| b.first_instruction == 0 && b.id == *target as usize)
+            })
         });
-        (result.region.first()?.id == entry && connected && result.worth_compiling())
-            .then_some(result)
+        (result.region.first()?.id == entry
+            && (!result.leaves.is_empty() || (connected && result.worth_compiling())))
+        .then_some(result)
     }
     // Native region entry/accounting has a fixed cost. Avoid short acyclic
     // bridges before lifecycle operations: they add native invocations without
@@ -127,7 +168,11 @@ impl Plan {
             };
             targets
                 .into_iter()
-                .map(|target| self.region.iter().position(|block| block.id == target))
+                .map(|target| {
+                    self.region
+                        .iter()
+                        .position(|block| block.first_instruction == 0 && block.id == target)
+                })
                 .collect::<Vec<_>>()
         };
         let edges: Vec<_> = (0..self.region.len()).map(successors).collect();
@@ -295,15 +340,30 @@ impl RegionRun {
 }
 
 impl CompiledRun {
+    #[cfg(test)]
     pub(in super::super) fn execute_region(
         &self,
         frame: &mut PreparedFrame<'_>,
         heap: HeapAccess<'_>,
+        state: RunState,
+    ) -> RegionExecution {
+        self.execute_with_spare(frame, heap, state, &mut [])
+    }
+
+    pub(in super::super) fn execute_with_spare(
+        &self,
+        frame: &mut PreparedFrame<'_>,
+        heap: HeapAccess<'_>,
         mut state: RunState,
+        spare: &mut [u8],
     ) -> RegionExecution {
         assert!(self.region && frame.jit_bytes().len() >= self.required_bytes as usize);
-        let (status, failure) =
-            self.invoke(frame, Some(heap), (&mut state as *mut RunState).cast());
+        let (status, failure) = self.invoke(
+            frame,
+            Some(heap),
+            (&mut state as *mut RunState).cast(),
+            spare,
+        );
         let reason = status >> 32;
         #[cfg(test)]
         for (pc, ranges) in self.writes.iter().enumerate() {
@@ -357,6 +417,37 @@ impl Exit {
     fn finish(self, b: &mut FunctionBuilder<'_>) {
         let status = b.ins().iconst(types::I64, 0);
         self.return_status(b, status);
+    }
+    fn charge_leaf(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        leaf: &leaf::Leaf,
+        safe_limit: Value,
+        remaining: i64,
+        block_budget: bool,
+    ) {
+        // Leave before the call if either quota would split the
+        // callee. The ordinary executor can then suspend inside it.
+        let extra = leaf.attempts() as i64;
+        let needed = extra + if block_budget { remaining } else { 1 };
+        let left = b.ins().isub(safe_limit, self.counts[0]);
+        let short = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, left, needed);
+        self.check(b, short, 0);
+        let cost = i64::from(leaf.cost);
+        let short = b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, self.counts[1], cost);
+        self.check(b, short, 0);
+        let overflow = b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, self.counts[2], -1 - cost);
+        self.check(b, overflow, 0);
+        let overflow = b.ins().icmp_imm_s(IntCC::Equal, self.counts[3], -1);
+        self.check(b, overflow, 0);
+        self.counts[0] = b.ins().iadd_imm_s(self.counts[0], extra);
+        self.counts[1] = b.ins().iadd_imm_s(self.counts[1], -cost);
+        self.counts[2] = b.ins().iadd_imm_s(self.counts[2], cost);
+        self.counts[3] = b.ins().iadd_imm_s(self.counts[3], 1);
     }
     fn check(self, b: &mut FunctionBuilder<'_>, bad: Value, reason: u64) {
         guard(b, bad, reason, 0, Some(self));
@@ -432,6 +523,7 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
             (region.id, block)
         })
         .collect();
+    let targets = &blocks[usize::from(plan.region[0].first_instruction != 0)..];
     let mut outside = Vec::new();
     let bodies: Vec<_> = plan
         .region
@@ -477,6 +569,7 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
         b.ins().jump(body, &arguments(exit.counts));
         b.switch_to_block(body);
         exit.counts = std::array::from_fn(|i| b.block_params(body)[i]);
+        exit.instruction = region.first_instruction;
         if block_budget {
             // attempts never exceeds either bound: entry starts at zero and
             // each preceding block proved its complete segment fits.
@@ -487,7 +580,7 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
         }
         let mut terminated = false;
         for pc in region.start..region.end {
-            exit.instruction = pc - region.start;
+            exit.instruction = region.first_instruction + pc - region.start;
             if !block_budget {
                 let stopped =
                     b.ins()
@@ -498,19 +591,23 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
                         .icmp(IntCC::UnsignedGreaterThanOrEqual, exit.counts[0], headroom);
                 exit.check(b, overflow, 6);
             }
+            if let Some(leaf) = plan.leaves.iter().find(|leaf| leaf.pc == pc) {
+                exit.charge_leaf(b, leaf, safe_limit, (region.end - pc) as i64, block_budget);
+                leaf.emit(b, emitter);
+            }
             exit.counts[0] = b.ins().iadd_imm_s(exit.counts[0], 1);
             let op = plan.ops[pc];
             if matches!(op.opcode, JUMP | BRANCH) {
                 if op.opcode == JUMP {
-                    let target = edge(b, op.dst as usize, exit, &blocks, &mut outside);
+                    let target = edge(b, op.dst as usize, exit, targets, &mut outside);
                     b.ins().jump(target, &arguments(exit.counts));
                 } else {
                     let condition =
                         slots::read(b, emitter.base, emitter.values.as_ref(), types::I32, op.dst);
                     let bad = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, condition, 1);
                     guard(b, bad, 2, pc, Some(exit));
-                    let yes = edge(b, op.lhs as usize, exit, &blocks, &mut outside);
-                    let no = edge(b, op.rhs as usize, exit, &blocks, &mut outside);
+                    let yes = edge(b, op.lhs as usize, exit, targets, &mut outside);
+                    let no = edge(b, op.rhs as usize, exit, targets, &mut outside);
                     b.ins().brif(
                         condition,
                         yes,
@@ -532,7 +629,7 @@ pub(super) fn emit(b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, state
             }
         }
         if !terminated {
-            exit.instruction = region.end - region.start;
+            exit.instruction = region.first_instruction + region.end - region.start;
             exit.finish(b);
         }
     }
@@ -575,6 +672,7 @@ mod tests {
         assert_eq!(plan.ops.len(), len);
         plan.region.push(RegionBlock {
             id: 0,
+            first_instruction: 0,
             start: 0,
             end: len,
             cost: 1,

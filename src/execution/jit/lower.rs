@@ -23,6 +23,7 @@ use std::{io, sync::Mutex};
 mod access;
 #[cfg(feature = "jit-diagnostics")]
 mod dump;
+mod leaf;
 mod regions;
 #[cfg(feature = "guest-benchmark")]
 pub(super) use regions::benchmark_block_budget;
@@ -31,6 +32,7 @@ pub(in crate::execution) use regions::{RegionRun, RunState};
 
 pub(super) struct Plan {
     region: Vec<regions::RegionBlock>,
+    leaves: Vec<leaf::Leaf>,
     ops: Vec<Operation>,
     copies: Vec<Copy>,
     required_bytes: u32,
@@ -74,6 +76,7 @@ impl Plan {
     fn prefix(code: &PreparedCode, start: usize, length: usize) -> Option<Self> {
         let mut result = Self {
             region: Vec::new(),
+            leaves: Vec::new(),
             ops: Vec::new(),
             copies: Vec::new(),
             required_bytes: 0,
@@ -193,6 +196,7 @@ pub(super) struct CompiledRun {
     entry: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> u64,
     pub(super) has_heap: bool,
     region: bool,
+    pub(super) spare_bytes: u32,
     pub len: usize,
     pub required_bytes: u32,
     pub code_bytes: usize,
@@ -221,8 +225,17 @@ impl CompiledRun {
         frame: &mut PreparedFrame<'_>,
         heap: Option<HeapAccess<'_>>,
         state: *mut u8,
+        spare: &mut [u8],
     ) -> (u64, Option<InstructionFailure>) {
-        if self.has_heap {
+        if self.spare_bytes != 0 {
+            assert!(!self.has_heap && spare.len() >= self.spare_bytes as usize);
+            // SAFETY: the two disjoint windows are borrowed for this call.
+            // Each inlined leaf is bounded by the validated spare window.
+            (
+                unsafe { (self.entry)(frame.jit_bytes().as_mut_ptr(), spare.as_mut_ptr(), state) },
+                None,
+            )
+        } else if self.has_heap {
             let access = heap.expect("heap plan requires a scoped heap borrow");
             let mut context = HeapContext {
                 frame: frame.jit_view(),
@@ -257,7 +270,7 @@ impl CompiledRun {
     ) -> SimpleRun {
         assert!(frame.jit_bytes().len() >= self.required_bytes as usize);
         assert!(!self.region);
-        let (status, failure) = self.invoke(frame, heap, core::ptr::null_mut());
+        let (status, failure) = self.invoke(frame, heap, core::ptr::null_mut(), &mut []);
         let detail = status as u32 as usize;
         let reason = status >> 32;
         let (done, pc, end) = match reason {
@@ -677,6 +690,7 @@ pub(super) fn compile(plan: Plan, mut reservation: Reservation) -> Result<Compil
         entry,
         has_heap: plan.has_heap,
         region: !plan.region.is_empty(),
+        spare_bytes: plan.leaves.iter().map(|l| l.bytes + 8).max().unwrap_or(0),
         len: plan.ops.len(),
         required_bytes: plan.required_bytes,
         code_bytes,

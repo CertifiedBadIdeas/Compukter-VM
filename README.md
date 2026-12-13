@@ -345,8 +345,9 @@ Checked field and array prefixes are eligible even with just one to three operat
 Short numerical prefixes still need four operations or a qualifying connected region.
 All storage accesses retain the same heap, type, null and bounds checks.
 
-A prepared program lazily owns 256 direct-mapped hot-entry slots. Collisions
-fall back without growing the table. After 64 shared entry visits, a bounded
+A prepared program lazily owns 256 hot-entry slots. Each entry probes its
+hashed slot and one adjacent slot before falling back. Claims remain permanent
+for the lifetime of the program. After 64 shared entry visits, a bounded
 plan of up to 128 numeric/frame/checked-heap instructions can enter the process-wide queue
 (capacity eight, one compiler thread). A full-queue rejection waits for a capacity-release
 epoch; the next visit after queue progress may retry without reheating. A queue
@@ -366,9 +367,12 @@ slots and retain interpretation. Plan construction and submission use a cold out
 entry retains its thin dispatch path. No compile
 job owns a Guest heap, frame, host binding or strong program reference.
 Untraced entries prefer connected regions spanning at most 16 same-function blocks,
-including loops. Admission prefers a reachable native cycle, or an acyclic plan
+including loops. A continuation inside a paid block can start a region.
+Control-flow edges to the same block always target its full, charged entry.
+Admission prefers a reachable native cycle, or an acyclic plan
 that removes at least two dispatcher transitions on every exit path. Short
-bridges before lifecycle operations retain the prefix tier. These are generic
+bridges before lifecycle operations retain the prefix tier. Inlining an eligible
+direct call can also justify a region by removing both dispatch transitions. These are generic
 profitability rules; no Guest function or benchmark identity is special-cased.
 Regions reuse the same slots, queue and module reservations; unsupported
 successors exit to the ordinary executor before their block cost is paid.
@@ -411,11 +415,21 @@ specialize the ordinary prepared heap executor by opcode, retaining reference,
 type, bounds, nullability and admission-specific heap-layout checks. A scoped
 invocation context borrows the current frame/image/heap; no instance address or
 heap packing is embedded in shared code. A failed callout exits at its exact PC
-with earlier frame and heap writes retained. Calls, allocation, initialization,
-host operations and GC remain interpreter boundaries; there is no inlining across
-those boundaries or automatic SIMD guarantee.
+with earlier frame and heap writes retained. Allocation, initialization, host
+operations, GC and general calls remain interpreter boundaries.
 
-Heap-free numeric regions promote at most 64 exact typed frame ranges to SSA
+Heap-free regions can inline up to four direct scalar calls, one per block,
+between supported caller segments. The callee must consist of a single
+non-trapping block of at most 16 operations plus return, with at most eight
+scalar arguments and a frame of at most 64 bytes. All callee instructions
+count toward the region limit. The executor requires an already observed
+stack depth and a backed free window disjoint from the caller. Generated
+code reproduces frame allocation and release bytes for exact checkpoints.
+If the budget or accounting headroom cannot cover the callee, execution
+returns to the call site before charging it. The ordinary call path can then
+suspend inside the callee and checkpoint its real frame.
+
+Heap-free numeric regions without inlined calls promote at most 64 exact typed frame ranges to SSA
 for the current invocation. Arithmetic and checked values are selected; copy-only
 temporaries remain memory-backed to limit exit register pressure. Partially
 overlapping ranges remain in memory; exact-width aliases use bitcasts. Every

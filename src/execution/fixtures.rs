@@ -8924,3 +8924,96 @@ pub(super) fn jit_large_region_artifact(wide: bool) -> VerifiedArtifact {
         1,
     )
 }
+
+#[cfg(all(test, feature = "baseline-jit"))]
+pub(super) fn jit_leaf_loop_artifact(divide: bool) -> VerifiedArtifact {
+    verified_mutated(|artifact| {
+        let int = primitive(1);
+        let module = &mut artifact.modules[0];
+        module.types = vec![
+            function_type(primitive(0), vec![]),
+            function_type(int, vec![int]),
+        ];
+        module.declared_types = 2;
+        module.constants = vec![Constant::I32(13), Constant::I32(31)];
+        module.functions = vec![
+            function(0, 0, vec![int, int], 0),
+            function(1, 1, vec![int, int, int], 2),
+        ];
+        module.declared_functions = 2;
+        module.functions[0].block_count = 2;
+        install_owned_blocks(
+            artifact,
+            vec![
+                (
+                    FunctionId(0),
+                    vec![
+                        Instruction::Const {
+                            dst: 0,
+                            constant: 0,
+                        },
+                        Instruction::Const {
+                            dst: 1,
+                            constant: 1,
+                        },
+                        Instruction::Jump { target: 1 },
+                    ],
+                ),
+                (
+                    FunctionId(0),
+                    vec![
+                        Instruction::Add {
+                            form: 1,
+                            dst: 0,
+                            lhs: 0,
+                            rhs: 1,
+                        },
+                        Instruction::CallDirect {
+                            dst: 0,
+                            function_ref: 1,
+                            args: Box::new([0]),
+                        },
+                        Instruction::Const {
+                            dst: 1,
+                            constant: 1,
+                        },
+                        Instruction::Add {
+                            form: 1,
+                            dst: 0,
+                            lhs: 0,
+                            rhs: 1,
+                        },
+                        Instruction::Jump { target: 1 },
+                    ],
+                ),
+                (
+                    FunctionId(1),
+                    vec![
+                        Instruction::Const {
+                            dst: 1,
+                            constant: 1,
+                        },
+                        if divide {
+                            Instruction::Div {
+                                form: 1,
+                                dst: 2,
+                                lhs: 0,
+                                rhs: 1,
+                            }
+                        } else {
+                            Instruction::Add {
+                                form: 1,
+                                dst: 2,
+                                lhs: 0,
+                                rhs: 1,
+                            }
+                        },
+                        Instruction::Return { value: 2 },
+                    ],
+                ),
+            ],
+        );
+        artifact.modules[0].blocks[1].flags = 1;
+        configure_stack(artifact, 3, 2);
+    })
+}

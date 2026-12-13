@@ -108,6 +108,32 @@ impl Default for JitState {
 }
 
 impl JitState {
+    // Keys are permanent. A racing producer either finds its own key or
+    // observes the winner before trying the same bounded alternate slot.
+    #[inline]
+    fn claim(&self, key: usize) -> Option<usize> {
+        let home = slot_index(key);
+        for index in [home, (home + 1) % SLOTS] {
+            let slot = &self.slots[index];
+            let seen = slot.key.load(Ordering::Acquire);
+            let claimed = if seen == EMPTY {
+                match slot
+                    .key
+                    .compare_exchange(EMPTY, key, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => key,
+                    Err(winner) => winner,
+                }
+            } else {
+                seen
+            };
+            if claimed == key {
+                return Some(index);
+            }
+        }
+        None
+    }
+
     fn defer_for_queue(&self, slot: &Slot, queue: &AtomicU32) -> bool {
         let before = self.queue_blocked.load(Ordering::Acquire);
         if before == 0 {
@@ -307,10 +333,7 @@ pub(super) fn precompile(image: &super::image::ExecutionImage) {
                 break;
             };
             let key = block.code_start;
-            let slot = &owner.slots[slot_index(key)];
-            if slot.native.get().is_some() {
-                continue;
-            }
+
             let Ok(reservation) = Reservation::try_acquire(owner.budget.clone()) else {
                 break;
             };
@@ -319,9 +342,12 @@ pub(super) fn precompile(image: &super::image::ExecutionImage) {
             else {
                 continue;
             };
+            let Some(index) = owner.claim(key) else {
+                continue;
+            };
+            let slot = &owner.slots[index];
             match compile_guarded(plan, reservation) {
                 Ok(run) => {
-                    slot.key.store(key, Ordering::Relaxed);
                     slot.native.set(Arc::new(run)).unwrap();
                 }
                 Err(_) => {
@@ -365,9 +391,9 @@ pub(super) struct HeapAccess<'a> {
     pub heap: &'a mut super::heap::Heap,
 }
 
-pub(super) fn try_execute(
+pub(super) fn try_execute<'a>(
     code: &PreparedCode,
-    frame: &mut PreparedFrame<'_>,
+    windows: impl FnOnce(u32) -> Option<(PreparedFrame<'a>, &'a mut [u8])>,
     location: Location,
     budget: &RunBudget,
     heap: Option<HeapAccess<'_>>,
@@ -384,19 +410,11 @@ pub(super) fn try_execute(
     }
     let key = code_start.checked_add(instruction)?;
     let owner = code.jit.get_or_init(|| Arc::new(JitState::default()));
-    let index = slot_index(key);
+    let index = owner.claim(key)?;
     let slot = &owner.slots[index];
-    let claimed = slot.key.load(Ordering::Acquire);
-    if claimed != key
-        && (claimed != EMPTY
-            || slot
-                .key
-                .compare_exchange(EMPTY, key, Ordering::AcqRel, Ordering::Acquire)
-                .is_err_and(|actual| actual != key))
-    {
-        return None;
-    }
     if let Some(native) = slot.native.get() {
+        let (mut window, spare) = windows(native.spare_bytes)?;
+        let frame = &mut window;
         if native.is_region() {
             if frame.jit_bytes().len() < native.required_bytes as usize {
                 return None;
@@ -405,13 +423,14 @@ pub(super) fn try_execute(
             let heap = heap?;
             #[cfg(feature = "jit-diagnostics")]
             let image = heap.image;
-            let execution = native.execute_region(
+            let execution = native.execute_with_spare(
                 frame,
                 HeapAccess {
                     image: heap.image,
                     heap: &mut *heap.heap,
                 },
                 state,
+                spare,
             );
             let native_attempts = execution.native_attempts;
             let result = execution.finish(frame, heap);
@@ -554,8 +573,9 @@ fn request_compile(
         }
     };
     let plan = block
-        .filter(|_| instruction == 0)
-        .and_then(|block| image.and_then(|image| lower::Plan::region(image, block)))
+        .and_then(|block| {
+            image.and_then(|image| lower::Plan::region_from(image, block, instruction))
+        })
         .or_else(|| lower::Plan::read(code, key, block_len.saturating_sub(instruction)));
     #[cfg(feature = "jit-admission-diagnostics")]
     if plan.is_none() {

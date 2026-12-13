@@ -196,6 +196,49 @@ pub(super) struct StaticArena {
 }
 
 impl FrameArena {
+    // A non-trapping inlined leaf may borrow the first free region only
+    // when push and pop would neither grow backing nor search the free list.
+    #[cfg(feature = "baseline-jit")]
+    pub(super) fn jit_windows(
+        &mut self,
+        frame: FrameReservation,
+        spare_bytes: u32,
+    ) -> Option<(PreparedFrame<'_>, &mut [u8])> {
+        if spare_bytes == 0 {
+            return Some((self.prepared_frame(frame).ok()?, &mut []));
+        }
+        let base = self.free_head?;
+        let (_, available) = self.read_free(base).ok()?;
+        if available < spare_bytes {
+            return None;
+        }
+        let live = self
+            .prepared_range(frame, 0, frame.byte_len as usize)
+            .ok()?;
+        let start = base as usize;
+        let end = start.checked_add(spare_bytes as usize)?;
+        let (bytes, spare) = if live.end <= start {
+            let (left, right) = self.bytes.split_at_mut_checked(start)?;
+            (
+                &mut left[live.clone()],
+                right.get_mut(..spare_bytes as usize)?,
+            )
+        } else if end <= live.start {
+            let (left, right) = self.bytes.split_at_mut(live.start);
+            (&mut right[..live.len()], &mut left[start..end])
+        } else {
+            return None;
+        };
+        Some((
+            PreparedFrame {
+                bytes,
+                #[cfg(test)]
+                initialized: &mut self.initialized[live],
+            },
+            spare,
+        ))
+    }
+
     pub(super) fn prepared_frame(
         &mut self,
         frame: FrameReservation,

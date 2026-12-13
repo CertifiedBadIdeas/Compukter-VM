@@ -1418,19 +1418,9 @@ impl Machine {
                         .ok_or(RunError::NotRunnable)?;
                     if operation.opcode != 0 {
                         let frame = self.frames[frame_index];
-                        let mut window = match self.frame_arena.prepared_frame(FrameReservation {
+                        let reservation = FrameReservation {
                             base: frame.base,
                             byte_len: frame.byte_len,
-                        }) {
-                            Ok(window) => window,
-                            Err(fault) => {
-                                let Some(attempts) = self.executed_instructions.checked_add(1)
-                                else {
-                                    return Ok(self.fault(VmFault::AccountingOverflow));
-                                };
-                                self.executed_instructions = attempts;
-                                return Ok(self.fault(fault));
-                            }
                         };
                         let budget = super::prepared::RunBudget {
                             limit: attempt_limit - (self.executed_instructions - attempts_before),
@@ -1442,7 +1432,21 @@ impl Machine {
                             .then(|| {
                                 super::jit::try_execute(
                                     self.image.code(),
-                                    &mut window,
+                                    |spare| {
+                                        // Only reuse an already observed depth. Otherwise
+                                        // a real call must establish the stack high-water
+                                        // mark, grow records, or report stack overflow.
+                                        if spare != 0
+                                            && (self.frame_depth
+                                                >= self.maximum_observed_frame_depth
+                                                || self.frame_depth
+                                                    >= self.image.maximum_call_depth()
+                                                || self.frame_depth >= self.frames.len())
+                                        {
+                                            return None;
+                                        }
+                                        self.frame_arena.jit_windows(reservation, spare)
+                                    },
                                     super::jit::Location {
                                         block: (!self.trace_enabled).then_some(block_index),
                                         code_start,
@@ -1455,7 +1459,7 @@ impl Machine {
                                         heap: &mut self.heap,
                                     }),
                                     || {
-                                        (instruction_index == 0 && !self.trace_enabled).then(|| {
+                                        (!self.trace_enabled).then(|| {
                                             super::jit::RunState::new(
                                                 budget.limit,
                                                 budget.headroom,
@@ -1494,7 +1498,21 @@ impl Machine {
                         };
                         #[cfg(not(feature = "baseline-jit"))]
                         let native: Option<super::prepared::SimpleRun> = None;
-                        let run = native.unwrap_or_else(|| {
+                        let run = if let Some(run) = native {
+                            run
+                        } else {
+                            let mut window = match self.frame_arena.prepared_frame(reservation) {
+                                Ok(window) => window,
+                                Err(fault) => {
+                                    let Some(attempts) = self.executed_instructions.checked_add(1)
+                                    else {
+                                        return Ok(self.fault(VmFault::AccountingOverflow));
+                                    };
+                                    self.executed_instructions = attempts;
+                                    return Ok(self.fault(fault));
+                                }
+                            };
+
                             super::prepared::execute_run(
                                 self.image.code(),
                                 &mut window,
@@ -1511,7 +1529,7 @@ impl Machine {
                                     )
                                 },
                             )
-                        });
+                        };
                         self.executed_instructions += run.attempts;
                         self.frames[frame_index].instruction = run.instruction;
                         match run.end {

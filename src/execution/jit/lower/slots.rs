@@ -39,7 +39,7 @@ pub(super) struct Cache {
 }
 
 fn eligible(plan: &Plan) -> Vec<Cell> {
-    if plan.region.is_empty() || plan.has_heap {
+    if plan.region.is_empty() || plan.has_heap || !plan.leaves.is_empty() {
         return Vec::new();
     }
     let mut cells = BTreeMap::<(u32, u32), Cell>::new();

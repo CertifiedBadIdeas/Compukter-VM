@@ -242,16 +242,14 @@ fn compiled_entry_checks_short_frames_budgets_and_accounting_headroom() {
     slot.native.set(native(&code, 4)).unwrap();
     for capacity in [16, 64] {
         let mut arena = backed_arena(capacity);
-        let mut frame = arena
-            .prepared_frame(FrameReservation {
-                base: 0,
-                byte_len: capacity,
-            })
-            .unwrap();
+        let reservation = FrameReservation {
+            base: 0,
+            byte_len: capacity,
+        };
         for (limit, headroom) in [(3, 8), (8, 3), (4, 4)] {
             let actual = try_execute(
                 &code,
-                &mut frame,
+                |size| arena.jit_windows(reservation, size),
                 Location {
                     block: None,
                     code_start: 0,
@@ -285,16 +283,14 @@ fn hotness_publication_and_executable_lifetime_are_shared_across_threads() {
             let code = code.clone();
             scope.spawn(move || {
                 let mut arena = backed_arena(64);
-                let mut frame = arena
-                    .prepared_frame(FrameReservation {
-                        base: 0,
-                        byte_len: 64,
-                    })
-                    .unwrap();
+                let reservation = FrameReservation {
+                    base: 0,
+                    byte_len: 64,
+                };
                 for _ in 0..HOT {
                     let _ = try_execute(
                         &code,
-                        &mut frame,
+                        |size| arena.jit_windows(reservation, size),
                         Location {
                             block: None,
                             code_start: 0,
@@ -563,4 +559,103 @@ fn eager_regions_resume_across_tier_changes_and_never_compile_during_execution()
     assert_eq!(final_stats.compiled, initial.compiled);
     assert_eq!(final_stats.compile_ns, initial.compile_ns);
     assert_eq!((final_stats.pending, final_stats.failures), (0, 0));
+}
+
+#[test]
+fn collision_uses_a_bounded_alternate_without_stealing_an_entry() {
+    let owner = JitState::default();
+    let mut keys = (0..).filter(|&key| slot_index(key) == SLOTS - 1);
+    let first = keys.next().unwrap();
+    let second = keys.next().unwrap();
+    assert_eq!(owner.claim(first), Some(SLOTS - 1));
+    assert_eq!(owner.claim(second), Some(0));
+    assert_eq!(owner.claim(keys.next().unwrap()), None);
+    assert_eq!(owner.claim(second), Some(0));
+    assert_eq!(owner.claim(first), Some(SLOTS - 1));
+}
+
+#[test]
+fn inline_leaf_and_post_call_backedge_preserve_every_cut_and_restore() {
+    for divide in [false, true] {
+        let image = ExecutionImage::admit(
+            fixtures::jit_leaf_loop_artifact(divide),
+            fixtures::profile(),
+        )
+        .unwrap();
+        let owner = image
+            .code()
+            .jit
+            .get_or_init(|| Arc::new(JitState::default()));
+        for instruction in [0, 2] {
+            let plan = lower::Plan::region_from(&image, 1, instruction);
+            if divide {
+                // A potentially trapping callee retains the real frame.
+                assert!(plan.is_none());
+                continue;
+            }
+            let native = lower::compile(plan.unwrap(), Reservation::acquire().unwrap()).unwrap();
+            assert!(native.spare_bytes > 8);
+            let key = image.block(1).unwrap().code_start + instruction;
+            owner.slots[owner.claim(key).unwrap()]
+                .native
+                .set(Arc::new(native))
+                .unwrap();
+        }
+        if divide {
+            continue;
+        }
+        for limit in 0..=19 {
+            for budget in image.minimum_slice_cost()..=image.minimum_slice_cost() + 13 {
+                let mut a = Machine::new_untraced(image.clone()).unwrap();
+                let mut b = Machine::new_untraced(image.clone()).unwrap();
+                a.start(&[]).unwrap();
+                b.start(&[]).unwrap();
+                b.jit_enabled = true;
+                for cut in [11, limit, 1, 16, limit, 24] {
+                    let expected = a.run_slice_with_retirement_limit(budget, 8, cut);
+                    let actual = b.run_slice_with_retirement_limit(budget, 8, cut);
+                    assert_eq!(format!("{expected:?}"), format!("{actual:?}"));
+                    assert_eq!(
+                        checkpoint(&a),
+                        checkpoint(&b),
+                        "limit={limit} budget={budget} cut={cut}"
+                    );
+                    let state = checkpoint(&b);
+                    let mut reader =
+                        Reader::new(&state, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+                    b.restore_checkpoint_state(&mut reader).unwrap();
+                    reader.finish().unwrap();
+                }
+            }
+        }
+        // With a full quota the first call establishes stack depth. The
+        // next complete loop must run in a single native invocation.
+        let mut machine = Machine::new_untraced(image.clone()).unwrap();
+        machine.jit_enabled = true;
+        machine.start(&[]).unwrap();
+        let quota = image.minimum_slice_cost() * 4;
+        machine
+            .run_slice_with_retirement_limit(quota, 8, 11)
+            .unwrap();
+        let before = statistics(image.code());
+        machine
+            .run_slice_with_retirement_limit(quota, 8, 8)
+            .unwrap();
+        let after = statistics(image.code());
+        assert_eq!(after.hits - before.hits, 1);
+        assert_eq!(after.attempts - before.attempts, 8);
+
+        // A cut just after the return lands at PC 2. Run its three
+        // remaining ops, then one *full* block including the call.
+        machine
+            .run_slice_with_retirement_limit(quota, 8, 5)
+            .unwrap();
+        let before = statistics(image.code());
+        machine
+            .run_slice_with_retirement_limit(quota, 8, 11)
+            .unwrap();
+        let after = statistics(image.code());
+        assert_eq!(after.hits - before.hits, 1);
+        assert_eq!(after.attempts - before.attempts, 11);
+    }
 }
