@@ -443,3 +443,10 @@ advances left u32, and wait reason u8. Reasons 0..11 are runnable, instructions,
 execution time, authorization, host, inspection, input, compilation, stopped, and replaced frame.
 Counters are cumulative within the tick; waiting observations do not revoke execution credit. Stop and
 detach accounting retain the same progress fields through the bounded lifecycle observation stream.
+
+
+## Scoped host requests and local IPC (C ABI 30)
+
+A root request retains its positive task ID prefix. A request owned by another scope starts with a zero u32, the nonzero u64 scope and the positive u32 task ID, all little endian. The remaining fields start with the unchanged external request ID. Use the encoded scope for timers and host resources. Siblings can retire in any order.
+
+Process capability 4 appends independent launch, status, signal and local mailbox operations to version 3. A foreground child retains terminal access. Background stdout and stderr go to a bounded process log. Independent processes retire in round-robin slices of at most 4096 instructions under the same computer allowance. IPC sends 1 to 4092 bytes. The VM prepends a big-endian sender PID to each delivered packet. A full inbox (eight packets or 16384 bytes) rejects the send. Blocked receivers consume no polling instructions. A child exit or shutdown request can wake a receiver with an empty packet.

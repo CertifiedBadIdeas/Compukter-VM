@@ -448,6 +448,9 @@ impl ComputerMachine {
         self.local.active < self.sessions.len()
             && self.local.next <= self.process_limits.maximum_depth as usize
             && self.local.exited.len() <= HISTORY
+            && (self.local.supervised
+                || (self.local.active + 1 == self.sessions.len()
+                    && self.sessions.iter().all(|f| !f.local.independent)))
             && self.local.exited.iter().all(|e| {
                 e.pid > 1
                     && e.log.len() <= LOG
@@ -459,6 +462,9 @@ impl ComputerMachine {
                 l.pid > 0
                     && l.pid as u64 <= self.process_starts
                     && pids.insert(l.pid)
+                    && (i == 0 || (l.parent > 0 && l.parent < l.pid))
+                    && (i == 0 || !self.sessions[i - 1].local.background || l.background)
+                    && (!l.independent || l.background || (i == 1 && l.parent == 1))
                     && (i != 0 || (l.pid == 1 && !l.independent && !l.background && !l.killed))
                     && (l.endpoint.is_empty()
                         || (valid_name(&l.endpoint)
@@ -466,7 +472,12 @@ impl ComputerMachine {
                             && (l.endpoint != "system.init" || i == 0)))
                     && l.log.len() <= LOG
                     && l.inbox.len() <= MAILBOX
-                    && l.inbox.iter().all(|v| (5..=4096).contains(&v.len()))
+                    && l.inbox.iter().all(|v| {
+                        (5..=4096).contains(&v.len()) && {
+                            let pid = i32::from_be_bytes([v[0], v[1], v[2], v[3]]);
+                            pid > 0 && pid as u64 <= self.process_starts
+                        }
+                    })
                     && l.inbox.iter().map(Vec::len).sum::<usize>() <= BYTES
                     && (i == 0 || l.independent || self.sessions[i - 1].pending_process.is_some())
                     && (f.pending_process.is_none()
