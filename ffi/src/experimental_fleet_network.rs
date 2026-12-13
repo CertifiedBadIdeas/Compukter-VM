@@ -1,0 +1,111 @@
+/*
+ * The Compukters Developers
+ * Copyright 2026 Vsevolod Petrov (lazyhat)
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+use super::FleetTransport;
+use crate::FfiStatus;
+use compukter_vm::experimental_fleet_scheduler::{NetworkPort, NetworkTopology, SubmitError};
+
+pub const NETWORK_USAGE: usize = 72;
+pub const NETWORK_MAX_BYTES: usize = NETWORK_USAGE + 4096 * 32 + 65536 * 16;
+
+pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
+    if !(NETWORK_USAGE..=NETWORK_MAX_BYTES).contains(&packet.len()) {
+        return FfiStatus::InvalidArgument;
+    }
+    let word = |offset| u32::from_le_bytes(packet[offset..offset + 4].try_into().unwrap());
+    let long = |offset| u64::from_le_bytes(packet[offset..offset + 8].try_into().unwrap());
+    let result = match word(0) {
+        0 if packet.len() == NETWORK_USAGE => Ok(fleet.scheduler.network_status()),
+        1 if packet.len() == NETWORK_USAGE => fleet.scheduler.network_control(None),
+        2 => {
+            let ports = word(4) as usize;
+            let links = word(8) as usize;
+            if ports > 4096
+                || links > 65536
+                || packet.len() != NETWORK_USAGE + ports * 32 + links * 16
+            {
+                return FfiStatus::InvalidArgument;
+            }
+            let mut input = NetworkTopology::default();
+            let mut offset = NETWORK_USAGE;
+            for _ in 0..ports {
+                if word(offset + 28) > 1 {
+                    return FfiStatus::InvalidArgument;
+                }
+                input.ports.push(NetworkPort {
+                    machine: long(offset),
+                    segment: long(offset + 8),
+                    address: long(offset + 16),
+                    delay: word(offset + 24),
+                    directional: word(offset + 28) == 1,
+                });
+                offset += 32;
+            }
+            for _ in 0..links {
+                input.links.push((long(offset), long(offset + 8)));
+                offset += 16;
+            }
+            fleet.scheduler.network_control(Some(input))
+        }
+        _ => return FfiStatus::InvalidArgument,
+    };
+    match result {
+        Ok(status) => {
+            for (field, value) in packet.as_chunks_mut::<8>().0.iter_mut().zip(status) {
+                field.copy_from_slice(&value.to_le_bytes());
+            }
+            FfiStatus::Ok
+        }
+        Err(SubmitError::Closed) => FfiStatus::StaleHandle,
+        Err(_) => FfiStatus::InvalidArgument,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compukter_vm::experimental_fleet_scheduler::{
+        FleetConfig, FleetMemoryLimits, FleetScheduler,
+    };
+
+    #[test]
+    fn invalid_topology_and_truncated_packets_leave_tick_unchanged() {
+        let fleet = FleetTransport::new(
+            FleetScheduler::new_with_autonomous_frames(
+                vec![],
+                FleetConfig {
+                    workers: 1,
+                    mailbox_capacity: 8,
+                    event_capacity: 8,
+                    guest_budget: 8,
+                    maintenance_budget: 8,
+                    host_budget: 8,
+                    maximum_advances_per_tick: 8,
+                },
+                vec![],
+                FleetMemoryLimits::default(),
+            )
+            .unwrap(),
+        );
+
+        for size in [0, 71, 73, NETWORK_MAX_BYTES + 1] {
+            assert_eq!(
+                network_v1(&fleet, &mut vec![0; size]),
+                FfiStatus::InvalidArgument
+            );
+        }
+        let mut bytes = [0; NETWORK_USAGE];
+        bytes[0] = 2;
+        bytes[4] = 1;
+        assert_eq!(network_v1(&fleet, &mut bytes), FfiStatus::InvalidArgument);
+        bytes[4] = 0;
+        assert_eq!(network_v1(&fleet, &mut bytes), FfiStatus::Ok);
+        assert_eq!(bytes, [0; NETWORK_USAGE]);
+        bytes[0] = 1;
+        assert_eq!(network_v1(&fleet, &mut bytes), FfiStatus::Ok);
+        assert_eq!(bytes[0], 1);
+    }
+}

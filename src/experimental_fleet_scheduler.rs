@@ -16,6 +16,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod network;
+pub use network::{NetworkPort, NetworkTopology};
 mod clock;
 pub use clock::{ClockLimits, ClockMember};
 mod frame_budget;
@@ -532,6 +534,7 @@ enum Command {
         frame: Option<FrameGrant>,
     },
     Reply {
+        native: bool,
         machine: u64,
         task: u32,
         request: u64,
@@ -807,6 +810,7 @@ struct Actor {
     pending: HashSet<(u32, u64)>,
     inspecting: HashSet<(u32, u64)>,
     scopes: Vec<u64>,
+    native_pending: HashSet<(u32, u64)>,
     request_scopes: HashMap<(u32, u64), u64>,
     inspected: HashMap<(u32, u64), u32>,
     timers: HashMap<(u32, u64), ScheduledTimer>,
@@ -877,6 +881,7 @@ impl Actor {
             pending: HashSet::new(),
             inspecting: HashSet::new(),
             scopes,
+            native_pending: HashSet::new(),
             request_scopes: HashMap::new(),
             inspected: HashMap::new(),
             timers: HashMap::new(),
@@ -948,6 +953,7 @@ struct EventSender {
 }
 
 pub struct FleetScheduler {
+    network: Arc<Mutex<network::Network>>,
     slice_budget: u32,
     policy: ExecutionPolicy,
     lanes: Vec<Arc<Mutex<LaneMailbox>>>,
@@ -1103,6 +1109,7 @@ impl FleetScheduler {
         let inspections = Arc::new(inspections);
         let mut lanes = Vec::new();
         let command_memory = ByteBudget::new(memory_limits.command_bytes);
+        let network = Arc::new(Mutex::new(network::Network::default()));
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
         for (lane, actors) in partitions.into_iter().enumerate() {
             let mailbox = Arc::new(Mutex::new(LaneMailbox::with_memory(
@@ -1116,12 +1123,14 @@ impl FleetScheduler {
             let worker_metrics = Arc::clone(&metrics);
             let waiting = Arc::clone(&waiting_publishers);
             let inspections = Arc::clone(&inspections);
+            let worker_network = Arc::clone(&network);
             let worker = match thread::Builder::new()
                 .name(format!("experimental-vm-{lane}"))
                 .spawn(move || {
                     run_worker(
                         actors,
                         WorkerContext {
+                            network: worker_network,
                             mailbox,
                             events,
                             stopped: stop,
@@ -1153,6 +1162,7 @@ impl FleetScheduler {
         };
         let next_lane = owners.len() % config.workers;
         Ok(Self {
+            network,
             slice_budget: config.guest_budget,
             policy,
             lanes,
@@ -1578,6 +1588,7 @@ impl FleetScheduler {
         self.send(
             machine,
             Command::Reply {
+                native: false,
                 machine,
                 task,
                 request,
@@ -2155,6 +2166,13 @@ fn report_quiescent(
     actor.awaiting_grant = policy == ExecutionPolicy::CoordinatedTurns;
     let progress =
         (policy == ExecutionPolicy::AutonomousFrames).then(|| actor.frame_progress(budget));
+    // Purely internal waits have no host work. Budget exhaustion and other waits stay observable.
+    if !actor.native_pending.is_empty()
+        && actor.native_pending.len() == actor.pending.len()
+        && progress.is_some_and(|p| matches!(p.reason, FleetWaitReason::Host))
+    {
+        return true;
+    }
     if actor.quiet {
         let needs_frame = progress.is_some_and(|p| {
             !matches!(p.reason, FleetWaitReason::Input | FleetWaitReason::Stopped)
@@ -2196,6 +2214,7 @@ fn wait_for_worker_progress(events: &WorkerOutput<'_>) -> bool {
 }
 
 struct WorkerContext {
+    network: Arc<Mutex<network::Network>>,
     mailbox: Arc<Mutex<LaneMailbox>>,
     events: EventSender,
     stopped: Arc<AtomicBool>,
@@ -2211,6 +2230,7 @@ fn run_worker(
     policy: impl Into<ExecutionPolicy>,
 ) {
     let WorkerContext {
+        network,
         mailbox,
         events,
         stopped,
@@ -2574,6 +2594,7 @@ fn run_worker(
                     }
                 }
                 Command::Reply {
+                    native,
                     machine,
                     task,
                     request,
@@ -2582,12 +2603,14 @@ fn run_worker(
                     let Some(actor) = actors.get_mut(&machine) else {
                         continue;
                     };
-                    if actor.timers.contains_key(&(task, request))
+                    if native != actor.native_pending.contains(&(task, request))
+                        || actor.timers.contains_key(&(task, request))
                         || !actor.pending.remove(&(task, request))
                     {
                         // Completions can race with process exit and cancellation.
                         continue;
                     }
+                    actor.native_pending.remove(&(task, request));
                     actor.request_scopes.remove(&(task, request));
                     if let Err(error) =
                         actor
@@ -2684,6 +2707,10 @@ fn run_worker(
                     if !report_quiescent(machine, actor, &events, &stopped, policy, &frame_budget) {
                         return;
                     }
+                    network
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(machine);
                     let actor = remove_actor(&mut actors, &mut queue, &mailbox, machine)
                         .expect("checked actor");
                     let mut timers: Vec<_> = actor
@@ -2710,6 +2737,10 @@ fn run_worker(
                     );
                 }
                 Command::Stop { machine } => {
+                    network
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(machine);
                     if let Some(actor) = remove_actor(&mut actors, &mut queue, &mailbox, machine) {
                         let quiescent =
                             if policy != ExecutionPolicy::Independent && actor.tick_initialized {
@@ -3277,7 +3308,49 @@ fn run_worker(
                         .request_scopes
                         .insert(key, *actor.scopes.last().expect("root scope"));
                     discovered = true;
-                    if request.namespace.as_ref() == "compukter"
+                    let native = if request.namespace.as_ref() == "compukters"
+                        && request.name.as_ref() == "network"
+                        && (request.abi_major, request.abi_minor) == (1, 0)
+                    {
+                        let mut net = network.lock().unwrap_or_else(|e| e.into_inner());
+                        net.handles(id).then(|| {
+                            if actor.native_pending.len() >= 2 {
+                                Some(ReplyValue::Failure(
+                                    HostFailureKind::Unavailable,
+                                    "Frame requests pending".into(),
+                                ))
+                            } else {
+                                net.request(id, &request)
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(reply) = native {
+                        if let Some(value) = reply {
+                            actor.pending.remove(&key);
+                            actor.request_scopes.remove(&key);
+                            if let Err(error) = actor.machine.resume_host_request_for(
+                                request.task_id,
+                                request.id,
+                                value.as_response(),
+                            ) {
+                                actor.stopped = true;
+                                if !publish(
+                                    &events,
+                                    &stopped,
+                                    FleetEvent::Error {
+                                        machine: id,
+                                        message: format!("network completion: {error:?}"),
+                                    },
+                                ) {
+                                    return;
+                                }
+                            }
+                        } else {
+                            actor.native_pending.insert(key);
+                        }
+                    } else if request.namespace.as_ref() == "compukter"
                         && request.name.as_ref() == "timer"
                         && request.operation == 0
                     {
@@ -3427,7 +3500,12 @@ fn run_worker(
                         actor.inspecting.remove(&key);
                         actor.inspected.remove(&key);
                         actor.pending.remove(&key);
-                        if actor.timers.remove(&key).is_none() {
+                        if actor.native_pending.remove(&key) {
+                            network
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .cancel(id, key);
+                        } else if actor.timers.remove(&key).is_none() {
                             pending.push(key);
                         }
                     }
@@ -6343,6 +6421,7 @@ mod tests {
             run_worker(
                 HashMap::from([(1, actor)]),
                 WorkerContext {
+                    network: Default::default(),
                     mailbox: worker_commands,
                     events: EventSender {
                         sender,
@@ -6752,6 +6831,7 @@ mod tests {
                 run_worker(
                     actors,
                     WorkerContext {
+                        network: Default::default(),
                         mailbox: worker_mailbox,
                         events: sender,
                         stopped: worker_stopped,
@@ -6765,6 +6845,7 @@ mod tests {
             });
             let command_memory = Arc::clone(&mailbox.lock().unwrap().memory);
             let fleet = FleetScheduler {
+                network: Default::default(),
                 slice_budget: config().guest_budget,
                 policy: ExecutionPolicy::CoordinatedTurns,
                 lanes: vec![mailbox],
@@ -6898,6 +6979,7 @@ mod tests {
             run_worker(
                 HashMap::from([(1, Actor::new(machine, config().host_budget))]),
                 WorkerContext {
+                    network: Default::default(),
                     mailbox,
                     events: sender,
                     stopped: worker_stopped,
@@ -6942,6 +7024,7 @@ mod tests {
     fn command_memory_is_shared_bounded_and_held_during_execution() {
         fn command(machine: u64) -> Command {
             Command::Reply {
+                native: false,
                 machine,
                 task: 1,
                 request: 1,

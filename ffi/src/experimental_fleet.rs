@@ -833,3 +833,7 @@ pub use commands::{
 #[path = "experimental_fleet_clock.rs"]
 mod clock;
 pub use clock::{clock_v1, CLOCK_MAX_BYTES, CLOCK_USAGE};
+
+#[path = "experimental_fleet_network.rs"]
+mod network;
+pub use network::{network_v1, NETWORK_MAX_BYTES, NETWORK_USAGE};

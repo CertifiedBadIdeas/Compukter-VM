@@ -360,6 +360,7 @@ mod tests {
         let expected = record.type_name.capacity()
             + record.fields.capacity() * size_of::<crate::HostRecordMember>();
         let command = Command::Reply {
+            native: false,
             machine: 1,
             task: 1,
             request: 1,
@@ -381,6 +382,7 @@ mod tests {
             };
         }
         let command = Command::Reply {
+            native: false,
             machine: 1,
             task: 1,
             request: 1,

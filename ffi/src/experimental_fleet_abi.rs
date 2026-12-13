@@ -1035,3 +1035,28 @@ pub unsafe extern "C" fn compukter_experimental_fleet_clock_v1(
         })
     })
 }
+
+/// Synchronous network control, with caller-owned input and output storage.
+/// # Safety
+/// The caller must provide length initialized writable bytes for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compukter_experimental_fleet_network_v1(
+    handle: u64,
+    packet: *mut u8,
+    length: usize,
+) -> FfiStatus {
+    guarded(|| {
+        if packet.is_null()
+            || !(experimental_fleet::NETWORK_USAGE..=experimental_fleet::NETWORK_MAX_BYTES)
+                .contains(&length)
+        {
+            return FfiStatus::InvalidArgument;
+        }
+        let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
+        all.get(&handle).map_or(FfiStatus::StaleHandle, |fleet| {
+            experimental_fleet::network_v1(fleet, unsafe {
+                std::slice::from_raw_parts_mut(packet, length)
+            })
+        })
+    })
+}
