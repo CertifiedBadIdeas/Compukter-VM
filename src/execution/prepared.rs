@@ -607,6 +607,18 @@ fn prepare_extra(
                 offset(function, u32::from(*lhs), 5)?,
                 offset(function, u32::from(*rhs), 5)?,
             ),
+            // Int.hashCode preserves all bits. Keep the original instruction
+            // boundary and fixed cost, including when both operands alias.
+            ValueHash {
+                form: 1,
+                dst,
+                source,
+            } => op(
+                COPY32,
+                offset(function, u32::from(*dst), 1)?,
+                offset(function, u32::from(*source), 1)?,
+                0,
+            ),
             Nop => op(NOP, 0, 0, 0),
             Jump { target } => op(JUMP, u32::try_from(*target).ok()?, 0, 0),
             Branch {

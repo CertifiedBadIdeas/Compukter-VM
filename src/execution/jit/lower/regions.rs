@@ -67,7 +67,10 @@ impl Plan {
             if first_instruction == 0 {
                 seen.push(id);
             }
-            if seen.len() > 16 || limits.blocks == 16 || limits.ops == MAX_OPS {
+            if result.region.len() == 16
+                || limits.blocks >= inline::MAX_EXPANDED_BLOCKS
+                || limits.ops == MAX_OPS
+            {
                 break;
             }
             let block = image.block(id)?;

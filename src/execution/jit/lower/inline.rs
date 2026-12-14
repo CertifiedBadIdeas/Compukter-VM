@@ -15,6 +15,8 @@ const MAX_DEPTH: usize = 3;
 const MAX_CALLS: usize = 5;
 const MAX_FRAME: u32 = 96;
 const MAX_BODY: usize = 64;
+type Visited = u16;
+pub(super) const MAX_EXPANDED_BLOCKS: usize = 32;
 
 pub(super) struct Call {
     pub pc: usize,
@@ -158,8 +160,8 @@ impl Call {
         let callee = image.function(target)?;
         if callee.static_owner.is_some()
             || !callee.handlers.is_empty()
-            || callee.block_count > 8
-            || callee.result.kind > 4
+            || callee.block_count > Visited::BITS as usize
+            || !matches!(callee.result.kind, 0..=4 | 7)
             || transfers_count > 8
             || !(1..=MAX_FRAME).contains(&callee.frame_layout.byte_len)
             || (dst == u16::MAX) != (callee.result.kind == 0)
@@ -203,7 +205,7 @@ impl Call {
         let mut returns = Vec::new();
         let blocks = callee.first_block..callee.first_block + callee.block_count;
         let mut pending = vec![callee.first_block];
-        let mut visited = 0_u8;
+        let mut visited: Visited = 0;
         while let Some(block_id) = pending.pop() {
             if !blocks.contains(&block_id) {
                 return None;
@@ -245,7 +247,7 @@ impl Call {
             }
             limits.blocks += 1;
             limits.ops = limits.ops.checked_add(block.instruction_count)?;
-            if limits.blocks > 16
+            if limits.blocks > MAX_EXPANDED_BLOCKS
                 || limits.ops > MAX_OPS
                 || body.ops.len() + block.instruction_count > MAX_BODY
             {

@@ -9288,3 +9288,119 @@ pub(super) fn jit_validation_artifact() -> VerifiedArtifact {
         configure_stack(artifact, 4, 3);
     })
 }
+
+#[cfg(all(test, feature = "baseline-jit"))]
+pub(super) fn jit_array_reference_artifact() -> VerifiedArtifact {
+    use Instruction::*;
+    verified_mutated(|artifact| {
+        artifact.header.runtime_minor = 11;
+        let int = primitive(1);
+        let array = ValueType {
+            kind: 7,
+            flags: 0,
+            nominal_type: TypeId(1),
+        };
+        let m = &mut artifact.modules[0];
+        m.types = vec![
+            function_type(primitive(0), vec![]),
+            NominalType::Array {
+                storage: 0,
+                name: 0,
+                super_type: None,
+                element: int,
+            },
+            function_type(array, vec![array, int]),
+        ];
+        m.declared_types = 3;
+        m.constants = vec![Constant::I32(0), Constant::I32(1), Constant::I32(5)];
+        m.functions = vec![
+            function(0, 0, vec![array, int, int, int, array], 0),
+            function(2, 2, vec![array, int, int], 3),
+        ];
+        m.functions[0].block_count = 3;
+        m.functions[1].block_count = 16;
+        m.declared_functions = 2;
+        let mut blocks = vec![
+            (
+                FunctionId(0),
+                vec![
+                    Const {
+                        dst: 2,
+                        constant: 2,
+                    },
+                    Jump { target: 1 },
+                ],
+            ),
+            (
+                FunctionId(0),
+                vec![
+                    NewArray {
+                        dst: 0,
+                        type_ref: 1,
+                        length: 2,
+                    },
+                    Const {
+                        dst: 1,
+                        constant: 0,
+                    },
+                    Const {
+                        dst: 3,
+                        constant: 1,
+                    },
+                    Jump { target: 2 },
+                ],
+            ),
+            (
+                FunctionId(0),
+                vec![
+                    Add {
+                        form: 1,
+                        dst: 1,
+                        lhs: 1,
+                        rhs: 3,
+                    },
+                    CallDirect {
+                        dst: 4,
+                        function_ref: 1,
+                        args: Box::new([0, 1]),
+                    },
+                    ArrayLoad {
+                        dst: 2,
+                        array: 4,
+                        index: 1,
+                    },
+                    Jump { target: 2 },
+                ],
+            ),
+            (
+                FunctionId(1),
+                vec![
+                    ValueHash {
+                        form: 1,
+                        dst: 2,
+                        source: 1,
+                    },
+                    Jump { target: 4 },
+                ],
+            ),
+        ];
+        // Reach the last bit of the inline graph's visited set.
+        for target in 5..=18 {
+            blocks.push((FunctionId(1), vec![Jump { target }]));
+        }
+        blocks.push((
+            FunctionId(1),
+            vec![
+                ArrayStore {
+                    array: 0,
+                    index: 2,
+                    value: 1,
+                },
+                Return { value: 0 },
+            ],
+        ));
+        install_owned_blocks(artifact, blocks);
+        artifact.modules[0].blocks[2].flags = 1;
+        configure_stack(artifact, 5, 2);
+    })
+}

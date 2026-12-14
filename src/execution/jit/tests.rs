@@ -890,3 +890,56 @@ fn validation_failure_enters_cold_block_once_with_live_callee() {
         }
     }
 }
+
+#[test]
+fn integer_hash_and_reference_return_survive_inline_cuts_and_restore() {
+    let image = ExecutionImage::admit(
+        fixtures::jit_array_reference_artifact(),
+        fixtures::profile(),
+    )
+    .unwrap();
+    let owner = image
+        .code()
+        .jit
+        .get_or_init(|| Arc::new(JitState::default()));
+    for slot in &owner.slots {
+        slot.progress.store(FINISHED, Ordering::Relaxed);
+    }
+    let compiled = lower::compile(
+        lower::Plan::region(&image, 2).expect("inline reference call"),
+        Reservation::acquire().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(compiled.depth, 1);
+    let key = image.block(2).unwrap().code_start;
+    owner.slots[owner.claim(key).unwrap()]
+        .native
+        .set(Arc::new(compiled))
+        .unwrap();
+    let new = |jit| {
+        let mut vm = Machine::new_untraced(image.clone()).unwrap();
+        vm.jit_enabled = jit;
+        vm.start(&[]).unwrap();
+        vm
+    };
+    for cut in 1..=140 {
+        let mut a = new(false);
+        let mut b = new(true);
+        for (i, limit) in [cut, 1, 7, 256, 256].into_iter().enumerate() {
+            let run = |m: &mut Machine| m.run_slice_with_retirement_limit(4096, 8, limit).unwrap();
+            let x = run(&mut a);
+            assert_eq!(x, run(&mut b));
+            let bytes = checkpoint(&b);
+            assert!(bytes == checkpoint(&a), "cut={cut}, step={i}");
+            if x.is_terminal() {
+                assert_eq!(x, Outcome::UncaughtException);
+                break;
+            }
+            let mut reader = Reader::new(&bytes, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+            b = new(i % 2 == 0);
+            b.restore_checkpoint_state(&mut reader).unwrap();
+            reader.finish().unwrap();
+        }
+    }
+    assert!(statistics(image.code()).hits > 0);
+}
