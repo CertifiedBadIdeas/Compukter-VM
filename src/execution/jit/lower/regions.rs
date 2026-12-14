@@ -618,7 +618,11 @@ fn emit_call(
             control.block_budget,
         );
     }
-    let shortcut = if !fast && control.block_budget && shortcut::eligible(call) {
+    let shortcut = if !fast
+        && control.block_budget
+        && shortcut::eligible(call)
+        && (read_only(emitter.helpers) || flow::recurrent(emitter.plan, call.pc))
+    {
         let probe = b.create_block();
         let fallback = b.create_block();
         b.ins().jump(probe, &[]);

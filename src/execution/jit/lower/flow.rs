@@ -239,6 +239,50 @@ pub(super) fn reuse_reads(plan: &mut Plan) {
     }
 }
 
+// The slow path populates an initially empty slot. In a graph that
+// mutates the heap only speculate if the call can be reached again
+// without crossing a direct store. This is a profitability heuristic.
+// Stores in other calls still invalidate every runtime read slot.
+pub(super) fn recurrent(plan: &Plan, pc: usize) -> bool {
+    let Some(start) = plan.region.iter().find(|r| (r.start..r.end).contains(&pc)) else {
+        return false;
+    };
+    if start.first_instruction != 0 {
+        return false;
+    }
+    let mut pending = vec![start.id];
+    let mut seen = Vec::new();
+    while let Some(id) = pending.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        let Some(block) = plan
+            .region
+            .iter()
+            .find(|r| r.id == id && r.first_instruction == 0)
+        else {
+            continue;
+        };
+        if plan.ops[block.start..block.end]
+            .iter()
+            .any(|op| matches!(op.opcode, 209..=215 | 225..=231))
+        {
+            continue;
+        }
+        let op = plan.ops[block.end - 1];
+        match op.opcode {
+            JUMP => pending.push(op.dst as usize),
+            BRANCH => pending.extend([op.lhs as usize, op.rhs as usize]),
+            _ => continue,
+        }
+        if pending.contains(&start.id) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +390,32 @@ mod tests {
         assert_eq!(f.combine(5, x, zero), x);
         assert_ne!(f.combine(5, zero, x), x);
         assert_eq!(f.combine(5, x, x), zero);
+    }
+
+    #[test]
+    fn only_a_store_free_path_back_to_the_call_can_warm_the_slot() {
+        let block = |id, start, end| regions::RegionBlock {
+            id,
+            first_instruction: 0,
+            start,
+            end,
+            cost: 1,
+        };
+        let mut plan = Plan {
+            region: vec![block(0, 0, 2), block(1, 2, 4), block(2, 4, 5)],
+            ops: vec![
+                op(NOP, 0, 0, 0),
+                op(BRANCH, 0, 1, 2),
+                op(ARRAY_STORE + 1, 8, 0, 4),
+                op(JUMP, 0, 0, 0),
+                op(JUMP, 3, 0, 0),
+            ],
+            ..Plan::default()
+        };
+        assert!(!recurrent(&plan, 0));
+        plan.ops[4].dst = 0;
+        assert!(recurrent(&plan, 0));
+        plan.region[0].first_instruction = 1;
+        assert!(!recurrent(&plan, 0));
     }
 }
