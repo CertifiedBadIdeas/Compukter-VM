@@ -6,7 +6,7 @@
 
 //! Shared baseline tier. No lifecycle work or native pointer enters Guest state.
 use std::sync::{
-    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     mpsc::{sync_channel, SyncSender},
     Arc, OnceLock, Weak,
 };
@@ -65,6 +65,9 @@ pub(super) use calls::record_call;
 pub(super) struct JitState {
     receivers: [ReceiverProfile; 64],
     slots: Box<[Slot]>,
+    // A decision for each permanent slot, sampled once at its first hot
+    // request. Slot progress may later reset when compilation is deferred.
+    branch_order: [AtomicU8; SLOTS],
     budget: Arc<ProgramBudget>,
     // One Full event suppresses other entries of this program until queue progress.
     queue_blocked: AtomicU64,
@@ -84,6 +87,7 @@ impl Default for JitState {
     fn default() -> Self {
         Self {
             receivers: std::array::from_fn(|_| ReceiverProfile::default()),
+            branch_order: std::array::from_fn(|_| AtomicU8::new(0)),
             slots: (0..SLOTS)
                 .map(|_| Slot {
                     key: AtomicUsize::new(EMPTY),
@@ -177,6 +181,85 @@ impl JitState {
         }
         let pair = slot.extra.load(Ordering::Relaxed);
         [first as u32, pair as u32, (pair >> 32) as u32].map(|ty| (ty != u32::MAX).then_some(ty))
+    }
+
+    // Reading a hint must never claim a slot or update execution counters.
+    fn known_slot(&self, key: usize) -> Option<usize> {
+        let home = slot_index(key);
+        [home, (home + 1) % SLOTS]
+            .into_iter()
+            .find(|&i| self.slots[i].key.load(Ordering::Acquire) == key)
+    }
+
+    fn warmup_visits(&self, key: usize) -> Option<u32> {
+        let index = self.known_slot(key)?;
+        let progress = self.slots[index].progress.load(Ordering::Relaxed);
+        // Waiting slots contain epochs, not visit counts.
+        Some(if progress & 0xff == COLD {
+            (progress >> 32) as u32
+        } else {
+            HOT
+        })
+    }
+
+    const TRUE_FIRST: u8 = 1;
+    const FALSE_FIRST: u8 = 2;
+
+    // Freeze the decision before queue or budget deferral can reset visit
+    // counts. Overlapping regions should favor the same side of a branch.
+    fn remember_branch_order(&self, image: &super::image::ExecutionImage, id: usize, index: usize) {
+        let hint = &self.branch_order[index];
+        if hint.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let Some(block) = image.block(id) else { return };
+        let Some(last) = image
+            .code()
+            .operation(block.code_start + block.instruction_count - 1)
+        else {
+            return;
+        };
+        if last.opcode == super::prepared::BRANCH {
+            let swap = self.skewed_visits(image, last.lhs as usize, last.rhs as usize);
+            hint.store(
+                if swap {
+                    Self::FALSE_FIRST
+                } else {
+                    Self::TRUE_FIRST
+                },
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn prefer_false(
+        &self,
+        image: &super::image::ExecutionImage,
+        start: usize,
+        yes: usize,
+        no: usize,
+    ) -> bool {
+        match self
+            .known_slot(start)
+            .map(|i| self.branch_order[i].load(Ordering::Relaxed))
+        {
+            Some(Self::FALSE_FIRST) => true,
+            Some(Self::TRUE_FIRST) => false,
+            _ => self.skewed_visits(image, yes, no),
+        }
+    }
+
+    // Counts are shared across incoming edges. Require a clear bias and
+    // samples from both sides before changing the default traversal order.
+    fn skewed_visits(&self, image: &super::image::ExecutionImage, yes: usize, no: usize) -> bool {
+        let visits = |id| {
+            let block = image.block(id)?;
+            // A leading call first reaches the JIT on its continuation.
+            let key = (block.code_start..block.code_start + block.instruction_count.min(MAX_OPS))
+                .find(|&pc| image.code().operation(pc).is_some_and(|op| op.opcode != 0))?;
+            self.warmup_visits(key)
+        };
+        matches!((visits(yes), visits(no)), (Some(a), Some(b)) if b >= HOT / 2 && b >= 4 * a)
     }
 
     // Keys are permanent. A racing producer either finds its own key or
@@ -601,6 +684,11 @@ fn request_compile(
         ..
     } = location;
     let slot = &owner.slots[index];
+    if instruction == 0 {
+        if let (Some(image), Some(id)) = (image, block) {
+            owner.remember_branch_order(image, id, index);
+        }
+    }
     #[cfg(feature = "jit-admission-diagnostics")]
     {
         let now = admission::now();

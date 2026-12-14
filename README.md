@@ -378,6 +378,15 @@ that removes at least two dispatcher transitions on every exit path. Short
 bridges before lifecycle operations retain the prefix tier. Inlining an eligible
 direct call can also justify a region by removing both dispatch transitions. These are generic
 profitability rules; no Guest function or benchmark identity is special-cased.
+When two successors compete for room in an outer region, the planner can visit
+the false successor first if both have warmup samples and the false successor
+has at least half the hot threshold and four times the visits of the true one.
+These are shared block counters, so the preference is a heuristic. A branch
+block's first hot request fixes its preference before queue deferrals can reset
+the counters. The hints use one byte per slot and do not enter checkpoints.
+They only affect compilation order. Both Guest edges retain their original
+destinations and accounting.
+
 When a nested call cannot expand or has no native return, the planner can try
 one alternative under the same limits. It leaves the enclosing non-entry
 block to the interpreter, before charging that block or executing any of its

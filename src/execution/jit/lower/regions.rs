@@ -234,7 +234,14 @@ impl Plan {
                 pending.push(last.dst as usize);
             }
             if last.opcode == BRANCH {
-                pending.extend([last.rhs as usize, last.lhs as usize]);
+                let (yes, no) = (last.lhs as usize, last.rhs as usize);
+                // The stack is LIFO. The Guest branch itself is unchanged.
+                let swap = image
+                    .code()
+                    .jit
+                    .get()
+                    .is_some_and(|owner| owner.prefer_false(image, block.code_start, yes, no));
+                pending.extend(if swap { [yes, no] } else { [no, yes] });
             }
             result.region.push(RegionBlock {
                 id,
@@ -1712,6 +1719,44 @@ mod tests {
         assert_eq!(Plan::cycle_coverage(&edges), 2);
         edges[4] = vec![Some(3), Some(2)];
         assert_eq!(Plan::cycle_coverage(&edges), 4);
+    }
+
+    #[test]
+    fn skewed_warmup_prioritizes_the_frequent_branch_without_claiming_slots() {
+        let image = ExecutionImage::admit(
+            fixtures::jit_checked_index_artifact(true),
+            fixtures::profile(),
+        )
+        .unwrap();
+        let owner = image
+            .code()
+            .jit
+            .get_or_init(|| Arc::new(JitState::default()));
+        let first = || Plan::region(&image, 4).unwrap().region[1].id;
+        assert_eq!(first(), 5);
+        assert!(owner
+            .slots
+            .iter()
+            .all(|slot| slot.key.load(Ordering::Relaxed) == EMPTY));
+        let set = |block, visits: u32| {
+            let key = image.block(block).unwrap().code_start;
+            let index = owner.claim(key).unwrap();
+            owner.slots[index]
+                .progress
+                .store(u64::from(visits) << 32, Ordering::Relaxed);
+        };
+        set(5, 1);
+        set(6, 2);
+        assert_eq!(first(), 5);
+        set(6, HOT - 1);
+        assert_eq!(first(), 6);
+        let slot = owner.claim(image.block(4).unwrap().code_start).unwrap();
+        owner.remember_branch_order(&image, 4, slot);
+        // The second plan must retain the first order after tier changes.
+        set(5, HOT - 1);
+        set(6, 0);
+        owner.remember_branch_order(&image, 4, slot);
+        assert_eq!(first(), 6);
     }
 
     #[test]
