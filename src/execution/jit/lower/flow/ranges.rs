@@ -16,6 +16,10 @@ impl Range {
     pub fn constant(self) -> Option<i32> {
         (self.0 == self.1).then_some(self.0)
     }
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0.min(other.0), self.1.max(other.1))
+    }
+
     pub fn disjoint(self, other: Self) -> bool {
         self.1 < other.0 || other.1 < self.0
     }

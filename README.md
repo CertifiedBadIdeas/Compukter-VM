@@ -486,6 +486,24 @@ their index ranges are disjoint. Potential aliases retain the original
 order of reads and writes. Calls, trapping arithmetic, reference elements
 and narrow packed arrays keep their existing checks.
 
+Conditional groups may span several blocks. The entry must branch and all
+exits must lead to the same successor. Cutting edges to the entry must
+leave an acyclic body of at most 64 operations inside the existing region
+limits. A guard checks enough quota, retirement space and counter headroom
+for every path through eight iterations. Each executed block contributes
+only its own instructions and cost. Short groups resume at the unpaid
+header with the exact totals of the previous group.
+
+At a join, equal register definitions keep their identity. A differing pair
+receives a fresh SSA name and the enclosing range of both inputs. A load
+can use a merged value when the same typed address is available along
+every incoming edge. A possible aliasing write kills that proof, including
+a write on just one arm. Payload values never carry over the backedge.
+Boolean operations require canonical input bits. Int division and remainder
+can use a constant divisor proven on every path. Zero and signed minus one
+keep ordinary checked execution. The original code handles unsupported
+cycles, calls, cold spans and unproven accesses.
+
 Within an uninterrupted scalar cycle the JIT can defer NaN normalization until the loop
 exits or returns to exact budget checks. It tracks arithmetic results and
 copies in non-overlapping promoted slots. The set must be identical after

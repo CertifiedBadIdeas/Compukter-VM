@@ -856,6 +856,8 @@ fn emit_graph(
         if block_budget {
             if let Some(cycle) = batch::Cycle::find(plan, region) {
                 cycle.emit(b, emitter, control, &mut exit, targets, &mut outside);
+            } else if let Some(graph) = batch::Graph::find(plan, region) {
+                graph.emit(b, emitter, control, &mut exit, targets, &mut outside);
             }
         }
         let stopped = b

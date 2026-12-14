@@ -9237,16 +9237,33 @@ pub(super) fn jit_bounded_reduction_artifact(
     weighted: bool,
     limit: Option<i32>,
 ) -> VerifiedArtifact {
-    integer_loop(array, weighted, limit, false)
+    integer_loop(array, weighted, limit, LoopUpdate::None)
 }
 
 #[cfg(all(test, feature = "baseline-jit"))]
 pub(super) fn jit_array_update_artifact(limit: Option<i32>) -> VerifiedArtifact {
-    integer_loop(true, false, limit, true)
+    integer_loop(true, false, limit, LoopUpdate::Always)
 }
 
 #[cfg(all(test, feature = "baseline-jit"))]
-fn integer_loop(array: bool, weighted: bool, limit: Option<i32>, update: bool) -> VerifiedArtifact {
+pub(super) fn jit_conditional_update_artifact(limit: Option<i32>) -> VerifiedArtifact {
+    integer_loop(true, false, limit, LoopUpdate::Conditional)
+}
+
+#[cfg(all(test, feature = "baseline-jit"))]
+enum LoopUpdate {
+    None,
+    Always,
+    Conditional,
+}
+
+#[cfg(all(test, feature = "baseline-jit"))]
+fn integer_loop(
+    array: bool,
+    weighted: bool,
+    limit: Option<i32>,
+    update: LoopUpdate,
+) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         use Instruction::*;
         let int = primitive(1);
@@ -9405,7 +9422,7 @@ fn integer_loop(array: bool, weighted: bool, limit: Option<i32>, update: bool) -
                 },
             ]
         };
-        if update {
+        if matches!(update, LoopUpdate::Always) {
             body.push(ArrayStore {
                 array: 0,
                 index: 1,
@@ -9426,22 +9443,58 @@ fn integer_loop(array: bool, weighted: bool, limit: Option<i32>, update: bool) -
             Move { dst: 1, src: 4 },
             Jump { target: 2 },
         ]);
-        install_entry_blocks(
-            artifact,
+        let mut blocks = vec![
             vec![
+                Const {
+                    dst: 1,
+                    constant: indices[4],
+                },
+                Jump { target: 1 },
+            ],
+            init,
+            test,
+            body,
+            vec![Return { value: 2 }],
+        ];
+        if matches!(update, LoopUpdate::Conditional) {
+            // Odd iterations store before reading. Even iterations skip the store.
+            let join = std::mem::replace(
+                &mut blocks[3],
                 vec![
                     Const {
-                        dst: 1,
-                        constant: indices[4],
+                        dst: 3,
+                        constant: indices[1],
                     },
-                    Jump { target: 1 },
+                    BitAnd {
+                        form: 1,
+                        dst: 4,
+                        lhs: 1,
+                        rhs: 3,
+                    },
+                    Equal {
+                        form: 1,
+                        dst: 5,
+                        lhs: 4,
+                        rhs: 3,
+                    },
+                    Branch {
+                        condition: 5,
+                        true_block: 5,
+                        false_block: 6,
+                    },
                 ],
-                init,
-                test,
-                body,
-                vec![Return { value: 2 }],
-            ],
-        );
+            );
+            blocks.push(vec![
+                ArrayStore {
+                    array: 0,
+                    index: 1,
+                    value: 1,
+                },
+                Jump { target: 6 },
+            ]);
+            blocks.push(join);
+        }
+        install_entry_blocks(artifact, blocks);
         artifact.modules[0].blocks[2].flags = 1;
         configure_stack(artifact, 7, 1);
     })

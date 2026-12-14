@@ -9,6 +9,8 @@ use super::*;
 mod counted;
 mod floats;
 mod fold;
+mod graph;
+pub(super) use graph::Graph;
 mod memory;
 mod packed;
 
@@ -172,27 +174,14 @@ impl<'a> Cycle<'a> {
         };
         let entry = b.current_block().unwrap();
         let slow = b.create_block();
-        let mut ops = 0;
-        let mut cost = 0;
-        let mut blocks = 0;
-        for r in std::iter::once(self.body).chain(self.test) {
-            ops += (r.end - r.start) as i64;
-            cost += i64::from(r.cost);
-            blocks += 1;
-        }
+        let (ops, cost, blocks) = guard_budget(
+            b,
+            control.safe_limit,
+            exit.counts,
+            std::iter::once(self.body).chain(self.test),
+            slow,
+        );
         let [attempts, remaining, fixed, entered] = exit.counts;
-        let left = b.ins().isub(control.safe_limit, attempts);
-        for (x, cc, threshold) in [
-            (left, IntCC::UnsignedLessThan, BATCH * ops),
-            (remaining, IntCC::UnsignedLessThan, BATCH * cost),
-            (fixed, IntCC::UnsignedGreaterThan, !(BATCH * cost)),
-            (entered, IntCC::UnsignedGreaterThan, !(BATCH * blocks)),
-        ] {
-            let next = b.create_block();
-            let short = b.ins().icmp_imm_s(cc, x, threshold);
-            b.ins().brif(short, slow, &[], next, &[]);
-            b.switch_to_block(next);
-        }
         if let Some(memory) = &self.memory {
             memory.guard(b, emitter.base, &spans, slow);
         }
@@ -362,4 +351,37 @@ impl<'a> Cycle<'a> {
             b.switch_to_block(ready);
         }
     }
+}
+
+// Each block runs at most once per iteration. Summing both arms bounds
+// the group without requiring equal path lengths or costs.
+fn guard_budget<'a>(
+    b: &mut FunctionBuilder<'_>,
+    safe_limit: Value,
+    counts: [Value; 4],
+    path: impl Iterator<Item = &'a RegionBlock>,
+    slow: Block,
+) -> (i64, i64, i64) {
+    let mut ops = 0;
+    let mut cost = 0;
+    let mut blocks = 0;
+    for r in path {
+        ops += (r.end - r.start) as i64;
+        cost += i64::from(r.cost);
+        blocks += 1;
+    }
+    let [attempts, remaining, fixed, entered] = counts;
+    let left = b.ins().isub(safe_limit, attempts);
+    for (x, cc, threshold) in [
+        (left, IntCC::UnsignedLessThan, BATCH * ops),
+        (remaining, IntCC::UnsignedLessThan, BATCH * cost),
+        (fixed, IntCC::UnsignedGreaterThan, !(BATCH * cost)),
+        (entered, IntCC::UnsignedGreaterThan, !(BATCH * blocks)),
+    ] {
+        let next = b.create_block();
+        let short = b.ins().icmp_imm_s(cc, x, threshold);
+        b.ins().brif(short, slow, &[], next, &[]);
+        b.switch_to_block(next);
+    }
+    (ops, cost, blocks)
 }

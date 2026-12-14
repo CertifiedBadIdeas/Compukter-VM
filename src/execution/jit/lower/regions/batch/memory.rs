@@ -53,7 +53,7 @@ impl Index {
             });
         }
         let (slot, offset) = affine(f, id)?;
-        let (next, step) = affine(f, f.slots[&slot])?;
+        let (next, step) = affine(f, *f.slots.get(&slot)?)?;
         (next == slot).then_some(Self::Linear { slot, offset, step })
     }
 }
@@ -64,6 +64,16 @@ impl Memory {
         body: &RegionBlock,
         test: Option<&RegionBlock>,
     ) -> Option<Self> {
+        Self::analyze(plan, std::iter::once(body).chain(test), None)
+    }
+
+    // Visit each block once in topological order, with backedges cut
+    // at the header. Every store contributes to loop-wide invalidation.
+    pub(super) fn analyze<'p>(
+        plan: &Plan,
+        blocks: impl Iterator<Item = &'p RegionBlock>,
+        mut graph: Option<&mut super::graph::Proofs>,
+    ) -> Option<Self> {
         if !cfg!(all(target_endian = "little", target_pointer_width = "64")) {
             return None;
         }
@@ -71,7 +81,10 @@ impl Memory {
         let mut accesses = Vec::new();
         let mut writes_fields = false;
         let mut writes_arrays = Vec::new();
-        for r in std::iter::once(body).chain(test) {
+        for r in blocks {
+            if let Some(proofs) = graph.as_deref_mut() {
+                proofs.enter(&mut f, r.id)?;
+            }
             for pc in r.start..r.end - 1 {
                 let op = plan.ops[pc];
                 // Flow models aligned 32-bit cells. A wider write kills both
@@ -102,7 +115,28 @@ impl Memory {
                         if matches!(op.opcode, 225..=228) {
                             writes_arrays.push(f.range(index?));
                         }
+                        if let Some(proofs) = graph.as_deref_mut() {
+                            proofs.access(&f, pc, op, owner, index);
+                        }
                         accesses.push((pc, owner, index));
+                    }
+                    13 | 17 | 105 | 109 => graph.as_mut()?.divide(pc, op, &mut f)?,
+                    BOOL_EQ | BOOL_NE | COPY_BOOL if graph.is_some() => {
+                        let x = f.operand(op.lhs)?;
+                        if !f.range(x).boolean() {
+                            return None;
+                        }
+                        if op.opcode != COPY_BOOL {
+                            let y = f.operand(op.rhs)?;
+                            if !f.range(y).boolean() {
+                                return None;
+                            }
+                        }
+                        f.step(Operation {
+                            opcode: super::graph::scalar_opcode(op.opcode),
+                            ..op
+                        })?;
+                        continue;
                     }
                     code if pure_scalar(code) && flow::supported(code) => {
                         f.step(op)?;
@@ -125,8 +159,29 @@ impl Memory {
                     f.forget(op.dst + part);
                 }
             }
+            if let Some(proofs) = graph.as_deref_mut() {
+                let term = plan.ops[r.end - 1];
+                if term.opcode == BRANCH
+                    && !f
+                        .slots
+                        .get(&term.dst)
+                        .is_some_and(|&id| f.range(id).boolean())
+                {
+                    // Non-integer comparisons also produce a canonical Bool.
+                    if r.end - r.start < 2 {
+                        return None;
+                    }
+                    let cmp = plan.ops[r.end - 2];
+                    if !(29..=74).contains(&cmp.opcode) || cmp.dst != term.dst {
+                        return None;
+                    }
+                }
+                proofs.leave(&mut f, term)?;
+            }
         }
-        if accesses.is_empty() {
+        if let Some(proofs) = graph {
+            proofs.finish(&mut f)?;
+        } else if accesses.is_empty() {
             return None;
         }
         let mut sites = Vec::new();
@@ -134,7 +189,7 @@ impl Memory {
             let Expr::Input(receiver) = f.nodes[owner] else {
                 return None;
             };
-            if f.slots[&receiver] != owner {
+            if f.operand(receiver)? != owner {
                 return None;
             }
             let op = plan.ops[pc];
@@ -258,14 +313,16 @@ impl Memory {
         op: Operation,
         spans: &[reads::Span],
         invariants: &[Option<Value>],
-    ) {
+    ) -> Value {
         let n = self.0.iter().position(|site| site.pc == pc).unwrap();
         let site = &self.0[n];
         let span = &spans[n];
         if op.opcode == ARRAY_LENGTH {
             store(b, base, op.dst, span.length);
+            span.length
         } else if let Some(value) = invariants[n] {
             store(b, base, op.dst, value);
+            value
         } else {
             let mut addr = span.data;
             if site.index.is_some() {
@@ -277,9 +334,11 @@ impl Memory {
             if site.store {
                 let value = load(b, base, site.ty, op.dst);
                 store(b, addr, 0, value);
+                value
             } else {
                 let value = load(b, addr, site.ty, 0);
                 store(b, base, op.dst, value);
+                value
             }
         }
     }

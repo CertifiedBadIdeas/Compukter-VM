@@ -281,3 +281,60 @@ fn memory_groups_keep_store_order_through_aliases_and_fall_back_before_a_fault()
         assert_eq!(run.state.batched, groups);
     }
 }
+
+#[test]
+#[cfg(all(target_endian = "little", target_pointer_width = "64"))]
+fn conditional_updates_charge_the_taken_path_and_keep_the_final_branch() {
+    let image = ExecutionImage::admit(
+        fixtures::jit_conditional_update_artifact(None),
+        fixtures::profile(),
+    )
+    .unwrap();
+    let mut heap = Heap::new(&image.storage_plan()).unwrap();
+    let reservation = heap
+        .reserve(AllocationRequest {
+            block_bytes: 128,
+            type_id: 1,
+        })
+        .unwrap()
+        .unwrap();
+    let array = heap.commit(reservation).unwrap();
+    heap.write_payload(array, 0, &19_i32.to_le_bytes()).unwrap();
+    let plan = Plan::region(&image, 2).unwrap();
+    let receiver = plan.ops[1].lhs;
+    let index = plan.ops[0].lhs;
+    let mut arena = backed_arena(128);
+    let mut frame = arena
+        .prepared_frame(FrameReservation {
+            base: 0,
+            byte_len: 128,
+        })
+        .unwrap();
+    frame.jit_bytes().fill(0);
+    frame
+        .write(receiver, array.to_bits().to_le_bytes())
+        .unwrap();
+    let compiled = compile(plan, Reservation::acquire().unwrap()).unwrap();
+    let result = compiled.execute_region(
+        &mut frame,
+        HeapAccess {
+            image: &image,
+            heap: &mut heap,
+        },
+        RunState::new(4096, 4096, 4096, 0, 0),
+    );
+    assert!(result.run.failure.is_none());
+    assert_eq!(frame.read::<4>(index).unwrap(), 19_i32.to_le_bytes());
+    assert_eq!(result.run.state.block, 4);
+    let mut attempts = 0;
+    let mut fixed = 0;
+    for (id, visits) in [(2, 20), (3, 19), (5, 9), (6, 19)] {
+        let block = image.block(id).unwrap();
+        attempts += block.instruction_count as u64 * visits;
+        fixed += u64::from(block.fixed_cost) * (visits - u64::from(id == 2));
+    }
+    assert_eq!(result.run.state.attempts, attempts);
+    assert_eq!(result.run.state.fixed, fixed);
+    assert_eq!(result.run.state.blocks, 66);
+    assert!(result.run.state.batched >= 8);
+}

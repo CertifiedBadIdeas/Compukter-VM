@@ -62,6 +62,27 @@ impl Flow {
         Some(f)
     }
 
+    // Incoming maps share one expression arena. An absent binding means
+    // the original frame input on that path. A phi retains identity only
+    // when both paths agree. Otherwise keep just the enclosing interval.
+    pub(super) fn join(&mut self, other: &BTreeMap<u32, Id>) -> Option<()> {
+        let offsets: std::collections::BTreeSet<_> =
+            self.slots.keys().chain(other.keys()).copied().collect();
+        for offset in offsets {
+            let a = self.operand(offset)?;
+            let b = other
+                .get(&offset)
+                .copied()
+                .unwrap_or_else(|| self.intern(Expr::Input(offset)));
+            if a != b {
+                let range = self.range(a).union(self.range(b));
+                self.forget(offset);
+                self.facts[self.slots[&offset]] = range;
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn forget(&mut self, offset: u32) {
         // Distinct writes of unknown bits must not compare equal.
         let id = self.nodes.len();
