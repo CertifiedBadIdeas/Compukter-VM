@@ -33,30 +33,64 @@ pub(super) struct Call {
     pub site: usize,
 }
 
+// A code offset identifies a call instruction, including repeated calls in
+// the same block. Keep the bounded path on the stack while exploring targets.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct CallPath {
+    sites: [usize; MAX_DEPTH],
+    depth: usize,
+}
+
+impl CallPath {
+    fn enter(mut self, site: usize) -> Option<Self> {
+        *self.sites.get_mut(self.depth)? = site;
+        self.depth += 1;
+        Some(self)
+    }
+}
+
+// A declined expansion depends on the budget remaining along this chain
+// of call sites. Another invocation of the same block may have succeeded.
+pub(super) struct ExitHint {
+    pub block: usize,
+    // Only a child without a native return in any target can share its exit.
+    path: Option<CallPath>,
+}
+
+impl ExitHint {
+    fn matches(&self, block: usize, path: Option<CallPath>) -> bool {
+        self.block == block && (self.path.is_none() || self.path == path)
+    }
+}
+
 // Hints survive a declined expansion; its instructions and costs never do.
 // Only the second pass can turn these hints into unpaid side exits.
 pub(super) enum SideExits<'a> {
-    Discover(&'a mut Vec<usize>),
-    Omit(&'a [usize]),
+    Discover(&'a mut Vec<ExitHint>),
+    Omit(&'a [ExitHint]),
 }
 
 impl SideExits<'_> {
     fn len(&self) -> usize {
         match self {
-            Self::Discover(ids) => ids.len(),
-            Self::Omit(ids) => ids.len(),
+            Self::Discover(hints) => hints.len(),
+            Self::Omit(hints) => hints.len(),
         }
     }
 
-    fn observe(&mut self, id: usize, prior: usize, child: Option<&Call>) {
-        let Self::Discover(ids) = self else { return };
+    fn observe(&mut self, block: usize, path: CallPath, prior: usize, child: Option<&Call>) {
+        let Self::Discover(hints) = self else { return };
         // Keep the innermost useful exit when a failed call propagates.
-        if ids.len() == prior
-            && prior < MAX_CALLS
-            && !ids.contains(&id)
-            && child.is_none_or(|call| call.returns.is_empty())
-        {
-            ids.push(id);
+        if hints.len() != prior || prior >= MAX_CALLS {
+            return;
+        }
+        let path = match child {
+            Some(call) if call.targets().any(|target| !target.returns.is_empty()) => return,
+            Some(_) => None,
+            None => Some(path),
+        };
+        if !hints.iter().any(|hint| hint.matches(block, path)) {
+            hints.push(ExitHint { block, path });
         }
     }
 }
@@ -91,7 +125,7 @@ impl Plan {
         }
         let mut next = *limits;
         next.ops += 1;
-        let candidate = Call::read(image, id, pc, 0, &mut next, exits);
+        let candidate = Call::read(image, id, pc, CallPath::default(), &mut next, exits);
         limits.probes = next.probes;
         let mut call = candidate?;
         // Another call may follow immediately. Its marker is a valid
@@ -239,26 +273,25 @@ impl Call {
         image: &ExecutionImage,
         id: usize,
         instruction: usize,
-        depth: usize,
+        path: CallPath,
         limits: &mut Expansion,
         exits: &mut SideExits<'_>,
     ) -> Option<Self> {
         let op = image.instruction(id, instruction)?;
+        let key = image.block(id)?.code_start + instruction;
         let hints = match op {
             ResolvedInstruction::PreparedDispatch { .. }
             | ResolvedInstruction::CallVirtual { .. }
-            | ResolvedInstruction::CallInterface { .. } => {
-                let key = image.block(id)?.code_start + instruction;
-                image
-                    .code()
-                    .jit
-                    .get()
-                    .map_or([None; 3], |state| state.receiver_hints(key))
-            }
+            | ResolvedInstruction::CallInterface { .. } => image
+                .code()
+                .jit
+                .get()
+                .map_or([None; 3], |state| state.receiver_hints(key)),
             _ => [None; 3],
         };
         // Build alternatives transactionally. An unsupported target must not
         // consume expansion budget or prevent another target from inlining.
+        let path = path.enter(key)?;
         let mut primary: Option<Call> = None;
         // An empty profile still gets one attempt using the image's static target.
         for (index, hint) in hints.into_iter().enumerate() {
@@ -270,8 +303,7 @@ impl Call {
             }
             limits.probes += 1;
             let mut next = *limits;
-            let candidate =
-                Self::read_target(image, id, instruction, depth, &mut next, exits, hint);
+            let candidate = Self::read_target(image, id, instruction, path, &mut next, exits, hint);
             limits.probes = next.probes;
             if let Some(target) = candidate {
                 *limits = next;
@@ -289,12 +321,12 @@ impl Call {
         image: &ExecutionImage,
         id: usize,
         instruction: usize,
-        depth: usize,
+        path: CallPath,
         limits: &mut Expansion,
         exits: &mut SideExits<'_>,
         hint: Option<u32>,
     ) -> Option<Self> {
-        if depth >= MAX_DEPTH || limits.calls >= MAX_CALLS {
+        if limits.calls >= MAX_CALLS {
             return None;
         }
         let block = image.block(id)?;
@@ -348,7 +380,7 @@ impl Call {
             _ => return None,
         };
         let callee = image.function(target)?;
-        if (depth >= MAX_GRAPH_DEPTH && callee.block_count != 1)
+        if (path.depth > MAX_GRAPH_DEPTH && callee.block_count != 1)
             || callee.static_owner.is_some()
             || !callee.handlers.is_empty()
             || callee.block_count > Visited::BITS as usize
@@ -411,7 +443,7 @@ impl Call {
             }
             // Never execute the prefix of an omitted block. A branch to it
             // materializes the active frames at PC zero before any effects.
-            if matches!(exits, SideExits::Omit(ids) if ids.contains(&block_id))
+            if matches!(exits, SideExits::Omit(hints) if hints.iter().any(|hint| hint.matches(block_id, Some(path))))
                 || block.instruction_count > MAX_BODY
                 || (0..block.instruction_count).any(|pc| {
                     image
@@ -460,9 +492,9 @@ impl Call {
                             if !last =>
                         {
                             let prior = exits.len();
-                            let child = Self::read(image, block_id, pc, depth + 1, limits, exits);
+                            let child = Self::read(image, block_id, pc, path, limits, exits);
                             if block_id != callee.first_block {
-                                exits.observe(block_id, prior, child.as_ref());
+                                exits.observe(block_id, path, prior, child.as_ref());
                             }
                             let mut child = child?;
                             child.set_pc(body.ops.len());

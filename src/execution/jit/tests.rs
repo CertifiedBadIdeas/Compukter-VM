@@ -906,17 +906,22 @@ fn guarded_dispatch_preserves_overrides_nulls_and_every_budget_cut() {
 
 #[test]
 fn validation_failure_enters_cold_block_once_with_live_callee() {
-    check_validation_exit(0, 24);
+    check_validation_exit(0, 0, 24);
 }
 
 #[test]
 fn nested_exit_leaves_room_for_the_backedge_and_restores_the_live_callee() {
-    check_validation_exit(7, 64);
+    check_validation_exit(7, 0, 64);
 }
 
-fn check_validation_exit(nested_calls: usize, max_cut: u32) {
+#[test]
+fn shared_callee_restores_both_native_and_deferred_paths_at_every_cut() {
+    check_validation_exit(2, 6, 128);
+}
+
+fn check_validation_exit(nested_calls: usize, helpers: usize, max_cut: u32) {
     let image = ExecutionImage::admit(
-        fixtures::jit_validation_artifact(nested_calls),
+        fixtures::jit_validation_artifact(nested_calls, helpers),
         fixtures::profile(),
     )
     .unwrap();
@@ -929,7 +934,7 @@ fn check_validation_exit(nested_calls: usize, max_cut: u32) {
     }
     let plan = lower::Plan::region(&image, 1).unwrap();
     let compiled = lower::compile(plan, Reservation::acquire().unwrap()).unwrap();
-    assert_eq!(compiled.depth, 1);
+    assert_eq!(compiled.depth, if helpers == 0 { 1 } else { 2 });
     let key = image.block(1).unwrap().code_start;
     owner.slots[owner.claim(key).unwrap()]
         .native
@@ -968,8 +973,15 @@ fn check_validation_exit(nested_calls: usize, max_cut: u32) {
             }
             if budget == 1024 && limit == max_cut {
                 let after = statistics(image.code());
-                assert_eq!(after.hits - before.hits, 1);
-                assert_eq!(after.attempts - before.attempts, 5);
+                if helpers == 0 {
+                    assert_eq!(after.hits - before.hits, 1);
+                    assert_eq!(after.attempts - before.attempts, 5);
+                } else {
+                    // One native success up to the second deferred call (21
+                    // operations), then the failing validation prefix (5).
+                    assert_eq!(after.hits - before.hits, 2);
+                    assert_eq!(after.attempts - before.attempts, 21 + 5);
+                }
             }
         }
     }

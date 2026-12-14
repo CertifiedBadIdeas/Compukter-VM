@@ -1715,17 +1715,31 @@ mod tests {
     }
 
     #[test]
+    fn later_expansion_failure_keeps_the_earlier_return_path() {
+        let image =
+            ExecutionImage::admit(fixtures::jit_validation_artifact(2, 6), fixtures::profile())
+                .unwrap();
+        let plan = Plan::region(&image, 1).unwrap();
+        assert_eq!(Plan::cycle_coverage(&plan.successors()), 1);
+        assert_eq!(plan.calls.len(), 2);
+        assert_eq!(plan.calls[0].body.calls.len(), 6);
+        assert!(!plan.calls[0].returns.is_empty());
+        assert!(plan.calls[1].body.calls.is_empty());
+    }
+
+    #[test]
     fn nested_exits_are_deferred_only_when_they_recover_a_cycle() {
         for calls in [1, 7] {
             let image = ExecutionImage::admit(
-                fixtures::jit_validation_artifact(calls),
+                fixtures::jit_validation_artifact(calls, 0),
                 fixtures::profile(),
             )
             .unwrap();
             let mut candidates = Vec::new();
             let original =
                 Plan::build_region(&image, 1, 0, SideExits::Discover(&mut candidates)).unwrap();
-            assert_eq!(candidates, [4]);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].block, 4);
             assert_eq!(
                 Plan::cycle_coverage(&original.successors()),
                 usize::from(calls == 1)

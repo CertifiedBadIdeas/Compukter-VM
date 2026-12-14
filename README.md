@@ -381,7 +381,10 @@ profitability rules; no Guest function or benchmark identity is special-cased.
 When a nested call cannot expand or has no native return, the planner can try
 one alternative under the same limits. It leaves the enclosing non-entry
 block to the interpreter, before charging that block or executing any of its
-instructions. It keeps at most twelve candidate block IDs. The alternative
+instructions. It keeps at most twelve exit candidates. A failed expansion
+applies only to the same block and chain of call instructions, since another
+path may have enough budget to inline the same helper. A child without a native
+return in any planned target can share its exit across call sites. The alternative
 must include more outer blocks on native cycles than the original, so a tie
 keeps the original call paths. Only the selected plan enters the compiler queue.
 

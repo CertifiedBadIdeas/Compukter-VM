@@ -9966,7 +9966,7 @@ pub(super) fn jit_checked_index_artifact(diamond: bool) -> VerifiedArtifact {
 }
 
 #[cfg(all(test, feature = "baseline-jit"))]
-pub(super) fn jit_validation_artifact(nested_calls: usize) -> VerifiedArtifact {
+pub(super) fn jit_validation_artifact(nested_calls: usize, helpers: usize) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         use Instruction::*;
         let int = primitive(1);
@@ -10110,6 +10110,26 @@ pub(super) fn jit_validation_artifact(nested_calls: usize) -> VerifiedArtifact {
                     Return { value: u16::MAX },
                 ],
             ));
+        }
+        if helpers != 0 {
+            // Both call sites reach the same successful branch. Its leaf calls
+            // can exhaust the region budget on a later visit to the callee.
+            assert!(nested_calls > 0);
+            // Warm both stack levels before the native success and failure iterations.
+            m.constants[2] = Constant::I32(3);
+            m.functions.push(function(3, 1, vec![int], 7));
+            m.declared_functions += 1;
+            blocks.push((FunctionId(3), vec![Return { value: u16::MAX }]));
+            for _ in 0..helpers {
+                blocks[3].1.insert(
+                    0,
+                    CallDirect {
+                        dst: u16::MAX,
+                        function_ref: 3,
+                        args: Box::new([1]),
+                    },
+                );
+            }
         }
         install_owned_blocks(artifact, blocks);
         artifact.modules[0].blocks[1].flags = 1;
