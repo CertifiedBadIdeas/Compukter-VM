@@ -618,12 +618,7 @@ fn emit_call(
             control.block_budget,
         );
     }
-    let shortcut = if !fast
-        && control.block_budget
-        && call.body.region.len() == 1
-        && call.body.has_heap
-        && read_only(emitter.helpers)
-    {
+    let shortcut = if !fast && control.block_budget && shortcut::eligible(call) {
         let probe = b.create_block();
         let fallback = b.create_block();
         b.ins().jump(probe, &[]);
@@ -1817,14 +1812,26 @@ mod tests {
             heap.write_payload(array, 8 + i as u32 * 4, &x.to_le_bytes())
                 .unwrap();
         }
-        for opcode in [1, 5, 121, 125, 129] {
+        for (opcode, swap) in [
+            (1, false),
+            (5, false),
+            (121, false),
+            (125, false),
+            (129, false),
+            (1, true),
+            (129, true),
+        ] {
             let mut plan = Plan::region(&image, 3).unwrap();
             let body = &plan.region[0];
             let test = plan.region.iter().find(|r| r.id == 2).unwrap();
             let index = plan.ops[test.start].lhs;
             let receiver = plan.ops[test.start + 1].lhs;
             let acc = plan.ops[body.start + 2].lhs;
-            plan.ops[body.start + 2].opcode = opcode;
+            let combine = &mut plan.ops[body.start + 2];
+            combine.opcode = opcode;
+            if swap {
+                std::mem::swap(&mut combine.lhs, &mut combine.rhs);
+            }
             let compiled = compile(plan, Reservation::acquire().unwrap()).unwrap();
             for start in [-1, 0, 1, 2, 3, 10, 11, 18, 19, i32::MAX] {
                 let mut arena = backed_arena(128);

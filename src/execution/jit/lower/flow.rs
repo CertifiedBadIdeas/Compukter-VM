@@ -1,0 +1,312 @@
+/*
+ * The Compukters Developers
+ * Copyright 2026 Vsevolod Petrov (lazyhat)
+ * Licensed under the Apache License, Version 2.0.
+ */
+//! Sparse value numbering on verified 32-bit operations. Register names only
+//! identify live bindings. Copies preserve identity, including across branches.
+use super::*;
+use std::collections::BTreeMap;
+mod ranges;
+use ranges::Range;
+
+pub(super) type Id = usize;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Expr {
+    Input(u32),
+    Const(u32),
+    Binary(u32, Id, Id),
+    // The final operand is an SSA index for array loads and a field ID
+    // for fields. An invalidated read still names its old scalar bits.
+    Read(u32, Id, usize),
+    Invalidated,
+}
+
+#[derive(Default, Clone)]
+pub(super) struct Flow {
+    pub slots: BTreeMap<u32, Id>,
+    pub nodes: Vec<Expr>,
+    facts: Vec<Range>,
+    closed: bool,
+}
+
+impl Flow {
+    fn intern(&mut self, expr: Expr) -> Id {
+        if let Some(i) = self.nodes.iter().position(|&n| n == expr) {
+            return i;
+        }
+        let range = match expr {
+            Expr::Const(k) => Range::exact(k as i32),
+            Expr::Binary(code, a, b) => self.facts[a].binary(code, self.facts[b]),
+            Expr::Read(ARRAY_LENGTH, ..) => Range::NON_NEGATIVE,
+            _ => Range::ANY,
+        };
+        let id = self.nodes.len();
+        self.nodes.push(expr);
+        self.facts.push(range);
+        id
+    }
+
+    pub fn args(call: &inline::Call) -> Option<Self> {
+        let mut f = Self {
+            closed: true,
+            ..Self::default()
+        };
+        for arg in &call.args {
+            if arg.width != 4 || !arg.dst.is_multiple_of(4) {
+                return None;
+            }
+            let id = f.intern(Expr::Input(arg.src));
+            f.slots.insert(arg.dst, id);
+        }
+        Some(f)
+    }
+
+    fn operand(&mut self, offset: u32) -> Option<Id> {
+        if let Some(&v) = self.slots.get(&offset) {
+            return Some(v);
+        }
+        if self.closed || !offset.is_multiple_of(4) {
+            return None;
+        }
+        let v = self.intern(Expr::Input(offset));
+        self.slots.insert(offset, v);
+        Some(v)
+    }
+
+    pub fn step(&mut self, op: Operation) -> Option<Id> {
+        if !op.dst.is_multiple_of(4) {
+            return None;
+        }
+        let id = match op.opcode {
+            COPY32 | 25 => self.operand(op.lhs)?,
+            IMMEDIATE32 => self.intern(Expr::Const(op.lhs)),
+            code if binary(code) => {
+                let a = self.operand(op.lhs)?;
+                let b = self.operand(op.rhs)?;
+                self.intern(Expr::Binary(op.opcode, a, b))
+            }
+            code if reads::read_type(code) == Some(types::I32) => {
+                let owner = self.operand(op.lhs)?;
+                let key = if is_indexed(code) {
+                    self.operand(op.rhs)?
+                } else {
+                    op.rhs as usize
+                };
+                self.intern(Expr::Read(code, owner, key))
+            }
+            _ => return None,
+        };
+        self.slots.insert(op.dst, id);
+        Some(id)
+    }
+
+    pub fn range(&self, id: Id) -> Range {
+        self.facts[id]
+    }
+
+    pub fn assume(&mut self, id: Id, yes: bool) {
+        self.facts[id] = Range::exact(i32::from(yes));
+        if let Expr::Binary(code, a, b) = self.nodes[id] {
+            let (left, right) = self.facts[a].refine(code, self.facts[b], yes);
+            self.facts[a] = left;
+            self.facts[b] = right;
+        }
+    }
+
+    // A successful store cannot resize an array or change the class of
+    // an object. Different receiver registers may still name the same
+    // object. Only disjoint slot kinds and proven index ranges are safe.
+    // This reuses scalar bits only. The runtime drops every borrowed span.
+    fn invalidate(&mut self, store: Operation) {
+        let array = store.opcode > ARRAY_STORE;
+        let written = self
+            .slots
+            .get(&store.rhs)
+            .map_or(Range::ANY, |&i| self.range(i));
+        for node in &mut self.nodes {
+            let Expr::Read(code, _, key) = *node else {
+                continue;
+            };
+            if code == ARRAY_LENGTH || is_indexed(code) != array {
+                continue;
+            }
+            if array && self.facts[key].disjoint(written) {
+                continue;
+            }
+            *node = Expr::Invalidated;
+        }
+    }
+
+    // Only the final value of the counter matters. Its source can cross
+    // copies and scratch registers as long as it is exactly input + 1.
+    pub fn induction(&self, cond: u32) -> Option<(u32, Id)> {
+        let Expr::Binary(37, next, bound) = self.nodes[*self.slots.get(&cond)?] else {
+            return None;
+        };
+        let Expr::Binary(1, a, b) = self.nodes[next] else {
+            return None;
+        };
+        let index = match (self.nodes[a], self.nodes[b]) {
+            (Expr::Input(x), Expr::Const(1)) | (Expr::Const(1), Expr::Input(x)) => x,
+            _ => return None,
+        };
+        (self.slots.get(&index) == Some(&next)).then_some((index, bound))
+    }
+}
+
+fn binary(code: u32) -> bool {
+    matches!(
+        code,
+        1 | 5 | 9 | 121 | 125 | 129 | 29 | 33 | 37 | 41 | 45 | 49 | 53 | 57 | 61 | 65 | 69 | 73
+    )
+}
+
+pub(super) fn supported(code: u32) -> bool {
+    matches!(code, COPY32 | 25 | IMMEDIATE32)
+        || binary(code)
+        || reads::read_type(code) == Some(types::I32)
+}
+
+pub(super) fn is_indexed(code: u32) -> bool {
+    (ARRAY_LOAD + 1..ARRAY_STORE).contains(&(code & 0xffff))
+}
+
+// Every block can be an independent entry. A backedge, call,
+// partial overlap or unknown effect ends the proof. A successful read can
+// only be replaced if an unchanged copy still holds its exact bits.
+pub(super) fn reuse_reads(plan: &mut Plan) {
+    for call in &mut plan.calls {
+        reuse_reads(&mut call.body);
+    }
+    if !plan.has_heap {
+        return;
+    }
+    for block in &plan.region {
+        let ops = &mut plan.ops[block.start..block.end];
+        if ops
+            .iter()
+            .filter(|o| reads::read_type(o.opcode) == Some(types::I32))
+            .take(2)
+            .count()
+            < 2
+        {
+            continue;
+        }
+        let mut flow = Flow::default();
+        for op in ops {
+            if matches!(op.opcode,209..=215 | 225..=231) {
+                flow.invalidate(*op);
+                continue;
+            }
+            let Some(id) = flow.step(*op) else {
+                flow = Flow::default();
+                continue;
+            };
+            if reads::read_type(op.opcode) != Some(types::I32) {
+                continue;
+            }
+            if let Some((&src, _)) = flow.slots.iter().find(|&(o, v)| *o != op.dst && *v == id) {
+                *op = Operation {
+                    opcode: COPY32,
+                    dst: op.dst,
+                    lhs: src,
+                    rhs: 0,
+                };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn op(opcode: u32, dst: u32, lhs: u32, rhs: u32) -> Operation {
+        Operation {
+            opcode,
+            dst,
+            lhs,
+            rhs,
+        }
+    }
+
+    #[test]
+    fn only_reuse_reads_with_a_live_source_and_disjoint_writes() {
+        let get = op(ARRAY_LOAD + 1, 8, 0, 4);
+        for (effect, reuse) in [
+            (op(ARRAY_STORE + 1, 16, 20, 4), false), // a different reference may alias
+            (op(ARRAY_STORE + 1, 16, 20, 12), true), // index one vs zero
+            (op(ARRAY_STORE + 1, 16, 0, 24), false), // unknown index
+            (op(IMMEDIATE32, 4, 2, 0), false),
+            (op(COPY32, 0, 12, 0), false),
+            (op(IMMEDIATE64, 4, 0, 0), false), // overlaps index and result
+            (op(IMMEDIATE32, 10, 1, 0), false),
+            (op(IMMEDIATE32, 8, 0, 0), false),
+            (op(NOP, 0, 0, 0), false), // includes inline calls
+            (op(FIELD_SET + 1, 16, 20, 0), true),
+        ] {
+            let ops = vec![
+                op(IMMEDIATE32, 4, 0, 0),
+                op(IMMEDIATE32, 12, 1, 0),
+                get,
+                effect,
+                op(ARRAY_LOAD + 1, 28, 0, 4),
+            ];
+            let region = vec![regions::RegionBlock {
+                id: 0,
+                first_instruction: 0,
+                start: 0,
+                end: ops.len(),
+                cost: 1,
+            }];
+            let mut plan = Plan {
+                has_heap: true,
+                ops,
+                region,
+                ..Plan::default()
+            };
+            reuse_reads(&mut plan);
+            assert_eq!(plan.ops[4].opcode == COPY32, reuse);
+            if reuse {
+                assert_eq!(plan.ops[4].lhs, 8)
+            }
+        }
+    }
+
+    #[test]
+    fn branch_facts_follow_copies_but_do_not_leak_across_edges_or_wrap() {
+        let mut f = Flow::default();
+        f.step(op(IMMEDIATE32, 4, 0, 0)).unwrap();
+        let cond = f.step(op(37, 8, 0, 4)).unwrap();
+        let mut opposite = f.clone();
+        f.assume(cond, false);
+        opposite.assume(cond, true);
+        for (mut path, expected) in [(f, 1), (opposite, 0)] {
+            path.step(op(COPY32, 12, 0, 0)).unwrap();
+            let proof = path.step(op(49, 16, 12, 4)).unwrap();
+            assert_eq!(path.range(proof).constant(), Some(expected));
+        }
+        let mut f = Flow::default();
+        f.step(op(IMMEDIATE32, 0, i32::MAX as u32, 0)).unwrap();
+        f.step(op(IMMEDIATE32, 4, 1, 0)).unwrap();
+        let sum = f.step(op(1, 8, 0, 4)).unwrap();
+        assert_eq!(f.range(sum), Range::ANY);
+    }
+
+    #[test]
+    fn induction_proof_tracks_values_not_instruction_positions() {
+        let mut f = Flow::default();
+        for op in [
+            op(IMMEDIATE32, 8, 20, 0),
+            op(IMMEDIATE32, 4, 1, 0),
+            op(COPY32, 12, 0, 0),
+            op(1, 0, 4, 12),
+            op(37, 16, 0, 8),
+        ] {
+            f.step(op).unwrap();
+        }
+        assert_eq!(f.induction(16), Some((0, f.slots[&8])));
+        f.step(op(COPY32, 0, 12, 0)).unwrap();
+        assert_eq!(f.induction(16), None);
+    }
+}

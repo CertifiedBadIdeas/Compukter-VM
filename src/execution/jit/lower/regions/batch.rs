@@ -59,11 +59,17 @@ impl<'a> Cycle<'a> {
         let branch = match op.opcode {
             JUMP if test.is_none() => None,
             BRANCH if tail.end - tail.start >= 2 => {
-                // Only a comparison immediately producing the condition can
-                // omit the ordinary branch's invalid-Bool trap.
+                // A direct comparison or a proven Boolean value (including
+                // copies) permits eliding the ordinary invalid-Bool trap.
                 let cmp = plan.ops[tail.end - 2];
                 if !(29..=74).contains(&cmp.opcode) || cmp.dst != op.dst {
-                    return None;
+                    let mut values = flow::Flow::default();
+                    for &step in &plan.ops[tail.start..tail.end - 1] {
+                        values.step(step)?;
+                    }
+                    if !values.range(*values.slots.get(&op.dst)?).boolean() {
+                        return None;
+                    }
                 }
                 let yes = op.lhs as usize;
                 let no = op.rhs as usize;
@@ -119,6 +125,28 @@ impl<'a> Cycle<'a> {
             exit.counts = std::array::from_fn(|i| b.block_params(header)[i]);
             flag
         });
+        // The fold proof establishes that the receiver is unchanged at
+        // every backedge. Check it once, before the first full group.
+        let span = self.fold.as_ref().map(|fold| {
+            let receiver = load(b, emitter.base, types::I32, fold.receiver);
+            let span = reads::IntSpan::prepare(b, emitter, fold.pc, receiver);
+            let header = b.create_block();
+            let resume = b.create_block();
+            for _ in exit.counts {
+                b.append_block_param(header, types::I64);
+                b.append_block_param(resume, types::I64);
+            }
+            b.ins().brif(
+                span.valid,
+                header,
+                &arguments(exit.counts),
+                resume,
+                &arguments(exit.counts),
+            );
+            b.switch_to_block(header);
+            exit.counts = std::array::from_fn(|i| b.block_params(header)[i]);
+            (span, resume)
+        });
         let entry = b.current_block().unwrap();
         let slow = b.create_block();
         let mut ops = 0;
@@ -142,8 +170,8 @@ impl<'a> Cycle<'a> {
             b.ins().brif(short, slow, &[], next, &[]);
             b.switch_to_block(next);
         }
-        let (repeat, done, stride) = if let Some(fold) = &self.fold {
-            fold.emit(b, emitter, slow);
+        let (repeat, done, stride) = if let (Some(fold), Some((span, _))) = (&self.fold, &span) {
+            fold.emit(b, emitter, span, slow);
             (None, b.ins().iconst(types::I64, BATCH), BATCH)
         } else if let Some((index, bound)) = counted::induction(&self, emitter, packed.as_ref()) {
             // The first BATCH-1 comparisons must all continue. Widen before
@@ -181,7 +209,10 @@ impl<'a> Cycle<'a> {
                     };
                     for pc in start..r.end - 1 {
                         let op = emitter.plan.ops[pc];
-                        if op.opcode == 9 && pc > r.start && counted::multiply(b, emitter, pc) {
+                        if op.opcode == 9
+                            && pc > r.start
+                            && counted::multiply(b, emitter, r.start, pc)
+                        {
                             continue;
                         }
                         if let (Some(_), Some(ty)) = (&pending, float_arithmetic(op.opcode)) {
@@ -275,6 +306,11 @@ impl<'a> Cycle<'a> {
         }
         b.ins().jump(entry, &arguments(totals));
         b.switch_to_block(slow);
+        if let Some((_, resume)) = span {
+            b.ins().jump(resume, &arguments(exit.counts));
+            b.switch_to_block(resume);
+            exit.counts = std::array::from_fn(|i| b.block_params(resume)[i]);
+        }
         if let (Some(values), Some(flag)) = (pending, dirty) {
             let fix = b.create_block();
             let ready = b.create_block();

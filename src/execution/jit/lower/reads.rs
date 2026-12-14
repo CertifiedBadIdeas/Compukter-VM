@@ -125,58 +125,76 @@ impl Read {
     }
 }
 
-/// Reserve the ordinary IntArray load's own slot. A miss runs the original
-/// block, where the typed helper validates the array and fills this slot.
-/// An intervening store invalidates all slots, including this one.
-pub(super) fn int_window(
-    b: &mut FunctionBuilder<'_>,
-    emitter: &mut Emitter<'_>,
-    pc: usize,
-    index: Value,
-    count: i64,
-    slow: Block,
-) -> (Value, Value, Value) {
-    let op = emitter.plan.ops[pc];
-    assert_eq!(op.opcode, ARRAY_LOAD + 1);
-    let id = *emitter.next_read;
-    assert!(id < SLOTS && emitter.reserved_read.is_none());
-    *emitter.next_read += 1;
-    emitter.reserved_read = Some((pc, id));
-    let slot = (offset_of!(HeapContext<'_, '_>, reads) + id * size_of::<ReadSlot>()) as u32;
-    let known = load(
-        b,
-        emitter.opaque,
-        types::I32,
-        slot + offset_of!(ReadSlot, receiver) as u32,
-    );
-    let receiver = load(b, emitter.base, types::I32, op.lhs);
-    let live = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);
-    let same = b.ins().icmp(IntCC::Equal, receiver, known);
-    let valid = b.ins().band(live, same);
-    let length = load(
-        b,
-        emitter.opaque,
-        types::I32,
-        slot + offset_of!(ReadSlot, length) as u32,
-    );
-    // Reject negative indices by zero extension. Widen before adding so
-    // wraparound cannot turn an oversized index into a valid window.
-    let first = b.ins().uextend(types::I64, index);
-    let end = b.ins().iadd_imm_s(first, count);
-    let bound = b.ins().sextend(types::I64, length);
-    let inside = b.ins().icmp(IntCC::SignedLessThanOrEqual, end, bound);
-    let hit = b.create_block();
-    let valid = b.ins().band(valid, inside);
-    b.ins().brif(valid, hit, &[], slow, &[]);
-    b.switch_to_block(hit);
-    let data = load(
-        b,
-        emitter.opaque,
-        types::I64,
-        slot + offset_of!(ReadSlot, data) as u32,
-    );
-    let delta = b.ins().imul_imm_s(first, 4);
-    let addr = b.ins().iadd(data, delta);
-    let next = b.ins().ireduce(types::I32, end);
-    (addr, next, length)
+/// A validated slot is invariant across iterations without any stores,
+/// helper calls, or change of receiver. The index guard stays in the loop.
+pub(super) struct IntSpan {
+    data: Value,
+    length: Value,
+    pub valid: Value,
+}
+
+impl IntSpan {
+    pub(super) fn prepare(
+        b: &mut FunctionBuilder<'_>,
+        emitter: &mut Emitter<'_>,
+        pc: usize,
+        receiver: Value,
+    ) -> Self {
+        let op = emitter.plan.ops[pc];
+        assert_eq!(op.opcode, ARRAY_LOAD + 1);
+        let id = *emitter.next_read;
+        assert!(id < SLOTS && emitter.reserved_read.is_none());
+        *emitter.next_read += 1;
+        emitter.reserved_read = Some((pc, id));
+        let slot = (offset_of!(HeapContext<'_, '_>, reads) + id * size_of::<ReadSlot>()) as u32;
+        let known = load(
+            b,
+            emitter.opaque,
+            types::I32,
+            slot + offset_of!(ReadSlot, receiver) as u32,
+        );
+        let live = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);
+        let same = b.ins().icmp(IntCC::Equal, receiver, known);
+        let valid = b.ins().band(live, same);
+        let length = load(
+            b,
+            emitter.opaque,
+            types::I32,
+            slot + offset_of!(ReadSlot, length) as u32,
+        );
+        let data = load(
+            b,
+            emitter.opaque,
+            types::I64,
+            slot + offset_of!(ReadSlot, data) as u32,
+        );
+        Self {
+            data,
+            length,
+            valid,
+        }
+    }
+
+    pub(super) fn window(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        index: Value,
+        count: i64,
+        slow: Block,
+    ) -> (Value, Value, Value) {
+        let Self { data, length, .. } = *self;
+        // Reject negative indices by zero extension. Widen before adding so
+        // wraparound cannot turn an oversized index into a valid window.
+        let first = b.ins().uextend(types::I64, index);
+        let end = b.ins().iadd_imm_s(first, count);
+        let bound = b.ins().sextend(types::I64, length);
+        let inside = b.ins().icmp(IntCC::SignedLessThanOrEqual, end, bound);
+        let hit = b.create_block();
+        b.ins().brif(inside, hit, &[], slow, &[]);
+        b.switch_to_block(hit);
+        let delta = b.ins().imul_imm_s(first, 4);
+        let addr = b.ins().iadd(data, delta);
+        let next = b.ins().ireduce(types::I32, end);
+        (addr, next, length)
+    }
 }

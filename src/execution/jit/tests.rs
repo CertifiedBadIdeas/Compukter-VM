@@ -984,10 +984,16 @@ fn batched_loops_restore_at_every_retirement_and_credit_cut() {
 
 #[test]
 fn checked_index_resumes_inside_nested_calls_and_across_cached_reads() {
-    check_batched_restoration(
-        ExecutionImage::admit(fixtures::jit_checked_index_artifact(), fixtures::profile()).unwrap(),
-        2..3,
-    );
+    for diamond in [false, true] {
+        check_batched_restoration(
+            ExecutionImage::admit(
+                fixtures::jit_checked_index_artifact(diamond),
+                fixtures::profile(),
+            )
+            .unwrap(),
+            2..3,
+        );
+    }
 }
 
 fn check_batched_restoration(image: ExecutionImage, entries: std::ops::Range<usize>) {

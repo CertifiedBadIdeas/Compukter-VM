@@ -21,6 +21,7 @@ use cranelift_module::{default_libcall_names, Linkage, Module, ModuleResult};
 use std::{io, sync::Mutex};
 
 mod access;
+mod flow;
 mod memo;
 mod reads;
 use crate::execution::heap::native::ReadSlot;
@@ -503,6 +504,29 @@ fn float_arithmetic(opcode: u32) -> Option<Type> {
     numeric_type(opcode).filter(|ty| ty.is_float() && opcode <= 24)
 }
 
+fn integer_condition(opcode: u32) -> IntCC {
+    let conditions = if opcode >= 53 {
+        [
+            IntCC::Equal,
+            IntCC::NotEqual,
+            IntCC::UnsignedLessThan,
+            IntCC::UnsignedLessThanOrEqual,
+            IntCC::UnsignedGreaterThan,
+            IntCC::UnsignedGreaterThanOrEqual,
+        ]
+    } else {
+        [
+            IntCC::Equal,
+            IntCC::NotEqual,
+            IntCC::SignedLessThan,
+            IntCC::SignedLessThanOrEqual,
+            IntCC::SignedGreaterThan,
+            IntCC::SignedGreaterThanOrEqual,
+        ]
+    };
+    conditions[((opcode - if opcode >= 53 { 53 } else { 29 }) / 4) as usize]
+}
+
 fn raw_number(
     b: &mut FunctionBuilder<'_>,
     base: Value,
@@ -546,26 +570,7 @@ fn raw_number(
             ][group as usize];
             b.ins().fcmp(condition, lhs, rhs)
         } else {
-            let conditions = if op.opcode >= 53 {
-                [
-                    IntCC::Equal,
-                    IntCC::NotEqual,
-                    IntCC::UnsignedLessThan,
-                    IntCC::UnsignedLessThanOrEqual,
-                    IntCC::UnsignedGreaterThan,
-                    IntCC::UnsignedGreaterThanOrEqual,
-                ]
-            } else {
-                [
-                    IntCC::Equal,
-                    IntCC::NotEqual,
-                    IntCC::SignedLessThan,
-                    IntCC::SignedLessThanOrEqual,
-                    IntCC::SignedGreaterThan,
-                    IntCC::SignedGreaterThanOrEqual,
-                ]
-            };
-            b.ins().icmp(conditions[group as usize], lhs, rhs)
+            b.ins().icmp(integer_condition(op.opcode), lhs, rhs)
         };
         return b.ins().uextend(types::I32, value);
     }
@@ -628,6 +633,7 @@ fn raw_number(
 }
 
 pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<CompiledRun, String> {
+    flow::reuse_reads(&mut plan);
     let mut settings = settings::builder();
     settings
         .set("opt_level", "speed")

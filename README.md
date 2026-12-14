@@ -439,12 +439,26 @@ within a single native invocation. A bounded stack table compares the full
 receiver and separates field IDs and target types. A collision costs a miss.
 A store anywhere in the expanded call graph disables this optimization.
 
-Short read-only calls can use previously validated read slots to compute a
-result without materializing a callee frame. The compiler tracks arguments
-and intermediate values by slot and can follow a side-effect-free return
-path through a nested Boolean check. It commits the result and charges all
-calls and blocks together only when every guard and counter check passes.
-Otherwise the original call runs with its normal frames and suspension points.
+For supported 32-bit operations the compiler gives each computed value an
+identity that survives copies. It tracks signed intervals and drops bounds
+when an operation might wrap. Small read-only calls can use validated slots
+and follow either arm of a branch without materializing a callee frame.
+Each arm inherits only its dominating facts. A bounded expansion keeps the
+arms separate through shared tails, then joins results and counters at the
+caller. Unsupported paths, backedges and failed guards take the original
+call with its normal suspension points. Budget checks cover the actual
+blocks on the chosen path, including nested Boolean checks.
+
+Within a block, a saved scalar can replace an equivalent load while a copy
+of that value is live. A heap write invalidates potentially aliased values,
+even when the two receiver slots differ. Array lengths and elements at
+provably disjoint indices can survive. Borrowed addresses are always
+discarded at a store. Calls and unknown frame effects end this analysis.
+
+The same value identities track induction variables and integer reductions
+through temporary slots. A grouped reduction must reconstruct every final
+scratch value. It checks the invariant array receiver once on entering the
+grouped loop, then checks the window and budget for each group.
 
 Within an uninterrupted scalar cycle the JIT can defer NaN normalization until the loop
 exits or returns to exact budget checks. It tracks arithmetic results and

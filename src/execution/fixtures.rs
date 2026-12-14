@@ -9553,7 +9553,7 @@ pub(super) fn jit_nested_array_loop_artifact() -> VerifiedArtifact {
 }
 
 #[cfg(all(test, feature = "baseline-jit"))]
-pub(super) fn jit_checked_index_artifact() -> VerifiedArtifact {
+pub(super) fn jit_checked_index_artifact(diamond: bool) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         use Instruction::*;
         let int = primitive(1);
@@ -9581,115 +9581,163 @@ pub(super) fn jit_checked_index_artifact() -> VerifiedArtifact {
         m.functions = vec![
             function(0, 0, vec![array, int, int, int, int, boolean], 0),
             function(2, 2, vec![array, int, int, boolean], 4),
-            function(3, 1, vec![boolean], 5),
+            function(3, 1, vec![boolean], if diamond { 8 } else { 5 }),
         ];
         m.functions[0].block_count = 4;
         m.functions[2].block_count = 3;
         m.declared_functions = 3;
-        install_owned_blocks(
-            artifact,
-            vec![
-                (
-                    FunctionId(0),
-                    vec![
-                        Const {
-                            dst: 2,
-                            constant: 2,
-                        },
-                        Jump { target: 1 },
-                    ],
-                ),
-                (
-                    FunctionId(0),
-                    vec![
-                        NewArray {
-                            dst: 0,
-                            type_ref: 1,
-                            length: 2,
-                        },
-                        Const {
-                            dst: 1,
-                            constant: 0,
-                        },
-                        Const {
-                            dst: 3,
-                            constant: 1,
-                        },
-                        ArrayStore {
-                            array: 0,
-                            index: 1,
-                            value: 2,
-                        },
-                        Jump { target: 2 },
-                    ],
-                ),
-                (
-                    FunctionId(0),
-                    vec![
-                        Const {
-                            dst: 3,
-                            constant: 1,
-                        },
-                        CallDirect {
-                            dst: 4,
-                            function_ref: 1,
-                            args: Box::new([0, 1]),
-                        },
-                        Add {
-                            form: 1,
-                            dst: 1,
-                            lhs: 1,
-                            rhs: 3,
-                        },
-                        Less {
-                            form: 1,
-                            dst: 5,
-                            lhs: 1,
-                            rhs: 2,
-                        },
-                        Branch {
-                            condition: 5,
-                            true_block: 2,
-                            false_block: 3,
-                        },
-                    ],
-                ),
-                (FunctionId(0), vec![Return { value: u16::MAX }]),
-                (
-                    FunctionId(1),
-                    vec![
-                        ArrayLength { dst: 2, array: 0 },
-                        Less {
-                            form: 1,
-                            dst: 3,
-                            lhs: 1,
-                            rhs: 2,
-                        },
-                        CallDirect {
-                            dst: u16::MAX,
-                            function_ref: 2,
-                            args: Box::new([3]),
-                        },
-                        ArrayLoad {
-                            dst: 2,
-                            array: 0,
-                            index: 1,
-                        },
-                        Return { value: 2 },
-                    ],
-                ),
-                (
-                    FunctionId(2),
-                    vec![Branch {
-                        condition: 0,
-                        true_block: 6,
-                        false_block: 7,
-                    }],
-                ),
-                (FunctionId(2), vec![Return { value: u16::MAX }]),
-                (FunctionId(2), vec![Return { value: u16::MAX }]),
-            ],
-        );
+        let mut blocks = vec![
+            (
+                FunctionId(0),
+                vec![
+                    Const {
+                        dst: 2,
+                        constant: 2,
+                    },
+                    Jump { target: 1 },
+                ],
+            ),
+            (
+                FunctionId(0),
+                vec![
+                    NewArray {
+                        dst: 0,
+                        type_ref: 1,
+                        length: 2,
+                    },
+                    Const {
+                        dst: 1,
+                        constant: 0,
+                    },
+                    Const {
+                        dst: 3,
+                        constant: 1,
+                    },
+                    ArrayStore {
+                        array: 0,
+                        index: 1,
+                        value: 2,
+                    },
+                    Jump { target: 2 },
+                ],
+            ),
+            (
+                FunctionId(0),
+                vec![
+                    Const {
+                        dst: 3,
+                        constant: 1,
+                    },
+                    CallDirect {
+                        dst: 4,
+                        function_ref: 1,
+                        args: Box::new([0, 1]),
+                    },
+                    Add {
+                        form: 1,
+                        dst: 1,
+                        lhs: 1,
+                        rhs: 3,
+                    },
+                    Less {
+                        form: 1,
+                        dst: 5,
+                        lhs: 1,
+                        rhs: 2,
+                    },
+                    Branch {
+                        condition: 5,
+                        true_block: 2,
+                        false_block: 3,
+                    },
+                ],
+            ),
+            (FunctionId(0), vec![Return { value: u16::MAX }]),
+            (
+                FunctionId(1),
+                vec![
+                    ArrayLength { dst: 2, array: 0 },
+                    Less {
+                        form: 1,
+                        dst: 3,
+                        lhs: 1,
+                        rhs: 2,
+                    },
+                    CallDirect {
+                        dst: u16::MAX,
+                        function_ref: 2,
+                        args: Box::new([3]),
+                    },
+                    ArrayLoad {
+                        dst: 2,
+                        array: 0,
+                        index: 1,
+                    },
+                    Return { value: 2 },
+                ],
+            ),
+            (
+                FunctionId(2),
+                vec![Branch {
+                    condition: 0,
+                    true_block: if diamond { 9 } else { 6 },
+                    false_block: if diamond { 10 } else { 7 },
+                }],
+            ),
+            (FunctionId(2), vec![Return { value: u16::MAX }]),
+            (FunctionId(2), vec![Return { value: u16::MAX }]),
+        ];
+        if diamond {
+            // Split the callee on a live argument, write a different index
+            // on each edge, and join before the nested check and read.
+            m.functions[1].block_count = 4;
+            blocks.splice(
+                4..4,
+                [
+                    (
+                        FunctionId(1),
+                        vec![
+                            Const {
+                                dst: 2,
+                                constant: 1,
+                            },
+                            Less {
+                                form: 1,
+                                dst: 3,
+                                lhs: 1,
+                                rhs: 2,
+                            },
+                            Branch {
+                                condition: 3,
+                                true_block: 5,
+                                false_block: 6,
+                            },
+                        ],
+                    ),
+                    (
+                        FunctionId(1),
+                        vec![
+                            Const {
+                                dst: 1,
+                                constant: 1,
+                            },
+                            Jump { target: 7 },
+                        ],
+                    ),
+                    (
+                        FunctionId(1),
+                        vec![
+                            Const {
+                                dst: 1,
+                                constant: 0,
+                            },
+                            Jump { target: 7 },
+                        ],
+                    ),
+                ],
+            );
+        }
+        install_owned_blocks(artifact, blocks);
         artifact.modules[0].blocks[2].flags = 1;
         configure_stack(artifact, 6, 3);
     })

@@ -3,12 +3,12 @@
  * Copyright 2026 Vsevolod Petrov (lazyhat)
  * Licensed under the Apache License, Version 2.0.
  */
-//! Speculate a straight-line, read-only call in SSA. No Guest state is
+//! Speculate a bounded read-only control flow graph in SSA. No Guest state is
 //! modified until every read, condition and accounting check succeeds.
 use super::*;
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Cost {
     attempts: i64,
     fixed: i64,
@@ -84,6 +84,32 @@ fn empty_return(call: &inline::Call, input: u32) -> Option<Cost> {
     None
 }
 
+// Keep code growth bounded even for diamonds sharing a long tail. Stores
+// in the caller invalidate ReadSlots at the write barrier. We only consume
+// live slots, and reject effects along the entire speculative path.
+pub(super) fn eligible(call: &inline::Call) -> bool {
+    let plan = &call.body;
+    plan.has_heap
+        && plan.region.len() <= 8
+        && plan.ops.len() <= 32
+        && plan
+            .ops
+            .iter()
+            .all(|op| matches!(op.opcode, NOP | JUMP | BRANCH) || flow::supported(op.opcode))
+        && call
+            .returns
+            .iter()
+            .all(|(_, r)| r.as_ref().is_some_and(|r| r.width == 4))
+}
+
+#[derive(Clone)]
+struct State {
+    flow: flow::Flow,
+    values: Vec<Value>,
+    cost: Cost,
+    visited: u16,
+}
+
 pub(super) struct Path<'a> {
     pub call: &'a inline::Call,
     pub caller: Value,
@@ -100,80 +126,164 @@ impl Path<'_> {
         b.switch_to_block(ok);
     }
     pub(super) fn emit(&self, b: &mut FunctionBuilder<'_>, child: &Emitter<'_>) -> Option<()> {
+        if child.read_sites.is_empty() {
+            return None;
+        }
+        let flow = flow::Flow::args(self.call)?;
+        let values = flow
+            .nodes
+            .iter()
+            .map(|arg| {
+                let flow::Expr::Input(src) = *arg else {
+                    unreachable!()
+                };
+                load(b, self.caller, types::I32, src)
+            })
+            .collect();
+        let state = State {
+            flow,
+            values,
+            cost: Cost {
+                attempts: 1,
+                ..Default::default()
+            },
+            visited: 0,
+        };
+        let mut budget = 48;
+        self.block(b, child, self.call.frame.block, state, &mut budget)
+    }
+
+    // Each edge inherits the dominating SSA definitions and interval facts
+    // of its predecessor. Joins are path-split up to a shared expansion cap.
+    // The result and all counters join at the existing resume block.
+    fn block(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        child: &Emitter<'_>,
+        target: usize,
+        mut state: State,
+        budget: &mut usize,
+    ) -> Option<()> {
         let call = self.call;
-        let [block] = call.body.region.as_slice() else {
-            return None;
-        };
-        let [(end, Some(result))] = call.returns.as_slice() else {
-            return None;
-        };
-        if *end + 1 != block.end || result.width != 4 || child.read_sites.is_empty() {
+        let (index, block) = call
+            .body
+            .region
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.id == target)?;
+        if state.visited & (1 << index) != 0 {
             return None;
         }
-        let mut cost = Cost {
-            attempts: 1,
-            ..Default::default()
-        };
-        cost.add(block);
-        let mut values = BTreeMap::new();
-        for arg in &call.args {
-            if arg.width != 4 || !arg.dst.is_multiple_of(4) {
-                return None;
-            }
-            values.insert(arg.dst, load(b, self.caller, types::I32, arg.src));
-        }
-        for pc in block.start..*end {
+        state.visited |= 1 << index;
+        *budget = budget.checked_sub(block.end - block.start)?;
+        state.cost.add(block);
+        let end = block.end - 1;
+        for pc in block.start..end {
             let op = call.body.ops[pc];
             if let Some(inner) = call.body.calls.iter().find(|c| c.pc == pc) {
                 let (expected, extra) = [1, 0]
                     .into_iter()
                     .find_map(|x| empty_return(inner, x).map(|c| (x, c)))?;
-                let arg = *values.get(&inner.args[0].src)?;
-                let bad = b
-                    .ins()
-                    .icmp_imm_s(IntCC::NotEqual, arg, i64::from(expected));
+                let id = *state.flow.slots.get(&inner.args[0].src)?;
+                let bad =
+                    b.ins()
+                        .icmp_imm_s(IntCC::NotEqual, state.values[id], i64::from(expected));
                 self.reject(b, bad);
-                cost.attempts += extra.attempts;
-                cost.fixed += extra.fixed;
-                cost.blocks += extra.blocks;
+                state.flow.assume(id, expected != 0);
+                state.cost.attempts += extra.attempts;
+                state.cost.fixed += extra.fixed;
+                state.cost.blocks += extra.blocks;
                 continue;
             }
-            if !op.dst.is_multiple_of(4) {
-                return None;
+            let id = state.flow.step(op)?;
+            if id < state.values.len() {
+                continue;
             }
-            let value = match op.opcode {
-                IMMEDIATE32 => b.ins().iconst(types::I32, i64::from(op.lhs)),
-                COPY32 | 25 => *values.get(&op.lhs)?,
-                37 | 61 => {
-                    let cc = if op.opcode == 37 {
-                        IntCC::SignedLessThan
-                    } else {
-                        IntCC::UnsignedLessThan
-                    };
-                    let cmp = b
-                        .ins()
-                        .icmp(cc, *values.get(&op.lhs)?, *values.get(&op.rhs)?);
-                    b.ins().uextend(types::I32, cmp)
+            let value = if let Some(c) = state.flow.range(id).constant() {
+                b.ins().iconst(types::I32, i64::from(c))
+            } else {
+                match state.flow.nodes[id] {
+                    flow::Expr::Binary(code, l, r) => {
+                        let (a, c) = (state.values[l], state.values[r]);
+                        match code {
+                            1 => b.ins().iadd(a, c),
+                            5 => b.ins().isub(a, c),
+                            9 => b.ins().imul(a, c),
+                            121 => b.ins().band(a, c),
+                            125 => b.ins().bor(a, c),
+                            129 => b.ins().bxor(a, c),
+                            _ => {
+                                let flag = b.ins().icmp(integer_condition(code), a, c);
+                                b.ins().uextend(types::I32, flag)
+                            }
+                        }
+                    }
+                    flow::Expr::Read(code, receiver, key) => {
+                        let &(_, site) = child.read_sites.iter().find(|&&(site, _)| site == pc)?;
+                        let index = flow::is_indexed(code).then(|| state.values[key]);
+                        let read = reads::Read {
+                            id: site,
+                            op,
+                            ty: types::I32,
+                        };
+                        read.hit(
+                            b,
+                            child.opaque,
+                            state.values[receiver],
+                            index,
+                            self.fallback,
+                        )
+                    }
+                    _ => return None,
                 }
-                code if reads::read_type(code) == Some(types::I32) => {
-                    let &(_, id) = child.read_sites.iter().find(|&&(site, _)| site == pc)?;
-                    let index = if (ARRAY_LOAD + 1..ARRAY_STORE).contains(&(code & 0xffff)) {
-                        Some(*values.get(&op.rhs)?)
-                    } else {
-                        None
-                    };
-                    let read = reads::Read {
-                        id,
-                        op,
-                        ty: types::I32,
-                    };
-                    read.hit(b, child.opaque, *values.get(&op.lhs)?, index, self.fallback)
-                }
-                _ => return None,
             };
-            values.insert(op.dst, value);
+            state.values.push(value);
         }
-        let value = *values.get(&result.src)?;
+        let op = call.body.ops[end];
+        match op.opcode {
+            JUMP => self.block(b, child, op.dst as usize, state, budget),
+            BRANCH => {
+                let id = *state.flow.slots.get(&op.dst)?;
+                let range = state.flow.range(id);
+                if let Some(bit) = range.constant() {
+                    let next = match bit {
+                        0 => op.rhs,
+                        1 => op.lhs,
+                        _ => return None,
+                    };
+                    return self.block(b, child, next as usize, state, budget);
+                }
+                let cond = state.values[id];
+                if !range.boolean() {
+                    let bad = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, cond, 1);
+                    self.reject(b, bad);
+                }
+                let yes = b.create_block();
+                let no = b.create_block();
+                b.ins().brif(cond, yes, &[], no, &[]);
+                for (edge, taken, dst) in [(yes, true, op.lhs), (no, false, op.rhs)] {
+                    b.switch_to_block(edge);
+                    let mut branch = state.clone();
+                    branch.flow.assume(id, taken);
+                    if self.block(b, child, dst as usize, branch, budget).is_none() {
+                        b.ins().jump(self.fallback, &[]);
+                    }
+                }
+                Some(())
+            }
+            NOP => {
+                let (_, Some(result)) = call.returns.iter().find(|(pc, _)| *pc == end)? else {
+                    return None;
+                };
+                let value = state.values[*state.flow.slots.get(&result.src)?];
+                self.commit(b, state.cost, result.dst, value);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn commit(&self, b: &mut FunctionBuilder<'_>, cost: Cost, dst: u32, value: Value) {
         let [attempts, remaining, fixed, entered] = self.counts;
         let left = b.ins().isub(self.control.safe_limit, attempts);
         for (x, cc, n) in [
@@ -185,7 +295,7 @@ impl Path<'_> {
             let bad = b.ins().icmp_imm_s(cc, x, n);
             self.reject(b, bad);
         }
-        store(b, self.caller, result.dst, value);
+        store(b, self.caller, dst, value);
         let totals = [
             b.ins().iadd_imm_s(attempts, cost.attempts),
             b.ins().iadd_imm_s(remaining, -cost.fixed),
@@ -193,6 +303,5 @@ impl Path<'_> {
             b.ins().iadd_imm_s(entered, cost.blocks),
         ];
         b.ins().jump(self.resume, &arguments(totals));
-        Some(())
     }
 }

@@ -8,18 +8,30 @@
 use super::*;
 
 pub(super) struct Fold {
-    pc: usize,
+    pub(super) pc: usize,
     index: u32,
     acc: u32,
-    tmp: u32,
-    len: u32,
-    condition: u32,
+    pub(super) receiver: u32,
+    writes: Vec<(u32, Output)>,
     opcode: u32,
     factor: Option<u32>,
 }
 
+// Each distinct live-out slot must be reconstructible after the last lap.
+// Never discard scratch values: they are visible in checkpoint bytes.
+enum Output {
+    Acc,
+    Next,
+    Index,
+    Length,
+    Condition,
+    Element,
+    Constant(u32),
+}
+
 impl Fold {
     pub(super) fn find(plan: &Plan, body: &RegionBlock, test: &RegionBlock) -> Option<Self> {
+        use flow::Expr::*;
         if !cfg!(all(
             target_endian = "little",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -27,71 +39,93 @@ impl Fold {
         {
             return None;
         }
-        let [read, size, less, branch] = &plan.ops[test.start..test.end] else {
+        let branch = plan.ops[test.end - 1];
+        if branch.opcode != BRANCH || branch.lhs as usize != body.id {
             return None;
-        };
-        let [prefix @ .., one, add, inc, _] = &plan.ops[body.start..body.end] else {
-            return None;
-        };
-        let (index, tmp, len, condition, array) =
-            (read.lhs, read.dst, size.dst, less.dst, size.lhs);
-        let mov = |op: &Operation, dst, src| op.opcode == 25 && op.dst == dst && op.lhs == src;
-        let binary = |op: &Operation, code, dst, lhs, rhs| {
-            (op.opcode, op.dst, op.lhs, op.rhs) == (code, dst, lhs, rhs)
-        };
-        let supported = |code| matches!(code, 1 | 5 | 121 | 125 | 129);
-        let (acc, pc, opcode, factor) = match prefix {
-            [copy, get, combine, save]
-                if mov(copy, tmp, index)
-                    && binary(get, ARRAY_LOAD + 1, len, array, tmp)
-                    && supported(combine.opcode)
-                    && binary(combine, combine.opcode, tmp, save.dst, len)
-                    && mov(save, save.dst, tmp) =>
-            {
-                (save.dst, body.start + 1, combine.opcode, None)
-            }
-            [k, mul, copy, get, combine]
-                if k.opcode == IMMEDIATE32
-                    && k.dst == tmp
-                    && binary(mul, 9, len, combine.dst, tmp)
-                    && mov(copy, combine.dst, index)
-                    && binary(get, ARRAY_LOAD + 1, tmp, array, combine.dst)
-                    && supported(combine.opcode)
-                    && binary(combine, combine.opcode, combine.dst, len, tmp) =>
-            {
-                (combine.dst, body.start + 3, combine.opcode, Some(k.lhs))
-            }
-            _ => return None,
-        };
-        let offsets = [index, acc, tmp, len, condition, array];
-        for (i, &x) in offsets.iter().enumerate() {
-            if offsets[..i].iter().any(|&y| x.abs_diff(y) < 4) {
-                return None;
+        }
+        let mut f = flow::Flow::default();
+        let mut load_site = None;
+        let mut length = None;
+        for pc in (body.start..body.end - 1).chain(test.start..test.end - 1) {
+            let op = plan.ops[pc];
+            let id = f.step(op)?;
+            if heap_kind(op.opcode).is_some() {
+                match op.opcode {
+                    217 if (body.start..body.end).contains(&pc) && load_site.is_none() => {
+                        load_site = Some((pc, id))
+                    }
+                    ARRAY_LENGTH if length.is_none() => length = Some(id),
+                    _ => return None,
+                }
             }
         }
-        // Prove both the reduction and every scratch write. The final
-        // comparison overwrites the two temporary cells on each lap.
-        if one.opcode != IMMEDIATE32
-            || one.dst != tmp
-            || one.lhs != 1
-            || !binary(add, 1, len, index, tmp)
-            || !mov(inc, index, len)
-            || !mov(read, tmp, index)
-            || size.opcode != ARRAY_LENGTH
-            || !binary(less, 37, condition, tmp, len)
-            || branch.opcode != BRANCH
-            || branch.dst != condition
-            || branch.lhs as usize != body.id
+        let (index, bound) = f.induction(branch.dst)?;
+        let (pc, element) = load_site?;
+        let Read(_, array, subscript) = f.nodes[element] else {
+            return None;
+        };
+        let Input(receiver) = f.nodes[array] else {
+            return None;
+        };
+        if length != Some(bound)
+            || !matches!(f.nodes[bound],Read(ARRAY_LENGTH,a,_) if a==array)
+            || f.nodes[subscript] != Input(index)
+            || f.slots[&receiver] != array
         {
             return None;
+        }
+        let (acc, sum, opcode, factor) = f.slots.iter().find_map(|(dst, &id)| {
+            let Binary(code, a, b) = f.nodes[id] else {
+                return None;
+            };
+            if !matches!(code, 1 | 5 | 121 | 125 | 129) {
+                return None;
+            }
+            let prior = if b == element {
+                a
+            } else if code != 5 && a == element {
+                b
+            } else {
+                return None;
+            };
+            let factor = match f.nodes[prior] {
+                Input(x) if x == *dst => None,
+                Binary(9, x, y) => match (f.nodes[x], f.nodes[y]) {
+                    (Input(v), Const(k)) | (Const(k), Input(v)) if v == *dst => Some(k),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some((*dst, id, code, factor))
+        })?;
+        let mut writes = Vec::new();
+        for (&slot, &id) in &f.slots {
+            let out = if id == sum {
+                Output::Acc
+            } else if id == f.slots[&index] {
+                Output::Next
+            } else if id == f.slots[&branch.dst] {
+                Output::Condition
+            } else if id == bound {
+                Output::Length
+            } else if id == element {
+                Output::Element
+            } else {
+                match f.nodes[id] {
+                    Input(x) if x == slot => continue,
+                    Input(x) if x == index => Output::Index,
+                    Const(k) => Output::Constant(k),
+                    _ => return None,
+                }
+            };
+            writes.push((slot, out));
         }
         Some(Self {
             pc,
             index,
             acc,
-            tmp,
-            len,
-            condition,
+            receiver,
+            writes,
             opcode,
             factor,
         })
@@ -107,13 +141,19 @@ impl Fold {
         }
     }
 
-    pub(super) fn emit(&self, b: &mut FunctionBuilder<'_>, emitter: &mut Emitter<'_>, slow: Block) {
+    pub(super) fn emit(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        emitter: &mut Emitter<'_>,
+        span: &reads::IntSpan,
+        slow: Block,
+    ) {
         const {
             assert!(BATCH == 8);
         }
         let base = emitter.base;
         let index = load(b, base, types::I32, self.index);
-        let (addr, next, length) = reads::int_window(b, emitter, self.pc, index, BATCH, slow);
+        let (addr, next, length) = span.window(b, index, BATCH, slow);
         let acc = load(b, base, types::I32, self.acc);
         let value = if let Some(factor) = self.factor {
             // Multiplication between loads makes the order observable.
@@ -146,12 +186,19 @@ impl Fold {
                 self.merge(b, acc, sum)
             }
         };
-        store(b, base, self.acc, value);
-        store(b, base, self.index, next);
-        store(b, base, self.tmp, next);
-        store(b, base, self.len, length);
         let repeat = b.ins().icmp(IntCC::SignedLessThan, next, length);
         let flag = b.ins().uextend(types::I32, repeat);
-        store(b, base, self.condition, flag);
+        for &(dst, ref out) in &self.writes {
+            let bits = match out {
+                Output::Acc => value,
+                Output::Next => next,
+                Output::Length => length,
+                Output::Condition => flag,
+                Output::Constant(k) => b.ins().iconst(types::I32, i64::from(*k)),
+                Output::Index => b.ins().iadd_imm_s(next, -1),
+                Output::Element => load(b, addr, types::I32, 4 * (BATCH as u32 - 1)),
+            };
+            store(b, base, dst, bits);
+        }
     }
 }
