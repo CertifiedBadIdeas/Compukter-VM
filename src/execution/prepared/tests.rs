@@ -475,6 +475,37 @@ pub(in crate::execution) fn values(kind: u8) -> Vec<RuntimeValue> {
 }
 
 #[test]
+fn integer_conversions_keep_signedness_and_checkpoint_boundaries() {
+    for form in 0..=3 {
+        for (kinds, input, opcode) in [
+            (
+                [1, 2],
+                RuntimeValue::I32(i32::MIN),
+                if form & 1 == 0 {
+                    I32_TO_I64
+                } else {
+                    U32_TO_I64
+                },
+            ),
+            ([2, 1], RuntimeValue::I64(0x1234_5678_89ab_cdef), I64_TO_I32),
+        ] {
+            let artifact = fixtures::unsigned_operation_artifact(
+                &kinds,
+                1,
+                Instruction::Convert {
+                    form,
+                    dst: 1,
+                    src: 0,
+                },
+            );
+            let image = ExecutionImage::admit(artifact.clone(), fixtures::profile()).unwrap();
+            assert_eq!(image.operation(0, 0).unwrap().opcode, opcode);
+            compare(artifact, &[EntryArgument::unowned(input)], 6);
+        }
+    }
+}
+
+#[test]
 fn default_numeric_operations_match_reference_on_integer_and_float_edges() {
     for form in [1, 2, 3, 4, 8, 9] {
         let kind = if form >= 8 { form - 7 } else { form };

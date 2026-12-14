@@ -60,6 +60,7 @@ pub(super) fn numeric_type(opcode: u32) -> Option<Type> {
 // These opcodes have no trap, storage, call or control-flow side exits.
 fn pure_scalar(opcode: u32) -> bool {
     matches!(opcode, COPY32 | COPY64 | IMMEDIATE32 | IMMEDIATE64 | NOP)
+        || matches!(opcode, I32_TO_I64 | U32_TO_I64 | I64_TO_I32)
         || (numeric_type(opcode).is_some()
             && !matches!(opcode, 13 | 14 | 17 | 18 | 105 | 106 | 109 | 110))
 }
@@ -918,6 +919,20 @@ impl Emitter<'_> {
                     );
                     guard(b, bad, 2, pc, exit);
                 }
+                slots::write(b, base, values.as_ref(), op.dst, value);
+            }
+            I32_TO_I64 | U32_TO_I64 => {
+                let input = slots::read(b, base, values.as_ref(), types::I32, op.lhs);
+                let value = if op.opcode == I32_TO_I64 {
+                    b.ins().sextend(types::I64, input)
+                } else {
+                    b.ins().uextend(types::I64, input)
+                };
+                slots::write(b, base, values.as_ref(), op.dst, value);
+            }
+            I64_TO_I32 => {
+                let input = slots::read(b, base, values.as_ref(), types::I64, op.lhs);
+                let value = b.ins().ireduce(types::I32, input);
                 slots::write(b, base, values.as_ref(), op.dst, value);
             }
             F32_TO_I32 | F64_TO_I32 => {

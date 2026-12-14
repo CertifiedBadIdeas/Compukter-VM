@@ -87,6 +87,9 @@ fn generated_numeric_operations_match_interpreter_edge_bits_and_random_inputs() 
             || matches!(
                 op,
                 I32_TO_F32
+                    | I32_TO_I64
+                    | U32_TO_I64
+                    | I64_TO_I32
                     | U32_TO_F32
                     | F32_TO_I32
                     | F64_TO_I32
@@ -144,6 +147,46 @@ fn generated_numeric_operations_match_interpreter_edge_bits_and_random_inputs() 
                 chunk.copy_from_slice(&random.to_le_bytes());
             }
             compare_run(&code, &compiled, &input, 4, u64::MAX);
+        }
+    }
+}
+
+#[test]
+fn integer_conversions_read_before_overlapping_writes() {
+    let code = simple_code(&[
+        Operation {
+            opcode: I32_TO_I64,
+            dst: 0,
+            lhs: 4,
+            rhs: 0,
+        },
+        Operation {
+            opcode: I64_TO_I32,
+            dst: 4,
+            lhs: 0,
+            rhs: 0,
+        },
+        Operation {
+            opcode: U32_TO_I64,
+            dst: 8,
+            lhs: 4,
+            rhs: 0,
+        },
+        Operation {
+            opcode: I64_TO_I32,
+            dst: 8,
+            lhs: 8,
+            rhs: 0,
+        },
+    ]);
+    let compiled = native(&code, 4);
+    assert_eq!(compiled.required_bytes, 16);
+    for value in [i32::MIN, -1, 0, 1, i32::MAX] {
+        let mut input = [0xa5; 16];
+        input[4..8].copy_from_slice(&value.to_le_bytes());
+        for cut in 0..=4 {
+            compare_run(&code, &compiled, &input, cut, u64::MAX);
+            compare_run(&code, &compiled, &input, 4, cut);
         }
     }
 }

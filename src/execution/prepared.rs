@@ -48,6 +48,9 @@ pub(super) const I32_TO_F32: u32 = 94;
 pub(super) const U32_TO_F32: u32 = 95;
 pub(super) const F32_TO_I32: u32 = 96;
 pub(super) const F64_TO_I32: u32 = 97;
+pub(super) const I32_TO_I64: u32 = 98;
+pub(super) const U32_TO_I64: u32 = 99;
+pub(super) const I64_TO_I32: u32 = 100;
 pub(super) const FIELD_GET: u32 = 200;
 pub(super) const FIELD_SET: u32 = 208;
 pub(super) const ARRAY_LOAD: u32 = 216;
@@ -572,6 +575,11 @@ fn prepare_extra(
                 let (from, input) = scalar(function, *src)?;
                 let (to, output) = scalar(function, *dst)?;
                 let opcode = match (from, to, *form) {
+                    // Only the source signedness affects extension. Narrowing
+                    // always keeps the low bits regardless of either flag.
+                    (1, 2, 0 | 2) => I32_TO_I64,
+                    (1, 2, 1 | 3) => U32_TO_I64,
+                    (2, 1, 0..=3) => I64_TO_I32,
                     (1, 3, 0) => I32_TO_F32,
                     (1, 3, 1) => U32_TO_F32,
                     (1, 4, 0) => I32_TO_F64,
@@ -1079,6 +1087,9 @@ pub(super) fn execute_frame(
     match op.opcode {
         NOP => Ok(()),
         I32_TO_F32 => write!(numeric::i32_to_f32(read!(i32, op.lhs))),
+        I32_TO_I64 => write!(numeric::i32_to_i64(read!(i32, op.lhs))),
+        U32_TO_I64 => write!(i64::from(read!(u32, op.lhs))),
+        I64_TO_I32 => write!(numeric::i64_to_i32(read!(i64, op.lhs))),
         U32_TO_F32 => write!(read!(u32, op.lhs) as f32),
         F32_TO_I32 => write!(numeric::f32_to_i32(read!(f32, op.lhs))),
         F64_TO_I32 => write!(numeric::f64_to_i32(read!(f64, op.lhs))),
