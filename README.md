@@ -422,6 +422,13 @@ The path excludes calls, heap access, possibly trapping arithmetic and
 branches without an immediately proven Boolean. No batch state survives
 the native invocation.
 
+Within such a cycle the JIT can defer NaN normalization until the loop
+exits or returns to exact budget checks. It tracks arithmetic results and
+copies in non-overlapping promoted slots. The set must be identical after
+the first and second iterations. Integer uses of those bits, overlapping
+accesses or ambiguous copies keep per-operation normalization. Raw input
+payloads and signed zeros survive copies unchanged.
+
 An invocation-local stack record publishes remaining budget, exact block/instruction,
 attempts and fixed/block counters on every exit. Traced sessions retain the ordinary
 trace-preserving path; no native state is persisted. Checked division, Bool/Char and branch

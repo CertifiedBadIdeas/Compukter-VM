@@ -8902,6 +8902,75 @@ pub(super) fn jit_counted_loop_artifact(fault: bool, bound: i32) -> VerifiedArti
 }
 
 #[cfg(feature = "baseline-jit")]
+pub(super) fn jit_float_loop_artifact() -> VerifiedArtifact {
+    let init = (0..5)
+        .map(|dst| Instruction::Const {
+            dst,
+            constant: dst.into(),
+        })
+        .chain([Instruction::Jump { target: 1 }])
+        .collect();
+    verified_blocks(
+        primitive(4),
+        0,
+        vec![
+            primitive(1),
+            primitive(1),
+            primitive(1),
+            primitive(4),
+            primitive(4),
+            primitive(5),
+        ],
+        vec![
+            Constant::I32(0),
+            Constant::I32(1),
+            Constant::I32(43),
+            Constant::F64(1.0_f64.to_bits()),
+            Constant::F64(0xfff0_0000_0000_1234),
+        ],
+        vec![
+            (1, init),
+            (
+                1,
+                vec![
+                    Instruction::Less {
+                        form: 1,
+                        dst: 5,
+                        lhs: 0,
+                        rhs: 2,
+                    },
+                    Instruction::Branch {
+                        condition: 5,
+                        true_block: 2,
+                        false_block: 3,
+                    },
+                ],
+            ),
+            (
+                1,
+                vec![
+                    Instruction::Sub {
+                        form: 4,
+                        dst: 4,
+                        lhs: 4,
+                        rhs: 3,
+                    },
+                    Instruction::Add {
+                        form: 1,
+                        dst: 0,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Instruction::Jump { target: 1 },
+                ],
+            ),
+            (0, vec![Instruction::Return { value: 4 }]),
+        ],
+        1,
+    )
+}
+
+#[cfg(feature = "baseline-jit")]
 pub(super) fn jit_large_region_artifact(wide: bool) -> VerifiedArtifact {
     let mut blocks = Vec::new();
     for block in 0..24 {

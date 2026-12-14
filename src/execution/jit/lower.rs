@@ -489,7 +489,12 @@ fn canonical(b: &mut FunctionBuilder<'_>, value: Value, ty: Type) -> Value {
     b.ins().select(nan, replacement, value)
 }
 
-fn number(
+// Unary plus is a bit-preserving copy. Comparisons produce Bool.
+fn float_arithmetic(opcode: u32) -> Option<Type> {
+    numeric_type(opcode).filter(|ty| ty.is_float() && opcode <= 24)
+}
+
+fn raw_number(
     b: &mut FunctionBuilder<'_>,
     base: Value,
     op: Operation,
@@ -506,8 +511,7 @@ fn number(
         return if ty.is_int() {
             b.ins().ineg(lhs)
         } else {
-            let result = b.ins().fneg(lhs);
-            canonical(b, result, ty)
+            b.ins().fneg(lhs)
         };
     }
     let rhs_ty = if matches!(op.opcode, 134 | 138 | 142) {
@@ -557,14 +561,13 @@ fn number(
         return b.ins().uextend(types::I32, value);
     }
     if ty.is_float() {
-        let result = match op.opcode {
+        return match op.opcode {
             3 | 4 => b.ins().fadd(lhs, rhs),
             7 | 8 => b.ins().fsub(lhs, rhs),
             11 | 12 => b.ins().fmul(lhs, rhs),
             15 | 16 => b.ins().fdiv(lhs, rhs),
             _ => unreachable!(),
         };
-        return canonical(b, result, ty);
     }
     match op.opcode {
         1 | 2 => b.ins().iadd(lhs, rhs),
@@ -799,7 +802,10 @@ impl Emitter<'_> {
         } = self;
         let (base, opaque) = (*base, *opaque);
         if let Some(ty) = numeric_type(op.opcode) {
-            let value = number(b, base, op, pc, ty, exit, values.as_ref());
+            let mut value = raw_number(b, base, op, pc, ty, exit, values.as_ref());
+            if float_arithmetic(op.opcode).is_some() {
+                value = canonical(b, value, ty);
+            }
             slots::write(b, base, values.as_ref(), op.dst, value);
             return false;
         }

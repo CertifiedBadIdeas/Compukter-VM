@@ -946,11 +946,15 @@ fn integer_hash_and_reference_return_survive_inline_cuts_and_restore() {
 
 #[test]
 fn batched_loops_restore_at_every_retirement_and_credit_cut() {
-    let image = ExecutionImage::admit(
+    for artifact in [
         fixtures::jit_counted_loop_artifact(false, 98),
-        fixtures::profile(),
-    )
-    .unwrap();
+        fixtures::jit_float_loop_artifact(),
+    ] {
+        check_batched_restoration(ExecutionImage::admit(artifact, fixtures::profile()).unwrap());
+    }
+}
+
+fn check_batched_restoration(image: ExecutionImage) {
     let owner = image
         .code()
         .jit

@@ -111,6 +111,10 @@ impl Cache {
         Some(Self { slots, exit })
     }
 
+    pub(super) fn promoted(&self, offset: u32, ty: Type) -> bool {
+        self.get(offset, ty.bytes()).is_some()
+    }
+
     fn get(&self, offset: u32, width: u32) -> Option<&Slot> {
         self.slots
             .iter()

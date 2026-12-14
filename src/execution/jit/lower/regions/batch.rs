@@ -6,6 +6,7 @@
 //! Rotate a loop so the only branch is at the end of a complete iteration.
 //! Its initial condition, paid entries and interrupted tails keep the normal path.
 use super::*;
+mod floats;
 
 // Small groups also fit short grants. Each rotation covers at most two
 // complete blocks, so even the maximum combined u32 costs fit in an i64.
@@ -81,10 +82,26 @@ impl<'a> Cycle<'a> {
         b: &mut FunctionBuilder<'_>,
         emitter: &mut Emitter<'_>,
         control: Control,
-        exit: Exit,
+        exit: &mut Exit,
         targets: &[(usize, Block)],
         outside: &mut Vec<(Block, Exit)>,
     ) {
+        let pending = floats::Pending::analyze(&self, emitter);
+        // Initial entry may contain raw NaN payloads. Only a backedge from
+        // a completed group owes normalization on the path to exact checks.
+        let dirty = pending.as_ref().map(|_| {
+            let header = b.create_block();
+            for _ in exit.counts {
+                b.append_block_param(header, types::I64);
+            }
+            let flag = b.declare_var(types::I8);
+            let clean = b.ins().iconst(types::I8, 0);
+            b.def_var(flag, clean);
+            b.ins().jump(header, &arguments(exit.counts));
+            b.switch_to_block(header);
+            exit.counts = std::array::from_fn(|i| b.block_params(header)[i]);
+            flag
+        });
         let entry = b.current_block().unwrap();
         let slow = b.create_block();
         let mut ops = 0;
@@ -117,7 +134,14 @@ impl<'a> Cycle<'a> {
         let done = b.ins().iadd_imm_s(completed, 1);
         for r in std::iter::once(self.body).chain(self.test) {
             for pc in r.start..r.end - 1 {
-                assert!(!emitter.operation(b, emitter.plan.ops[pc], pc, None));
+                let op = emitter.plan.ops[pc];
+                if let (Some(_), Some(ty)) = (&pending, float_arithmetic(op.opcode)) {
+                    let cache = emitter.values.as_ref();
+                    let raw = raw_number(b, emitter.base, op, pc, ty, None, cache);
+                    slots::write(b, emitter.base, cache, op.dst, raw);
+                } else {
+                    assert!(!emitter.operation(b, op, pc, None));
+                }
                 #[cfg(test)]
                 if exit.site == 0 {
                     mark_write(b, control.state, pc);
@@ -130,6 +154,10 @@ impl<'a> Cycle<'a> {
             let n = load(b, control.state, types::I64, at);
             let n = b.ins().iadd_imm_s(n, 1);
             store(b, control.state, at, n);
+            if pending.is_some() {
+                let at = std::mem::offset_of!(RunState, deferred_nan) as u32;
+                store(b, control.state, at, n);
+            }
         }
 
         if let Some((condition, when_true, target)) = self.branch {
@@ -151,7 +179,10 @@ impl<'a> Cycle<'a> {
             b.switch_to_block(leave);
             // The final comparison ran, but no work in the next block has
             // been paid. Publish the exact completed prefix to its normal edge.
-            let destination = edge(b, target, exit, targets, outside);
+            if let Some(values) = &pending {
+                values.normalize(b, emitter);
+            }
+            let destination = edge(b, target, *exit, targets, outside);
             let retired = b.ins().imul_imm_s(done, ops);
             let spent = b.ins().imul_imm_s(done, cost);
             let count = b.ins().imul_imm_s(done, blocks);
@@ -174,7 +205,21 @@ impl<'a> Cycle<'a> {
             b.ins().iadd_imm_s(fixed, BATCH * cost),
             b.ins().iadd_imm_s(entered, BATCH * blocks),
         ];
+        if let Some(flag) = dirty {
+            let one = b.ins().iconst(types::I8, 1);
+            b.def_var(flag, one);
+        }
         b.ins().jump(entry, &arguments(totals));
         b.switch_to_block(slow);
+        if let (Some(values), Some(flag)) = (pending, dirty) {
+            let fix = b.create_block();
+            let ready = b.create_block();
+            let owed = b.use_var(flag);
+            b.ins().brif(owed, fix, &[], ready, &[]);
+            b.switch_to_block(fix);
+            values.normalize(b, emitter);
+            b.ins().jump(ready, &[]);
+            b.switch_to_block(ready);
+        }
     }
 }

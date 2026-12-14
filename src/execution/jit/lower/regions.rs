@@ -224,6 +224,8 @@ pub(in crate::execution) struct RunState {
     written: [u64; 2],
     #[cfg(test)]
     batched: u64,
+    #[cfg(test)]
+    deferred_nan: u64,
 }
 impl RunState {
     pub(in crate::execution) fn new(
@@ -246,6 +248,8 @@ impl RunState {
             written: [0; 2],
             #[cfg(test)]
             batched: 0,
+            #[cfg(test)]
+            deferred_nan: 0,
         }
     }
 }
@@ -722,7 +726,7 @@ fn emit_graph(
         };
         if block_budget {
             if let Some(cycle) = batch::Cycle::find(plan, region) {
-                cycle.emit(b, emitter, control, exit, targets, &mut outside);
+                cycle.emit(b, emitter, control, &mut exit, targets, &mut outside);
             }
         }
         let stopped = b
@@ -1472,6 +1476,98 @@ mod tests {
             assert_eq!(state.remaining, credit - completed * cost);
             assert_eq!(state.fixed, u64::MAX - (rounds - completed) * cost);
             assert_eq!(state.batched, if delta < 0 { 0 } else { rounds });
+        }
+    }
+
+    #[test]
+    fn floating_cycles_preserve_raw_copies_and_arithmetic_bits() {
+        let image =
+            ExecutionImage::admit(fixtures::jit_numeric_loop_artifact(), fixtures::profile())
+                .unwrap();
+        let op = |opcode, dst, lhs, rhs| Operation {
+            opcode,
+            dst,
+            lhs,
+            rhs,
+        };
+        let jump = op(JUMP, 0, 0, 0);
+        let add = op(4, 16, 0, 8);
+        let copy = op(COPY64, 24, 16, 0);
+        for (deferred, ops) in [
+            (
+                true,
+                vec![
+                    add,
+                    copy,
+                    op(24, 32, 24, 0),
+                    op(28, 40, 0, 0),
+                    op(16, 48, 32, 8),
+                    op(3, 56, 0, 8),
+                    op(23, 60, 56, 0),
+                    jump,
+                ],
+            ),
+            // Integer use, partial overlap and changing
+            // loop-carried provenance must take the conservative path.
+            (false, vec![add, op(2, 24, 16, 8), jump]),
+            (false, vec![add, op(COPY32, 24, 20, 0), jump]),
+            (false, vec![copy, add, op(28, 32, 24, 0), jump]),
+        ] {
+            let code = crate::execution::prepared::tests::simple_code(&ops);
+            let compiled = linear(&code, ops.len());
+            for bits in [
+                0_u64,
+                1,
+                0x3ff0_0000_3f80_0000,
+                0x8000_0000_0000_0000,
+                0x7ff0_0000_0000_0000,
+                0xfff0_1234_5678_1234,
+                0xfff8_0000_7f80_1234,
+            ] {
+                for rounds in [9, 17, 18] {
+                    let mut a = backed_arena(64);
+                    let mut b = backed_arena(64);
+                    let reservation = FrameReservation {
+                        base: 0,
+                        byte_len: 64,
+                    };
+                    let mut reference = a.prepared_frame(reservation).unwrap();
+                    let mut candidate = b.prepared_frame(reservation).unwrap();
+                    for chunk in reference.jit_bytes().as_chunks_mut::<8>().0 {
+                        chunk.copy_from_slice(&bits.to_le_bytes());
+                    }
+                    candidate.jit_bytes().copy_from_slice(reference.jit_bytes());
+                    for _ in 0..rounds {
+                        let run = execute_run(
+                            &code,
+                            &mut reference,
+                            0,
+                            0,
+                            ops.len(),
+                            RunBudget {
+                                limit: 100,
+                                headroom: 100,
+                            },
+                            |_, _| unreachable!(),
+                        );
+                        assert!(matches!(run.end, RunEnd::Branch(0)));
+                    }
+                    let mut heap = Heap::new(&image.storage_plan()).unwrap();
+                    let limit = rounds * ops.len() as u64;
+                    let result = compiled.execute_region(
+                        &mut candidate,
+                        HeapAccess {
+                            image: &image,
+                            heap: &mut heap,
+                        },
+                        RunState::new(limit, limit, 999, 0, 0),
+                    );
+                    assert_eq!(result.run.state.attempts, limit);
+                    assert!(result.run.state.batched >= batch::BATCH as u64);
+                    assert_eq!(result.run.state.deferred_nan != 0, deferred);
+                    assert_eq!(candidate.jit_bytes(), reference.jit_bytes());
+                }
+            }
         }
     }
 
