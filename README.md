@@ -378,6 +378,13 @@ that removes at least two dispatcher transitions on every exit path. Short
 bridges before lifecycle operations retain the prefix tier. Inlining an eligible
 direct call can also justify a region by removing both dispatch transitions. These are generic
 profitability rules; no Guest function or benchmark identity is special-cased.
+When a nested call cannot expand or has no native return, the planner can try
+one alternative under the same limits. It leaves the enclosing non-entry
+block to the interpreter, before charging that block or executing any of its
+instructions. It keeps at most twelve candidate block IDs. The alternative
+must include more outer blocks on native cycles than the original, so a tie
+keeps the original call paths. Only the selected plan enters the compiler queue.
+
 Regions reuse the same slots, queue and module reservations; unsupported
 successors exit to the ordinary executor before their block cost is paid.
 

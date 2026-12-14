@@ -30,6 +30,34 @@ pub(super) struct Call {
     pub site: usize,
 }
 
+// Hints survive a declined expansion; its instructions and costs never do.
+// Only the second pass can turn these hints into unpaid side exits.
+pub(super) enum SideExits<'a> {
+    Discover(&'a mut Vec<usize>),
+    Omit(&'a [usize]),
+}
+
+impl SideExits<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Discover(ids) => ids.len(),
+            Self::Omit(ids) => ids.len(),
+        }
+    }
+
+    fn observe(&mut self, id: usize, prior: usize, child: Option<&Call>) {
+        let Self::Discover(ids) = self else { return };
+        // Keep the innermost useful exit when a failed call propagates.
+        if ids.len() == prior
+            && prior < MAX_CALLS
+            && !ids.contains(&id)
+            && child.is_none_or(|call| call.returns.is_empty())
+        {
+            ids.push(id);
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Expansion {
     pub ops: usize,
@@ -48,6 +76,7 @@ impl Plan {
         first: usize,
         outer: usize,
         limits: &mut Expansion,
+        exits: &mut SideExits<'_>,
     ) -> Option<Call> {
         let pc = first + self.ops.len();
         let block = image.block(id)?;
@@ -57,7 +86,7 @@ impl Plan {
         }
         let mut next = *limits;
         next.ops += 1;
-        let mut call = Call::read(image, id, pc, 0, &mut next)?;
+        let mut call = Call::read(image, id, pc, 0, &mut next, exits)?;
         // Another call may follow immediately. Its marker is a valid
         // paid continuation even if the next expansion is declined.
         let suffix = if pc + 1 < block.instruction_count
@@ -148,6 +177,7 @@ impl Call {
         instruction: usize,
         depth: usize,
         limits: &mut Expansion,
+        exits: &mut SideExits<'_>,
     ) -> Option<Self> {
         if depth >= MAX_DEPTH || limits.calls >= MAX_CALLS {
             return None;
@@ -245,7 +275,8 @@ impl Call {
             }
             // Never execute the prefix of an omitted block. A branch to it
             // materializes the active frames at PC zero before any effects.
-            if block.instruction_count > MAX_BODY
+            if matches!(exits, SideExits::Omit(ids) if ids.contains(&block_id))
+                || block.instruction_count > MAX_BODY
                 || (0..block.instruction_count).any(|pc| {
                     image
                         .code()
@@ -288,7 +319,12 @@ impl Call {
                         | ResolvedInstruction::PreparedDispatch { .. }
                             if !last =>
                         {
-                            let mut child = Self::read(image, block_id, pc, depth + 1, limits)?;
+                            let prior = exits.len();
+                            let child = Self::read(image, block_id, pc, depth + 1, limits, exits);
+                            if block_id != callee.first_block {
+                                exits.observe(block_id, prior, child.as_ref());
+                            }
+                            let mut child = child?;
                             child.pc = body.ops.len();
                             body.has_heap |= child.body.has_heap;
                             body.call_marker(&child);

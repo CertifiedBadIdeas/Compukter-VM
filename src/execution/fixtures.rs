@@ -9770,7 +9770,7 @@ pub(super) fn jit_checked_index_artifact(diamond: bool) -> VerifiedArtifact {
 }
 
 #[cfg(all(test, feature = "baseline-jit"))]
-pub(super) fn jit_validation_artifact() -> VerifiedArtifact {
+pub(super) fn jit_validation_artifact(nested_calls: usize) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         use Instruction::*;
         let int = primitive(1);
@@ -9806,78 +9806,116 @@ pub(super) fn jit_validation_artifact() -> VerifiedArtifact {
         m.functions[0].block_count = 2;
         m.functions[1].block_count = 3;
         m.declared_functions = 2;
-        install_owned_blocks(
-            artifact,
-            vec![
-                (
-                    FunctionId(0),
-                    vec![
-                        Const {
-                            dst: 0,
-                            constant: 0,
-                        },
-                        Const {
-                            dst: 1,
-                            constant: 1,
-                        },
-                        Const {
-                            dst: 2,
-                            constant: 2,
-                        },
-                        Jump { target: 1 },
-                    ],
-                ),
-                (
-                    FunctionId(0),
-                    vec![
-                        Add {
-                            form: 1,
-                            dst: 0,
-                            lhs: 0,
-                            rhs: 1,
-                        },
-                        Less {
-                            form: 1,
-                            dst: 3,
-                            lhs: 0,
-                            rhs: 2,
-                        },
-                        CallDirect {
-                            dst: u16::MAX,
-                            function_ref: 1,
-                            args: Box::new([3]),
-                        },
-                        Jump { target: 1 },
-                    ],
-                ),
-                (
-                    FunctionId(1),
-                    vec![
-                        Const {
-                            dst: 1,
-                            constant: 3,
-                        },
-                        Branch {
-                            condition: 0,
-                            true_block: 3,
-                            false_block: 4,
-                        },
-                    ],
-                ),
-                (FunctionId(1), vec![Return { value: u16::MAX }]),
-                (
-                    FunctionId(1),
-                    vec![
-                        NewArray {
-                            dst: 2,
-                            type_ref: 2,
-                            length: 1,
-                        },
-                        Return { value: u16::MAX },
-                    ],
-                ),
-            ],
-        );
+        let mut blocks = vec![
+            (
+                FunctionId(0),
+                vec![
+                    Const {
+                        dst: 0,
+                        constant: 0,
+                    },
+                    Const {
+                        dst: 1,
+                        constant: 1,
+                    },
+                    Const {
+                        dst: 2,
+                        constant: 2,
+                    },
+                    Jump { target: 1 },
+                ],
+            ),
+            (
+                FunctionId(0),
+                vec![
+                    Add {
+                        form: 1,
+                        dst: 0,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Less {
+                        form: 1,
+                        dst: 3,
+                        lhs: 0,
+                        rhs: 2,
+                    },
+                    CallDirect {
+                        dst: u16::MAX,
+                        function_ref: 1,
+                        args: Box::new([3]),
+                    },
+                    Jump { target: 1 },
+                ],
+            ),
+            (
+                FunctionId(1),
+                vec![
+                    Const {
+                        dst: 1,
+                        constant: 3,
+                    },
+                    Branch {
+                        condition: 0,
+                        true_block: 3,
+                        false_block: 4,
+                    },
+                ],
+            ),
+            (FunctionId(1), vec![Return { value: u16::MAX }]),
+            (
+                FunctionId(1),
+                vec![
+                    NewArray {
+                        dst: 2,
+                        type_ref: 2,
+                        length: 1,
+                    },
+                    Return { value: u16::MAX },
+                ],
+            ),
+        ];
+        if nested_calls > 0 {
+            // Seven validation calls, each with a nested allocation path, would
+            // exceed the twelve-site limit before reaching the loop backedge.
+            let repeat = &mut blocks[1].1;
+            for _ in 1..nested_calls {
+                repeat.insert(
+                    2,
+                    CallDirect {
+                        dst: u16::MAX,
+                        function_ref: 1,
+                        args: Box::new([3]),
+                    },
+                );
+            }
+            m.types.push(function_type(unit, vec![int]));
+            m.declared_types += 1;
+            m.functions.push(function(3, 1, vec![int, array], 5));
+            m.functions[2].block_count = 2;
+            m.declared_functions += 1;
+            blocks[4].1 = vec![
+                CallDirect {
+                    dst: u16::MAX,
+                    function_ref: 2,
+                    args: Box::new([1]),
+                },
+                Return { value: u16::MAX },
+            ];
+            blocks.push((FunctionId(2), vec![Jump { target: 6 }]));
+            blocks.push((
+                FunctionId(2),
+                vec![
+                    NewArray {
+                        dst: 1,
+                        type_ref: 2,
+                        length: 0,
+                    },
+                    Return { value: u16::MAX },
+                ],
+            ));
+        }
+        install_owned_blocks(artifact, blocks);
         artifact.modules[0].blocks[1].flags = 1;
         configure_stack(artifact, 4, 3);
     })

@@ -890,8 +890,20 @@ fn guarded_dispatch_preserves_overrides_nulls_and_every_budget_cut() {
 
 #[test]
 fn validation_failure_enters_cold_block_once_with_live_callee() {
-    let image =
-        ExecutionImage::admit(fixtures::jit_validation_artifact(), fixtures::profile()).unwrap();
+    check_validation_exit(0, 24);
+}
+
+#[test]
+fn nested_exit_leaves_room_for_the_backedge_and_restores_the_live_callee() {
+    check_validation_exit(7, 64);
+}
+
+fn check_validation_exit(nested_calls: usize, max_cut: u32) {
+    let image = ExecutionImage::admit(
+        fixtures::jit_validation_artifact(nested_calls),
+        fixtures::profile(),
+    )
+    .unwrap();
     let owner = image
         .code()
         .jit
@@ -899,11 +911,8 @@ fn validation_failure_enters_cold_block_once_with_live_callee() {
     for slot in &owner.slots {
         slot.progress.store(FINISHED, Ordering::Relaxed);
     }
-    let compiled = lower::compile(
-        lower::Plan::region(&image, 1).unwrap(),
-        Reservation::acquire().unwrap(),
-    )
-    .unwrap();
+    let plan = lower::Plan::region(&image, 1).unwrap();
+    let compiled = lower::compile(plan, Reservation::acquire().unwrap()).unwrap();
     assert_eq!(compiled.depth, 1);
     let key = image.block(1).unwrap().code_start;
     owner.slots[owner.claim(key).unwrap()]
@@ -911,7 +920,7 @@ fn validation_failure_enters_cold_block_once_with_live_callee() {
         .set(Arc::new(compiled))
         .unwrap();
     for budget in [image.minimum_slice_cost(), 1024] {
-        for limit in 0..=24 {
+        for limit in 0..=max_cut {
             let mut reference = Machine::new_untraced(image.clone()).unwrap();
             let mut candidate = Machine::new_untraced(image.clone()).unwrap();
             candidate.jit_enabled = true;
@@ -941,7 +950,7 @@ fn validation_failure_enters_cold_block_once_with_live_callee() {
                 candidate.restore_checkpoint_state(&mut reader).unwrap();
                 reader.finish().unwrap();
             }
-            if budget == 1024 && limit == 24 {
+            if budget == 1024 && limit == max_cut {
                 let after = statistics(image.code());
                 assert_eq!(after.hits - before.hits, 1);
                 assert_eq!(after.attempts - before.attempts, 5);

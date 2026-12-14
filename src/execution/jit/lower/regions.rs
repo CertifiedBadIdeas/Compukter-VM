@@ -9,6 +9,9 @@ mod shortcut;
 use super::*;
 use crate::execution::image::ExecutionImage;
 use cranelift_codegen::ir::Block;
+use inline::SideExits;
+
+const MAX_REGION_BLOCKS: usize = 16;
 
 // A cold compilation choice, absent from the generated hot path.
 #[cfg(feature = "guest-benchmark")]
@@ -50,6 +53,54 @@ impl Plan {
         entry: usize,
         instruction: usize,
     ) -> Option<Self> {
+        let mut exits = Vec::new();
+        let plan = Self::build_region(image, entry, instruction, SideExits::Discover(&mut exits))?;
+        if exits.is_empty() {
+            return Some(plan);
+        }
+        // A loop may already close around, but not through, a nested loop.
+        // Retry at most once and publish only the winner to the JIT worker.
+        let Some(alternative) =
+            Self::build_region(image, entry, instruction, SideExits::Omit(&exits))
+        else {
+            return Some(plan);
+        };
+        if Self::cycle_coverage(&alternative.successors())
+            > Self::cycle_coverage(&plan.successors())
+        {
+            return Some(alternative);
+        }
+        Some(plan)
+    }
+
+    // Every region block is reached from the entry. A block lies on a cycle
+    // exactly when its non-empty transitive closure reaches itself.
+    fn cycle_coverage(edges: &[Vec<Option<usize>>]) -> usize {
+        const { assert!(MAX_REGION_BLOCKS <= u16::BITS as usize) };
+        let mut reach = [0u16; MAX_REGION_BLOCKS];
+        for (i, successors) in edges.iter().enumerate() {
+            for j in successors.iter().flatten() {
+                reach[i] |= 1 << j;
+            }
+        }
+        for k in 0..edges.len() {
+            for i in 0..edges.len() {
+                if reach[i] & (1 << k) != 0 {
+                    reach[i] |= reach[k];
+                }
+            }
+        }
+        (0..edges.len())
+            .filter(|&i| reach[i] & (1 << i) != 0)
+            .count()
+    }
+
+    fn build_region(
+        image: &ExecutionImage,
+        entry: usize,
+        instruction: usize,
+        mut exits: SideExits<'_>,
+    ) -> Option<Self> {
         let function = image.block(entry)?.function;
         let mut result = Plan::default();
         let mut limits = inline::Expansion::default();
@@ -69,7 +120,7 @@ impl Plan {
             if first_instruction == 0 {
                 seen.push(id);
             }
-            if result.region.len() == 16
+            if result.region.len() == MAX_REGION_BLOCKS
                 || limits.blocks >= inline::MAX_EXPANDED_BLOCKS
                 || limits.ops == inline::MAX_EXPANDED_OPS
                 || result.ops.len() == MAX_OPS
@@ -99,9 +150,14 @@ impl Plan {
             limits.ops += prefix.ops.len();
             // The suffix can itself stop at another call in this block.
             // Charge each expansion and its new suffix exactly once.
-            while let Some(mut call) =
-                prefix.extend_call(image, id, first_instruction, result.ops.len(), &mut limits)
-            {
+            while let Some(mut call) = prefix.extend_call(
+                image,
+                id,
+                first_instruction,
+                result.ops.len(),
+                &mut limits,
+                &mut exits,
+            ) {
                 call.pc += result.ops.len();
                 result.calls.push(call);
             }
@@ -153,11 +209,7 @@ impl Plan {
             && (!result.calls.is_empty() || (connected && result.worth_compiling())))
         .then_some(result)
     }
-    // Native region entry/accounting has a fixed cost. Avoid short acyclic
-    // bridges before lifecycle operations: they add native invocations without
-    // amortizing that cost. Cycles amortize across iterations; acyclic plans must
-    // remove at least two dispatcher transitions on every path to an exit.
-    fn worth_compiling(&self) -> bool {
+    fn successors(&self) -> Vec<Vec<Option<usize>>> {
         let successors = |index: usize| {
             let last = self.ops[self.region[index].end - 1];
             let targets = match last.opcode {
@@ -174,24 +226,16 @@ impl Plan {
                 })
                 .collect::<Vec<_>>()
         };
-        let edges: Vec<_> = (0..self.region.len()).map(successors).collect();
-        fn cyclic(index: usize, edges: &[Vec<Option<usize>>], colors: &mut [u8]) -> bool {
-            if colors[index] == 1 {
-                return true;
-            }
-            if colors[index] == 2 {
-                return false;
-            }
-            colors[index] = 1;
-            for &next in edges[index].iter().flatten() {
-                if cyclic(next, edges, colors) {
-                    return true;
-                }
-            }
-            colors[index] = 2;
-            false
-        }
-        if cyclic(0, &edges, &mut vec![0; edges.len()]) {
+        (0..self.region.len()).map(successors).collect()
+    }
+
+    // Native region entry/accounting has a fixed cost. Avoid short acyclic
+    // bridges before lifecycle operations: they add native invocations without
+    // amortizing that cost. Cycles amortize across iterations; acyclic plans must
+    // remove at least two dispatcher transitions on every path to an exit.
+    fn worth_compiling(&self) -> bool {
+        let edges = self.successors();
+        if Self::cycle_coverage(&edges) != 0 {
             return true;
         }
         let mut distance = vec![usize::MAX; edges.len()];
@@ -1506,6 +1550,47 @@ mod tests {
                     failure.is_none() && expected.attempts == limit
                 );
                 assert_eq!(reference.jit_bytes(), candidate.jit_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn loop_coverage_counts_both_arms_but_not_approach_or_exit() {
+        // Entry -> header -> outer latch -> header, with an optional inner loop.
+        let mut edges = vec![
+            vec![Some(1)],
+            vec![Some(2), Some(3)],
+            vec![Some(1), Some(5)],
+            vec![Some(4)],
+            vec![None],
+            vec![None],
+        ];
+        assert_eq!(Plan::cycle_coverage(&edges), 2);
+        edges[4] = vec![Some(3), Some(2)];
+        assert_eq!(Plan::cycle_coverage(&edges), 4);
+    }
+
+    #[test]
+    fn nested_exits_are_deferred_only_when_they_recover_a_cycle() {
+        for calls in [1, 7] {
+            let image = ExecutionImage::admit(
+                fixtures::jit_validation_artifact(calls),
+                fixtures::profile(),
+            )
+            .unwrap();
+            let mut candidates = Vec::new();
+            let original =
+                Plan::build_region(&image, 1, 0, SideExits::Discover(&mut candidates)).unwrap();
+            assert_eq!(candidates, [4]);
+            assert_eq!(
+                Plan::cycle_coverage(&original.successors()),
+                usize::from(calls == 1)
+            );
+            let plan = Plan::region(&image, 1).unwrap();
+            assert_eq!(Plan::cycle_coverage(&plan.successors()), 1);
+            assert_eq!(plan.calls.len(), calls);
+            for call in &plan.calls {
+                assert_eq!(call.body.region.iter().any(|b| b.id == 4), calls == 1);
             }
         }
     }
