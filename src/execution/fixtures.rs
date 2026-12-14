@@ -8808,6 +8808,11 @@ pub(crate) fn jit_heap_loop_artifact() -> VerifiedArtifact {
 
 #[cfg(feature = "baseline-jit")]
 pub(super) fn jit_connected_loop_artifact(fault: bool) -> VerifiedArtifact {
+    jit_counted_loop_artifact(fault, 7)
+}
+
+#[cfg(feature = "baseline-jit")]
+pub(super) fn jit_counted_loop_artifact(fault: bool, bound: i32) -> VerifiedArtifact {
     let mut body = vec![Instruction::Add {
         form: 1,
         dst: 0,
@@ -8853,7 +8858,7 @@ pub(super) fn jit_connected_loop_artifact(fault: bool) -> VerifiedArtifact {
             primitive(5),
             primitive(1),
         ],
-        vec![Constant::I32(0), Constant::I32(1), Constant::I32(7)],
+        vec![Constant::I32(0), Constant::I32(1), Constant::I32(bound)],
         vec![
             (
                 1,

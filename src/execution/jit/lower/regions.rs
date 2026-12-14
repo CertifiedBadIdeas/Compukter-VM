@@ -4,6 +4,7 @@
  * Licensed under the Apache License, Version 2.0.
  */
 //! Same-function CFG plans and invocation-local deterministic accounting.
+mod batch;
 use super::*;
 use crate::execution::image::ExecutionImage;
 use cranelift_codegen::ir::Block;
@@ -221,6 +222,8 @@ pub(in crate::execution) struct RunState {
     pub instruction: u64,
     #[cfg(test)]
     written: [u64; 2],
+    #[cfg(test)]
+    batched: u64,
 }
 impl RunState {
     pub(in crate::execution) fn new(
@@ -241,6 +244,8 @@ impl RunState {
             instruction: 0,
             #[cfg(test)]
             written: [0; 2],
+            #[cfg(test)]
+            batched: 0,
         }
     }
 }
@@ -649,6 +654,14 @@ fn emit_call(
     }
 }
 
+#[cfg(test)]
+fn mark_write(b: &mut FunctionBuilder<'_>, state: Value, pc: usize) {
+    let offset = (std::mem::offset_of!(RunState, written) + (pc / 64) * 8) as u32;
+    let value = load(b, state, types::I64, offset);
+    let value = b.ins().bor_imm_s(value, (1_u64 << (pc % 64)) as i64);
+    store(b, state, offset, value);
+}
+
 fn emit_graph(
     b: &mut FunctionBuilder<'_>,
     emitter: &mut Emitter<'_>,
@@ -707,6 +720,11 @@ fn emit_graph(
             publish,
             site,
         };
+        if block_budget {
+            if let Some(cycle) = batch::Cycle::find(plan, region) {
+                cycle.emit(b, emitter, control, exit, targets, &mut outside);
+            }
+        }
         let stopped = b
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, exit.counts[0], limit);
@@ -802,10 +820,7 @@ fn emit_graph(
             assert!(!emitter.operation(b, op, pc, Some(exit)));
             #[cfg(test)]
             if site == 0 {
-                let offset = (std::mem::offset_of!(RunState, written) + (pc / 64) * 8) as u32;
-                let value = load(b, state, types::I64, offset);
-                let value = b.ins().bor_imm_s(value, (1_u64 << (pc % 64)) as i64);
-                store(b, state, offset, value);
+                mark_write(b, state, pc);
             }
             // A variable-length call invalidates the segment budget proof.
             // Resume after the call if the remaining suffix no longer fits.
@@ -1411,9 +1426,73 @@ mod tests {
     }
 
     #[test]
+    fn self_loop_never_precharges_the_paid_entry_or_an_overflowing_batch() {
+        let image =
+            ExecutionImage::admit(fixtures::jit_numeric_loop_artifact(), fixtures::profile())
+                .unwrap();
+        let compiled = compile(
+            Plan::region(&image, 0).unwrap(),
+            Reservation::acquire().unwrap(),
+        )
+        .unwrap();
+        let block = image.block(0).unwrap();
+        let ops = block.instruction_count as u64;
+        let cost = block.fixed_cost as u64;
+        let rounds = batch::BATCH as u64;
+        let required = cost * rounds;
+        for delta in [-1, 0, 1] {
+            let credit = required.checked_add_signed(delta).unwrap();
+            let mut arena = backed_arena(32);
+            let mut frame = arena
+                .prepared_frame(FrameReservation {
+                    base: 0,
+                    byte_len: 32,
+                })
+                .unwrap();
+            let mut heap = Heap::new(&image.storage_plan()).unwrap();
+            let result = compiled.execute_region(
+                &mut frame,
+                HeapAccess {
+                    image: &image,
+                    heap: &mut heap,
+                },
+                RunState::new(
+                    (rounds + 1) * ops,
+                    (rounds + 1) * ops,
+                    credit as u32,
+                    u64::MAX - required,
+                    u64::MAX - rounds,
+                ),
+            );
+            let state = result.run.state;
+            let completed = (credit / cost).min(rounds);
+            assert!(result.run.exhausted && result.run.failure.is_none());
+            assert_eq!(state.attempts, (completed + 1) * ops);
+            assert_eq!(state.blocks, u64::MAX - (rounds - completed));
+            assert_eq!(state.remaining, credit - completed * cost);
+            assert_eq!(state.fixed, u64::MAX - (rounds - completed) * cost);
+            assert_eq!(state.batched, if delta < 0 { 0 } else { rounds });
+        }
+    }
+
+    #[test]
+    fn fallible_arithmetic_stays_on_precise_path() {
+        let image = ExecutionImage::admit(
+            fixtures::jit_connected_loop_artifact(true),
+            fixtures::profile(),
+        )
+        .unwrap();
+        let plan = Plan::region(&image, 0).unwrap();
+        assert!(plan
+            .region
+            .iter()
+            .all(|body| batch::Cycle::find(&plan, body).is_none()));
+    }
+
+    #[test]
     fn connected_accounting_overflow_and_headroom_precede_guest_effects() {
         let image = ExecutionImage::admit(
-            fixtures::jit_connected_loop_artifact(false),
+            fixtures::jit_counted_loop_artifact(false, 98),
             fixtures::profile(),
         )
         .unwrap();
@@ -1423,15 +1502,28 @@ mod tests {
         )
         .unwrap();
         let mut saw_native_then_tail = false;
+        // Five setup instructions and three for the initial condition.
+        // Each rotation then executes two body ops and three condition ops.
+        let first = 8 + 5 * batch::BATCH as u64;
+        let last = 8 + 5 * 97;
+        let cuts = || {
+            (0..=24)
+                .chain(first - 2..=first + 2)
+                .chain(last - 4..=last + 2)
+                .chain([1000])
+        };
+        let mut most_batched = 0;
         for (fixed, blocks) in [
             (0, 0),
             (u64::MAX, 0),
             (u64::MAX - 8, 0),
             (0, u64::MAX),
             (0, u64::MAX - 2),
+            (0, u64::MAX - 65),
+            (u64::MAX - 200, 0),
         ] {
-            for limit in 0..=24 {
-                for headroom in 0..=24 {
+            for limit in cuts() {
+                for headroom in cuts() {
                     let mut arena = backed_arena(128);
                     let mut frame = arena
                         .prepared_frame(FrameReservation {
@@ -1528,6 +1620,7 @@ mod tests {
                             heap: &mut heap,
                         },
                     );
+                    most_batched = most_batched.max(actual.state.batched);
                     assert!(native_attempts <= actual.state.attempts);
                     saw_native_then_tail |=
                         native_attempts > 0 && native_attempts < actual.state.attempts;
@@ -1558,6 +1651,10 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            most_batched, 97,
+            "all complete rotations, including the final partial batch"
+        );
         assert!(
             saw_native_then_tail,
             "cuts must exercise materialization before an interpreted tail"

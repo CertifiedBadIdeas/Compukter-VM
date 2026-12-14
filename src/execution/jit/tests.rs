@@ -943,3 +943,69 @@ fn integer_hash_and_reference_return_survive_inline_cuts_and_restore() {
     }
     assert!(statistics(image.code()).hits > 0);
 }
+
+#[test]
+fn batched_loops_restore_at_every_retirement_and_credit_cut() {
+    let image = ExecutionImage::admit(
+        fixtures::jit_counted_loop_artifact(false, 98),
+        fixtures::profile(),
+    )
+    .unwrap();
+    let owner = image
+        .code()
+        .jit
+        .get_or_init(|| Arc::new(JitState::default()));
+    for slot in &owner.slots {
+        slot.progress.store(FINISHED, Ordering::Relaxed);
+    }
+    for id in 0..3 {
+        let plan = lower::Plan::region(&image, id).unwrap();
+        let compiled = lower::compile(plan, Reservation::acquire().unwrap()).unwrap();
+        let key = image.block(id).unwrap().code_start;
+        owner.slots[owner.claim(key).unwrap()]
+            .native
+            .set(Arc::new(compiled))
+            .unwrap();
+    }
+    let fresh = |jit| {
+        let mut vm = Machine::new_untraced(image.clone()).unwrap();
+        vm.jit_enabled = jit;
+        vm.start(&[]).unwrap();
+        vm
+    };
+    // Sweep each limit independently. Restart at a different tier, then
+    // finish in native code to catch double payment of the interrupted block.
+    for cut in 0..=500 {
+        for (limit, credit) in [(cut, 4096), (4096, cut + image.minimum_slice_cost())] {
+            let mut reference = fresh(false);
+            let mut candidate = fresh(true);
+            let mut finished = false;
+            for (step, (limit, credit)) in [(limit, credit), (3, 4096), (4096, 4096)]
+                .into_iter()
+                .enumerate()
+            {
+                let run = |vm: &mut Machine| {
+                    vm.run_slice_with_retirement_limit(credit, 8, limit)
+                        .unwrap()
+                };
+                let expected = run(&mut reference);
+                assert_eq!(expected, run(&mut candidate));
+                let bytes = checkpoint(&candidate);
+                assert!(
+                    checkpoint(&reference) == bytes,
+                    "cut={cut} limit={limit} credit={credit} step={step}"
+                );
+                if expected.is_terminal() {
+                    finished = true;
+                    break;
+                }
+                let mut reader = Reader::new(&bytes, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+                candidate = fresh(step != 0);
+                candidate.restore_checkpoint_state(&mut reader).unwrap();
+                reader.finish().unwrap();
+            }
+            assert!(finished);
+        }
+    }
+    assert!(statistics(image.code()).hits > 0);
+}

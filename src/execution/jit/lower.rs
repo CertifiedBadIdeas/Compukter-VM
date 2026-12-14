@@ -55,6 +55,13 @@ pub(super) fn numeric_type(opcode: u32) -> Option<Type> {
     Some([types::I32, types::I64, types::F32, types::F64][form as usize])
 }
 
+// These opcodes have no trap, storage, call or control-flow side exits.
+fn pure_scalar(opcode: u32) -> bool {
+    matches!(opcode, COPY32 | COPY64 | IMMEDIATE32 | IMMEDIATE64 | NOP)
+        || (numeric_type(opcode).is_some()
+            && !matches!(opcode, 13 | 14 | 17 | 18 | 105 | 106 | 109 | 110))
+}
+
 fn heap_kind(opcode: u32) -> Option<u32> {
     // Only array loads use the NON_NULL flag; reject other unknown flag bits.
     match opcode {

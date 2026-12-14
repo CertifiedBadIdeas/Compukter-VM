@@ -409,6 +409,19 @@ instruction counts; neither a second block charge nor a duplicate native slow
 body is introduced. `jit-no-block-budget-untraced` keeps per-instruction native
 budget checks as a cold benchmark control. Native-attempt telemetry excludes
 instructions handled by the interpreted tail.
+
+For short, non-trapping arithmetic loops the compiler can rotate a body and
+its condition into a single path with the decision at the end. A one-block
+backedge also qualifies. The initial test and a continuation inside an
+already paid block use the normal path. At an unpaid entry the generated code
+checks whether up to eight complete iterations fit both the retirement and
+work limits, including counter headroom. It debits only completed iterations,
+including the final comparison on an early exit. A failed check transfers
+to the original per-block guards before any guest effect or charge.
+The path excludes calls, heap access, possibly trapping arithmetic and
+branches without an immediately proven Boolean. No batch state survives
+the native invocation.
+
 An invocation-local stack record publishes remaining budget, exact block/instruction,
 attempts and fixed/block counters on every exit. Traced sessions retain the ordinary
 trace-preserving path; no native state is persisted. Checked division, Bool/Char and branch

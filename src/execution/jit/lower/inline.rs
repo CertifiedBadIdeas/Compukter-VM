@@ -381,11 +381,7 @@ impl Call {
     pub fn fast(&self) -> bool {
         self.body.region.len() == 1
             && self.body.calls.is_empty()
-            && self.body.ops.iter().all(|op| {
-                matches!(op.opcode, COPY32 | COPY64 | IMMEDIATE32 | IMMEDIATE64 | NOP)
-                    || (numeric_type(op.opcode).is_some()
-                        && !matches!(op.opcode, 13 | 14 | 17 | 18 | 105 | 106 | 109 | 110))
-            })
+            && self.body.ops.iter().all(|op| pure_scalar(op.opcode))
     }
 
     pub fn enter(
