@@ -556,13 +556,20 @@ dispatch table. The interpreter checks the actual class before reusing the
 argument transfers. A mismatch uses the original registers and dynamic
 lookup, including overrides.
 
-The JIT keeps 64 receiver samples per shared image, each containing a
-code offset and a runtime type ID. Interpreted dispatch can supply a
-monomorphic candidate even when the declared class has overrides or an
-interface has multiple implementations. A type change invalidates that
-sample for future compilation. Colliding sites get no sample. Hints contain
-no object handles, never enter checkpoints and cannot authorize a call.
-The compiler resolves the target and argument layout from the image.
+The JIT keeps a 1 KiB receiver profile per shared image. Each of 64
+slots belongs to one code offset and records the first three distinct
+runtime type IDs observed there. A colliding site gets no sample. Hints
+contain no object handles, never enter checkpoints and cannot authorize
+a call. The compiler resolves each candidate against the immutable
+dispatch table and derives argument transfers from its own frame layout.
+Every accepted target counts against the shared expansion limits. Failed
+attempts also count against a separate planning limit of 36 per pass.
+
+A polymorphic site checks cached non-null receiver identities for all
+its targets before consulting the heap. This cache lasts for one native
+invocation. Only the selected method contributes to the Guest counters.
+An unobserved, unsupported or fourth type can still use ordinary dispatch.
+Already compiled regions keep their original guarded targets.
 Native code checks the live managed receiver
 before charging the call or writing its frame. Inside a paid block a miss
 resumes at the call instruction. If a dispatch opens a successor or an
@@ -570,7 +577,7 @@ inlined child block, the guard runs before block payment. A miss there
 resumes at PC zero with all active frames intact. The initial native
 entry still needs a supported prefix before the first call.
 
-A region can inline up to twelve call sites. The first four levels allow
+A region can inline up to twelve call targets. The first four levels allow
 control flow. Levels five through eight require single-block callees.
 Several calls can share a paid outer block, including adjacent calls.
 For call-first successors, the region checks the retirement limit before
@@ -592,6 +599,8 @@ Inline execution requires already observed stack depth, available frame
 records and backed free storage disjoint from the caller. A chain of
 straight-line calls over supported 32-bit values can share a single SSA
 expression graph. Nested receiver checks must trace back to caller inputs.
+One nested polymorphic site can split this graph into separate scalar
+paths. More sites use the regular inlined control flow to bound code growth.
 All required type checks and aggregate cost checks precede the only
 observable write, the outer result. A miss or short quota resumes at the
 original call. For a call-first successor the aggregate guard also covers

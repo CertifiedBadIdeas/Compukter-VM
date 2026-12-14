@@ -252,13 +252,7 @@ pub(super) struct TypeGuard {
 }
 
 impl TypeGuard {
-    pub(super) fn probe(
-        b: &mut FunctionBuilder<'_>,
-        opaque: Value,
-        next: &mut usize,
-        receiver: Value,
-        dest: Option<(Value, u32)>,
-    ) -> Option<Self> {
+    pub(super) fn reserve(next: &mut usize) -> Option<u32> {
         if *next >= SLOTS || !cfg!(all(target_endian = "little", target_pointer_width = "64")) {
             return None;
         }
@@ -266,6 +260,17 @@ impl TypeGuard {
             + *next * size_of::<SpanSlot>()
             + offset_of!(SpanSlot, receiver)) as u32;
         *next += 1;
+        Some(offset)
+    }
+
+    pub(super) fn probe(
+        b: &mut FunctionBuilder<'_>,
+        opaque: Value,
+        next: &mut usize,
+        receiver: Value,
+        dest: Option<(Value, u32)>,
+    ) -> Option<Self> {
+        let offset = Self::reserve(next)?;
         let known = load(b, opaque, types::I32, offset);
         let same = b.ins().icmp(IntCC::Equal, receiver, known);
         let live = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);

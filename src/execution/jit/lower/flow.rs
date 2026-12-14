@@ -243,6 +243,9 @@ pub(super) fn is_indexed(code: u32) -> bool {
 pub(super) fn reuse_reads(plan: &mut Plan) {
     for call in &mut plan.calls {
         reuse_reads(&mut call.body);
+        for variant in &mut call.alternatives {
+            reuse_reads(&mut variant.body);
+        }
     }
     if !plan.has_heap {
         return;

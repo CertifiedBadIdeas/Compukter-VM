@@ -1170,7 +1170,7 @@ fn two_calls_in_one_block_restore_writes_and_exit_before_allocation() {
 #[test]
 fn nested_dispatch_at_entry_preserves_paid_callers_and_override_fallback() {
     use fixtures::DispatchProbe::*;
-    for probe in [Interface, Virtual, Override] {
+    for probe in [Interface, Virtual, Override, Third] {
         for (wrappers, split) in [
             (0, true),
             (1, true),
@@ -1203,7 +1203,25 @@ fn nested_dispatch_at_entry_preserves_paid_callers_and_override_fallback() {
                     Outcome::Halted(_)
                 ));
                 let pc = image.block(6 + usize::from(split)).unwrap().code_start;
-                assert_eq!(owner.receiver_hint(pc), Some(6));
+                assert_eq!(owner.receiver_hints(pc), [Some(6), None, None]);
+            }
+            // Force the actual subclass into the second arm, both at an
+            // unpaid successor and in a materialized or scalar wrapper.
+            let mixed =
+                probe == Override && (wrappers == 0 || wrappers == 2 || (wrappers == 1 && !split));
+            let miss = probe == Third && wrappers == 1 && split;
+            if mixed || probe == Third {
+                let block = if wrappers == 0 {
+                    3
+                } else {
+                    6 + usize::from(split)
+                };
+                let pc = image.block(block).unwrap().code_start;
+                owner.observe_receiver(pc, 5);
+                owner.observe_receiver(pc, 6);
+                if probe == Third && !miss {
+                    owner.observe_receiver(pc, 9);
+                }
             }
             let plan = lower::Plan::region_from(&image, 2, 1).expect("inline nested dispatch");
             let compiled = lower::compile(plan, Reservation::acquire().unwrap()).unwrap();
@@ -1250,12 +1268,13 @@ fn nested_dispatch_at_entry_preserves_paid_callers_and_override_fallback() {
                     if limit == 32 && budget == 1024 {
                         let after = statistics(image.code());
                         assert_eq!(after.hits - before.hits, 1);
-                        if probe != Override || trained {
+                        if !miss && (probe != Override || trained || mixed) {
                             assert_eq!(
                                 after.attempts - before.attempts,
                                 5 + u64::from(split)
                                     + 2 * u64::from(wrappers)
                                     + u64::from(wrappers == 2)
+                                    + u64::from(probe == Third)
                             );
                         }
                     }
@@ -1266,15 +1285,38 @@ fn nested_dispatch_at_entry_preserves_paid_callers_and_override_fallback() {
 }
 
 #[test]
-fn receiver_profile_drops_mixed_sites_and_never_aliases_collisions() {
+fn receiver_profile_bounds_distinct_types_and_never_aliases_collisions() {
     let owner = JitState::default();
     let other = 2 + owner.receivers.len();
     owner.observe_receiver(2, 0);
     owner.observe_receiver(2, 0);
     owner.observe_receiver(other, 7);
-    assert_eq!(owner.receiver_hint(2), Some(0));
-    assert_eq!(owner.receiver_hint(other), None);
+    assert_eq!(owner.receiver_hints(2), [Some(0), None, None]);
+    assert_eq!(owner.receiver_hints(other), [None; 3]);
     owner.observe_receiver(2, 9);
     owner.observe_receiver(2, 0);
-    assert_eq!(owner.receiver_hint(2), None);
+    owner.observe_receiver(2, 9);
+    owner.observe_receiver(2, 4);
+    owner.observe_receiver(2, 13);
+    assert_eq!(owner.receiver_hints(2), [Some(0), Some(9), Some(4)]);
+}
+
+#[test]
+fn shared_receiver_profile_keeps_three_distinct_concurrent_samples() {
+    let owner = JitState::default();
+    let start = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        for ty in [0, 0, 7, 7, 31, 31] {
+            let (owner, start) = (&owner, &start);
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..64 {
+                    owner.observe_receiver(17, ty);
+                }
+            });
+        }
+    });
+    let mut hints = owner.receiver_hints(17);
+    hints.sort_unstable();
+    assert_eq!(hints, [Some(0), Some(7), Some(31)]);
 }

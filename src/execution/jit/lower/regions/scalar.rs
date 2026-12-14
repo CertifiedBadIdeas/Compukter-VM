@@ -9,6 +9,18 @@ use super::*;
 use flow::{Expr, Flow, Id};
 
 pub(super) struct Chain {
+    arms: Vec<Arm>,
+}
+
+#[derive(Clone, Copy)]
+struct Fork {
+    receiver: u32,
+    count: usize,
+    expected: u32,
+}
+
+struct Arm {
+    fork: Option<Fork>,
     flow: Flow,
     cost: Cost,
     guards: Vec<(u32, u32)>,
@@ -20,17 +32,60 @@ impl Chain {
         if root.body.calls.is_empty() || root.args.iter().any(|a| matches!(a.kind, 5 | 6)) {
             return None;
         }
-        let mut chain = Self {
+        let first = Arm::build(root, 0)?;
+        let count = first.fork.map_or(1, |fork| fork.count);
+        let mut arms = vec![first];
+        for i in 1..count {
+            arms.push(Arm::build(root, i)?);
+        }
+        Some(Self { arms })
+    }
+
+    pub(super) fn include_entry(&mut self, block: &RegionBlock) {
+        for arm in &mut self.arms {
+            arm.cost.fixed += i64::from(block.cost);
+            arm.cost.blocks += 1;
+        }
+    }
+
+    pub(super) fn emit(
+        self,
+        b: &mut FunctionBuilder<'_>,
+        emitter: &mut Emitter<'_>,
+        exit: &mut Exit,
+        control: Control,
+        remaining: usize,
+    ) {
+        if let Some(fork) = self.arms[0].fork {
+            let types: Vec<_> = self
+                .arms
+                .iter()
+                .map(|arm| arm.fork.unwrap().expected)
+                .collect();
+            let choice = dispatch::select(b, emitter, *exit, fork.receiver, &types);
+            dispatch::split(b, exit, choice, self.arms.len(), |b, path, i| {
+                self.arms[i].emit(b, emitter, path, control, remaining);
+            });
+        } else {
+            self.arms[0].emit(b, emitter, exit, control, remaining);
+        }
+    }
+}
+
+impl Arm {
+    fn build(root: &inline::Call, index: usize) -> Option<Self> {
+        let mut arm = Self {
+            fork: None,
             flow: Flow::args(root)?,
             cost: Cost::default(),
             guards: Vec::new(),
             result: None,
         };
-        chain.result = chain.visit(root)?;
-        Some(chain)
+        arm.result = arm.visit(root, index)?;
+        Some(arm)
     }
 
-    fn visit(&mut self, call: &inline::Call) -> Option<Option<(u32, Id)>> {
+    fn visit(&mut self, call: &inline::Call, index: usize) -> Option<Option<(u32, Id)>> {
         let [block] = call.body.region.as_slice() else {
             return None;
         };
@@ -43,6 +98,17 @@ impl Chain {
         self.cost.add(block);
         for pc in block.start..*end {
             if let Some(child) = call.body.calls.iter().find(|c| c.pc == pc) {
+                // Specialize at most one nested dispatch per chain. Multiple
+                // forks use the ordinary inlined CFG, never a Cartesian product.
+                let count = child.alternatives.len() + 1;
+                let child = if count > 1 {
+                    if self.fork.is_some() {
+                        return None;
+                    }
+                    child.targets().nth(index)?
+                } else {
+                    child
+                };
                 let mut slots = std::collections::BTreeMap::new();
                 for arg in &child.args {
                     // Narrow arguments have an observable validation step.
@@ -56,12 +122,18 @@ impl Chain {
                     let Expr::Input(src) = self.flow.nodes[receiver] else {
                         return None;
                     };
-                    if !self.guards.contains(&(src, expected)) {
+                    if count > 1 {
+                        self.fork = Some(Fork {
+                            receiver: src,
+                            count,
+                            expected,
+                        });
+                    } else if !self.guards.contains(&(src, expected)) {
                         self.guards.push((src, expected));
                     }
                 }
                 let parent = std::mem::replace(&mut self.flow.slots, slots);
-                let result = self.visit(child)?;
+                let result = self.visit(child, index)?;
                 self.flow.slots = parent;
                 if let Some((dst, id)) = result {
                     self.flow.slots.insert(dst, id);
@@ -85,16 +157,8 @@ impl Chain {
         })
     }
 
-    // A successor's first call has no paid PC to resume at. Include the
-    // block entry in the aggregate check and keep its PC zero on failure.
-    // The remaining instructions still retire in the ordinary body loop.
-    pub(super) fn include_entry(&mut self, block: &RegionBlock) {
-        self.cost.fixed += i64::from(block.cost);
-        self.cost.blocks += 1;
-    }
-
-    pub(super) fn emit(
-        self,
+    fn emit(
+        &self,
         b: &mut FunctionBuilder<'_>,
         emitter: &mut Emitter<'_>,
         exit: &mut Exit,
@@ -103,12 +167,12 @@ impl Chain {
     ) {
         // No child effects have occurred. Even a deep type miss can resume
         // at the original call without publishing any intermediate frames.
-        for (src, expected) in self.guards {
+        for &(src, expected) in &self.guards {
             guard_receiver(b, emitter, *exit, src, expected);
         }
         exit.charge_scalar(
             b,
-            self.cost,
+            self.cost.clone(),
             control.safe_limit,
             remaining as i64,
             control.block_budget,
@@ -118,7 +182,7 @@ impl Chain {
             return;
         };
         let mut values = Vec::new();
-        for node in self.flow.nodes {
+        for &node in &self.flow.nodes {
             let value = match node {
                 Expr::Input(src) => load(b, emitter.base, types::I32, src),
                 Expr::Const(bits) => b.ins().iconst(types::I32, i64::from(bits)),

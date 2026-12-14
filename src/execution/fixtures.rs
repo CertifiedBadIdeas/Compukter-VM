@@ -132,6 +132,8 @@ pub(super) enum DispatchProbe {
     Interface,
     Virtual,
     Override,
+    #[cfg(feature = "baseline-jit")]
+    Third,
 }
 
 pub(super) fn dispatch_fixture(probe: DispatchProbe) -> VerifiedArtifact {
@@ -202,6 +204,8 @@ pub(super) fn dispatch_chain(probe: DispatchProbe, wrappers: u32, split: bool) -
         artifact.modules[0].constants =
             vec![Constant::I32(10), Constant::I32(20), Constant::I32(22)];
         let first = match probe {
+            #[cfg(feature = "baseline-jit")]
+            DispatchProbe::Third => reference(5),
             DispatchProbe::Override => reference(5),
             _ => reference(6),
         };
@@ -326,6 +330,8 @@ pub(super) fn dispatch_chain(probe: DispatchProbe, wrappers: u32, split: bool) -
             let (src, signature, receiver) = match probe {
                 DispatchProbe::Interface => (1, 4, reference(8)),
                 DispatchProbe::Virtual => (0, 2, reference(6)),
+                #[cfg(feature = "baseline-jit")]
+                DispatchProbe::Third => (0, 1, reference(5)),
                 DispatchProbe::Override => (0, 1, reference(5)),
                 _ => unreachable!(),
             };
@@ -370,6 +376,55 @@ pub(super) fn dispatch_chain(probe: DispatchProbe, wrappers: u32, split: bool) -
                     args: Box::new([src]),
                 };
             }
+        }
+        #[cfg(feature = "baseline-jit")]
+        if probe == DispatchProbe::Third {
+            // Different result layout and instruction count from both
+            // earlier implementations of the same declaration.
+            let module = &mut artifact.modules[0];
+            let method = module.declared_functions;
+            module.types.push(NominalType::Class {
+                flags: 2,
+                generic_arity: 0,
+                name: 0,
+                super_type: TypeId(5),
+                interfaces: Vec::new(),
+                field_start: 0,
+                field_count: 0,
+                method_start: method,
+                method_count: 1,
+                initializer: None,
+            });
+            module
+                .types
+                .push(function_type(i32_type, vec![reference(9)]));
+            module.declared_types += 2;
+            module.functions.push(Function {
+                owner: TypeId(9),
+                flags: 1 << 2,
+                ..function(10, 1, vec![reference(9), i32_type, i32_type], 6 + wrappers)
+            });
+            module.declared_functions += 1;
+            programs[0].1[0] = Instruction::NewObject {
+                dst: 0,
+                type_ref: 9,
+            };
+            programs.push((
+                method,
+                vec![
+                    Instruction::Const {
+                        dst: 1,
+                        constant: 1,
+                    },
+                    Instruction::Add {
+                        form: 1,
+                        dst: 2,
+                        lhs: 1,
+                        rhs: 1,
+                    },
+                    Instruction::Return { value: 2 },
+                ],
+            ));
         }
         if split {
             // The second call now starts an unpaid successor. When it wraps

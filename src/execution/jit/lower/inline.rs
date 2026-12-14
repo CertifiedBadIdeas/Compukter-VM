@@ -27,6 +27,7 @@ pub(super) struct Call {
     pub frame: Frame,
     pub args: Vec<ArgumentTransfer>,
     pub receiver_type: Option<u32>,
+    pub alternatives: Vec<Call>,
     pub body: Plan,
     pub returns: Vec<(usize, Option<Copy>)>,
     pub site: usize,
@@ -66,6 +67,8 @@ pub(super) struct Expansion {
     pub blocks: usize,
     pub calls: usize,
     pub copies: usize,
+    // Failed alternatives must not cause exponential replanning.
+    probes: usize,
 }
 
 impl Plan {
@@ -88,7 +91,9 @@ impl Plan {
         }
         let mut next = *limits;
         next.ops += 1;
-        let mut call = Call::read(image, id, pc, 0, &mut next, exits)?;
+        let candidate = Call::read(image, id, pc, 0, &mut next, exits);
+        limits.probes = next.probes;
+        let mut call = candidate?;
         // Another call may follow immediately. Its marker is a valid
         // paid continuation even if the next expansion is declined.
         let suffix = if pc + 1 < block.instruction_count
@@ -115,7 +120,7 @@ impl Plan {
             return None;
         }
         next.ops += suffix.ops.len();
-        call.pc = self.ops.len();
+        call.set_pc(self.ops.len());
         self.required_bytes = self.required_bytes.max(suffix.required_bytes);
         self.has_heap |= suffix.has_heap || call.body.has_heap;
         self.call_marker(&call);
@@ -130,7 +135,10 @@ impl Plan {
         for a in &call.args {
             self.required_bytes = self.required_bytes.max(a.src + u32::from(a.width));
         }
-        let result = call.returns.iter().find_map(|(_, copy)| copy.as_ref());
+        let result = call
+            .targets()
+            .flat_map(|target| &target.returns)
+            .find_map(|(_, copy)| copy.as_ref());
         if let Some(copy) = result {
             self.required_bytes = self.required_bytes.max(copy.dst + copy.width);
         }
@@ -147,13 +155,11 @@ impl Plan {
     }
 
     pub(super) fn register_sites(&mut self, stack: &mut Vec<Frame>, sites: &mut Vec<Box<[Frame]>>) {
-        for call in &mut self.calls {
-            call.frame.base = stack.last().map_or(0, |f| f.base + f.byte_len);
-            stack.push(call.frame);
-            sites.push(stack.clone().into_boxed_slice());
-            call.site = sites.len();
-            call.body.register_sites(stack, sites);
-            stack.pop();
+        for primary in &mut self.calls {
+            primary.register_site(stack, sites);
+            for call in &mut primary.alternatives {
+                call.register_site(stack, sites);
+            }
         }
     }
 
@@ -164,7 +170,7 @@ impl Plan {
                     .or_insert_with(|| format!("checked_heap_{}", op.opcode));
             }
         }
-        for call in &self.calls {
+        for call in self.calls.iter().flat_map(Call::targets) {
             if call.receiver_type.is_some() {
                 out.entry(RECEIVER_GUARD)
                     .or_insert_with(|| "check_call_receiver".into());
@@ -209,6 +215,26 @@ fn dispatch_transfers(
 }
 
 impl Call {
+    fn register_site(&mut self, stack: &mut Vec<Frame>, sites: &mut Vec<Box<[Frame]>>) {
+        self.frame.base = stack.last().map_or(0, |f| f.base + f.byte_len);
+        stack.push(self.frame);
+        sites.push(stack.clone().into_boxed_slice());
+        self.site = sites.len();
+        self.body.register_sites(stack, sites);
+        stack.pop();
+    }
+
+    pub fn targets(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.alternatives)
+    }
+
+    pub fn set_pc(&mut self, pc: usize) {
+        self.pc = pc;
+        for alternative in &mut self.alternatives {
+            alternative.pc = pc;
+        }
+    }
+
     fn read(
         image: &ExecutionImage,
         id: usize,
@@ -216,6 +242,57 @@ impl Call {
         depth: usize,
         limits: &mut Expansion,
         exits: &mut SideExits<'_>,
+    ) -> Option<Self> {
+        let op = image.instruction(id, instruction)?;
+        let hints = match op {
+            ResolvedInstruction::PreparedDispatch { .. }
+            | ResolvedInstruction::CallVirtual { .. }
+            | ResolvedInstruction::CallInterface { .. } => {
+                let key = image.block(id)?.code_start + instruction;
+                image
+                    .code()
+                    .jit
+                    .get()
+                    .map_or([None; 3], |state| state.receiver_hints(key))
+            }
+            _ => [None; 3],
+        };
+        // Build alternatives transactionally. An unsupported target must not
+        // consume expansion budget or prevent another target from inlining.
+        let mut primary: Option<Call> = None;
+        // An empty profile still gets one attempt using the image's static target.
+        for (index, hint) in hints.into_iter().enumerate() {
+            if index != 0 && hint.is_none() {
+                break;
+            }
+            if limits.probes >= MAX_CALLS * 3 {
+                break;
+            }
+            limits.probes += 1;
+            let mut next = *limits;
+            let candidate =
+                Self::read_target(image, id, instruction, depth, &mut next, exits, hint);
+            limits.probes = next.probes;
+            if let Some(target) = candidate {
+                *limits = next;
+                if let Some(call) = &mut primary {
+                    call.alternatives.push(target);
+                } else {
+                    primary = Some(target);
+                }
+            }
+        }
+        primary
+    }
+
+    fn read_target(
+        image: &ExecutionImage,
+        id: usize,
+        instruction: usize,
+        depth: usize,
+        limits: &mut Expansion,
+        exits: &mut SideExits<'_>,
+        hint: Option<u32>,
     ) -> Option<Self> {
         if depth >= MAX_DEPTH || limits.calls >= MAX_CALLS {
             return None;
@@ -255,11 +332,6 @@ impl Call {
                 declaration,
                 ref args,
             } if args.len() <= 8 => {
-                let hint = image
-                    .code()
-                    .jit
-                    .get()
-                    .and_then(|owner| owner.receiver_hint(block.code_start + instruction));
                 let ty = match (hint, op) {
                     (Some(actual), _) => actual,
                     (None, ResolvedInstruction::PreparedDispatch { expected, .. }) => {
@@ -393,7 +465,7 @@ impl Call {
                                 exits.observe(block_id, prior, child.as_ref());
                             }
                             let mut child = child?;
-                            child.pc = body.ops.len();
+                            child.set_pc(body.ops.len());
                             body.has_heap |= child.body.has_heap;
                             body.call_marker(&child);
                             body.calls.push(child);
@@ -504,6 +576,7 @@ impl Call {
             frame,
             args,
             receiver_type,
+            alternatives: Vec::new(),
             body,
             returns,
             site: 0,

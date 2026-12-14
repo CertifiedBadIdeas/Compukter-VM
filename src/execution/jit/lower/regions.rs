@@ -5,6 +5,7 @@
  */
 //! Same-function CFG plans and invocation-local deterministic accounting.
 mod batch;
+mod dispatch;
 mod scalar;
 mod shortcut;
 use super::*;
@@ -213,7 +214,7 @@ impl Plan {
                 &mut limits,
                 &mut exits,
             ) {
-                call.pc += result.ops.len();
+                call.set_pc(call.pc + result.ops.len());
                 result.calls.push(call);
             }
 
@@ -722,11 +723,6 @@ fn emit_call(
     remaining: usize,
 ) {
     let caller = emitter.base;
-    if exit.instruction != 0 {
-        if let Some(expected) = call.receiver_type {
-            guard_receiver(b, emitter, *exit, call.args[0].src, expected);
-        }
-    }
     for arg in &call.args {
         if matches!(arg.kind, 5 | 6) {
             let bits = load(b, caller, types::I32, arg.src);
@@ -913,16 +909,15 @@ fn emit_graph(
             .iter()
             .find(|call| call.pc == region.start && region.first_instruction == 0);
         let call_first = first.is_some();
-        if let Some(call) = first {
-            if let Some(expected) = call.receiver_type {
-                // A miss must resume at PC zero with this block still unpaid.
-                // Only successors and child frames enter here, never a paid root.
-                debug_assert!(site != 0 || region.start != 0);
-                guard_receiver(b, emitter, exit, call.args[0].src, expected);
-            }
-        }
+        // A miss must resume before payment, including at a child entry.
+        let first_choice = first.and_then(|call| {
+            debug_assert!(site != 0 || region.start != 0);
+            dispatch::guard(b, emitter, exit, call)
+        });
         let entry_chain = first
-            .filter(|_| site == 0 && region.start != 0 && block_budget)
+            .filter(|call| {
+                site == 0 && region.start != 0 && block_budget && call.alternatives.is_empty()
+            })
             .and_then(scalar::Chain::find);
         let mut start = region.start;
         if let Some(mut chain) = entry_chain {
@@ -982,7 +977,29 @@ fn emit_graph(
             }
             let call = plan.calls.iter().find(|call| call.pc == pc);
             if let Some(call) = call {
-                emit_call(b, emitter, control, &mut exit, call, region.end - pc);
+                let choice = if exit.instruction == 0 {
+                    first_choice
+                } else {
+                    dispatch::guard(b, emitter, exit, call)
+                };
+                if let Some(choice) = choice {
+                    dispatch::split(
+                        b,
+                        &mut exit,
+                        choice,
+                        1 + call.alternatives.len(),
+                        |b, arm, i| {
+                            let target = if i == 0 {
+                                call
+                            } else {
+                                &call.alternatives[i - 1]
+                            };
+                            emit_call(b, emitter, control, arm, target, region.end - pc);
+                        },
+                    );
+                } else {
+                    emit_call(b, emitter, control, &mut exit, call, region.end - pc);
+                }
             } else {
                 exit.counts[0] = b.ins().iadd_imm_s(exit.counts[0], 1);
             }
@@ -1024,7 +1041,10 @@ fn emit_graph(
             }
             // A variable-length call invalidates the segment budget proof.
             // Resume after the call if the remaining suffix no longer fits.
-            if block_budget && call.is_some_and(|c| site != 0 || !c.fast()) && pc + 1 < region.end {
+            if block_budget
+                && call.is_some_and(|c| site != 0 || !c.alternatives.is_empty() || !c.fast())
+                && pc + 1 < region.end
+            {
                 let left = b.ins().isub(safe_limit, exit.counts[0]);
                 let short =
                     b.ins()

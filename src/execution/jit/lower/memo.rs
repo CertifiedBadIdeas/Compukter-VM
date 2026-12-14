@@ -39,7 +39,7 @@ fn collect(plan: &Plan, keys: &mut Vec<(u32, u32)>) {
             }
         }
     }
-    for call in &plan.calls {
+    for call in plan.calls.iter().flat_map(inline::Call::targets) {
         collect(&call.body, keys);
     }
 }
