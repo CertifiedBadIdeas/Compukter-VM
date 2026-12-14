@@ -15,6 +15,17 @@ use crate::execution::{
     TypeKey,
 };
 
+/// A single generated read site owns each slot, including in inline callees.
+/// Zero receiver means invalid. Pointers are only borrowed until the next
+/// store or native exit. The caller must invalidate all slots before writes.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(in crate::execution) struct ReadSlot {
+    pub(in crate::execution) receiver: u32,
+    pub(in crate::execution) length: u32,
+    pub(in crate::execution) data: *const u8,
+}
+
 #[derive(Clone, Copy)]
 struct Array {
     receiver: Ref32,
@@ -38,7 +49,7 @@ struct Object {
 pub(in crate::execution) struct NativeHeap<'a> {
     heap: &'a mut Heap,
     image: &'a ExecutionImage,
-    object: Option<Object>,
+    objects: [Option<Object>; 2],
     arrays: [Option<Array>; 2],
 }
 
@@ -47,7 +58,7 @@ impl<'a> NativeHeap<'a> {
         Self {
             heap,
             image,
-            object: None,
+            objects: [None; 2],
             arrays: [None; 2],
         }
     }
@@ -93,13 +104,14 @@ impl<'a> NativeHeap<'a> {
         &mut self,
         op: Operation,
         frame: &mut PreparedFrame<'_>,
+        slot: Option<&mut ReadSlot>,
     ) -> Result<(), InstructionFailure> {
         // Decline before any mutation. The general helper preserves the exact
         // error order, reference assignability checks and packed encodings.
         let done = if OP < ARRAY_LOAD {
-            self.try_field::<OP>(op, frame)
+            self.try_field::<OP>(op, frame, slot)
         } else if OP & 0xffff <= ARRAY_LENGTH {
-            self.try_array::<OP>(op, frame)
+            self.try_array::<OP>(op, frame, slot)
         } else {
             None
         };
@@ -111,9 +123,9 @@ impl<'a> NativeHeap<'a> {
 
     #[inline]
     fn object(&mut self, receiver: Ref32, owner: TypeKey) -> Option<Object> {
-        if let Some(entry) = self.object {
+        for entry in self.objects.iter().flatten() {
             if entry.receiver == receiver && entry.owner == owner {
-                return Some(entry);
+                return Some(*entry);
             }
         }
         let block = self.heap.live_block(receiver).ok()?;
@@ -134,7 +146,8 @@ impl<'a> NativeHeap<'a> {
             start: span.start as u32,
             capacity,
         };
-        self.object = Some(entry);
+        self.objects[1] = self.objects[0];
+        self.objects[0] = Some(entry);
         Some(entry)
     }
 
@@ -143,6 +156,7 @@ impl<'a> NativeHeap<'a> {
         &mut self,
         op: Operation,
         frame: &mut PreparedFrame<'_>,
+        slot: Option<&mut ReadSlot>,
     ) -> Option<()> {
         let store = OP > FIELD_SET;
         let kind = OP - if store { FIELD_SET } else { FIELD_GET };
@@ -161,18 +175,32 @@ impl<'a> NativeHeap<'a> {
             return None;
         }
         let start = (object.start + offset) as usize;
-        let bytes = &mut self.heap.backing_mut()[start..start + width as usize];
-        match (store, width) {
-            (true, 4) => bytes.copy_from_slice(&frame.read::<4>(op.dst).ok()?),
-            (true, _) => bytes.copy_from_slice(&frame.read::<8>(op.dst).ok()?),
-            (false, 4) => {
-                let value: [u8; 4] = bytes.try_into().ok()?;
-                if kind == 7 && !field.value_type.nullable && value == [0; 4] {
-                    return None;
-                }
-                frame.write(op.dst, value).ok()?;
+        let range = start..start + width as usize;
+        if store {
+            let bytes = &mut self.heap.backing_mut()[range];
+            if width == 4 {
+                bytes.copy_from_slice(&frame.read::<4>(op.dst).ok()?);
+            } else {
+                bytes.copy_from_slice(&frame.read::<8>(op.dst).ok()?);
             }
-            (false, _) => frame.write::<8>(op.dst, bytes.try_into().ok()?).ok()?,
+            return Some(());
+        }
+        let bytes = &self.heap.backing()[range];
+        if width == 4 {
+            let value: [u8; 4] = bytes.try_into().ok()?;
+            if kind == 7 && !field.value_type.nullable && value == [0; 4] {
+                return None;
+            }
+            frame.write(op.dst, value).ok()?;
+        } else {
+            frame.write::<8>(op.dst, bytes.try_into().ok()?).ok()?;
+        }
+        if let Some(slot) = slot {
+            *slot = ReadSlot {
+                receiver: receiver.to_bits(),
+                length: 1,
+                data: bytes.as_ptr(),
+            };
         }
         Some(())
     }
@@ -182,6 +210,7 @@ impl<'a> NativeHeap<'a> {
         &mut self,
         op: Operation,
         frame: &mut PreparedFrame<'_>,
+        slot: Option<&mut ReadSlot>,
     ) -> Option<()> {
         let opcode = OP & 0xffff;
         // Stores of references require the full runtime assignability check.
@@ -191,7 +220,15 @@ impl<'a> NativeHeap<'a> {
         let bits = u32::from_le_bytes(frame.read(op.lhs).ok()?);
         let array = self.array(Ref32::from_bits(bits)?)?;
         if opcode == ARRAY_LENGTH {
-            return frame.write(op.dst, array.length.to_le_bytes()).ok();
+            frame.write(op.dst, array.length.to_le_bytes()).ok()?;
+            if let Some(slot) = slot {
+                *slot = ReadSlot {
+                    receiver: bits,
+                    length: array.length,
+                    data: core::ptr::null(),
+                };
+            }
+            return Some(());
         }
         let index = u32::from_le_bytes(frame.read(op.rhs).ok()?);
         if index >= array.length {
@@ -201,9 +238,10 @@ impl<'a> NativeHeap<'a> {
         // overflow and the element fits even for an unaligned packed array.
         let width = array.element.bytes();
         let start = (array.start + index * width) as usize;
-        let bytes = &mut self.heap.backing_mut()[start..start + width as usize];
+        let range = start..start + width as usize;
         use ValueWidth::*;
         if opcode > ARRAY_STORE {
+            let bytes = &mut self.heap.backing_mut()[range];
             let kind = opcode - ARRAY_STORE;
             if kind != u32::from(array.store_kind) {
                 return None;
@@ -224,7 +262,22 @@ impl<'a> NativeHeap<'a> {
             }
             return Some(());
         }
-        let value = match (opcode - ARRAY_LOAD, array.element) {
+        let bytes = &self.heap.backing()[range];
+        // Packed elements need extension or canonicalization in the helper.
+        let kind = opcode - ARRAY_LOAD;
+        if matches!(
+            (kind, array.element),
+            (1, I32) | (2, I64) | (3, F32) | (4, F64) | (7, Ref)
+        ) {
+            if let Some(slot) = slot {
+                *slot = ReadSlot {
+                    receiver: bits,
+                    length: array.length,
+                    data: self.heap.backing()[array.start as usize..].as_ptr(),
+                };
+            }
+        }
+        let value = match (kind, array.element) {
             (1, I8) => (bytes[0] as i8 as i32).to_le_bytes(),
             (1, U8) => u32::from(bytes[0]).to_le_bytes(),
             (1, I16) => i32::from(i16::from_le_bytes(bytes.try_into().ok()?)).to_le_bytes(),

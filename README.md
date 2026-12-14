@@ -369,8 +369,9 @@ then must become hot again. Unsupported entries and compiler errors finish their
 slots and retain interpretation. Plan construction and submission use a cold outlined helper; the ready native
 entry retains its thin dispatch path. No compile
 job owns a Guest heap, frame, host binding or strong program reference.
-Untraced entries prefer connected regions spanning at most 16 blocks including inline callees,
-including loops. A continuation inside a paid block can start a region.
+Untraced entries prefer connected regions spanning up to 16 outer blocks, including
+loops. The complete graph including inline callees admits at most 32 blocks
+and 128 operations. A continuation inside a paid block can start a region.
 Control-flow edges to the same block always target its full, charged entry.
 Admission prefers a reachable native cycle, or an acyclic plan
 that removes at least two dispatcher transitions on every exit path. Short
@@ -412,12 +413,20 @@ An invocation-local stack record publishes remaining budget, exact block/instruc
 attempts and fixed/block counters on every exit. Traced sessions retain the ordinary
 trace-preserving path; no native state is persisted. Checked division, Bool/Char and branch
 failures publish exact PC/attempts with preceding writes preserved. Floating point
-retains canonical NaNs and separate multiply/add semantics. Non-allocating field
-and array operations use checked Rust callouts. An invocation borrows one
-image and heap. It can reuse validated spans for two arrays and one object,
-keyed by receiver identity and, for fields, the declaring type. Each access
-checks its index or field offset and reads the current payload. Reference
-stores use the full assignability checks. An unsupported shape or invalid
+retains canonical NaNs and separate multiply/add semantics. An invocation borrows one image and heap.
+Checked Rust helpers can reuse validated spans for two arrays and two objects,
+keyed by receiver identity and, for fields, the declaring type.
+
+On 64-bit little-endian hosts, up to eight static read sites per region
+(including inlined code) can reuse validated payload addresses. A site has a
+fixed field or element type. Its first successful Rust read of a full-width
+numeric value or reference records the live receiver and checked span. Later
+reads require the same nonzero receiver. Array indices use an unsigned bounds
+check before address calculation. Non-null element loads check the result
+before writing the destination. Length sites cache only the receiver and length.
+Packed element reads, stores and cache misses use the helpers. A store invalidates
+all borrowed addresses before taking mutable access, including through aliases.
+Reference stores use the full assignability checks. An unsupported shape or invalid
 operand falls back to the ordinary heap operation before mutation. The spans
 expire on every native exit, before allocation or GC can reuse an address.
 Shared code contains no instance addresses or heap packing. A failed callout exits at its exact PC
@@ -435,8 +444,10 @@ when this guard is needed.
 
 A region can inline up to five call sites and three nested levels.
 The outer site must have supported instructions on both sides within its
-block. A callee can have up to eight blocks and a 96-byte frame, with
-at most eight scalar or reference arguments and a numeric or Unit result.
+block. A callee can have up to 16 blocks and a 96-byte frame, with
+at most eight scalar or reference arguments and a numeric, reference or Unit result.
+A reference return copies the managed value using the verified single-component
+layout. Integer hashing uses a bit-preserving copy with its original instruction cost.
 The compiled part is limited to 64 operations. Boolean and Char arguments
 are checked before frame creation. Every expansion counts against the shared region limits. Branches,
 loops, checked arithmetic, type tests, checked casts and checked heap operations are eligible.

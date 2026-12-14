@@ -21,6 +21,8 @@ use cranelift_module::{default_libcall_names, Linkage, Module, ModuleResult};
 use std::{io, sync::Mutex};
 
 mod access;
+mod reads;
+use crate::execution::heap::native::ReadSlot;
 #[cfg(feature = "jit-diagnostics")]
 mod dump;
 mod inline;
@@ -238,6 +240,7 @@ impl CompiledRun {
         if self.has_heap {
             let access = heap.expect("heap plan requires a scoped heap borrow");
             let mut context = HeapContext {
+                reads: [ReadSlot::default(); reads::SLOTS],
                 frame: frame.jit_view(),
                 spare,
                 heap: crate::execution::heap::native::NativeHeap::new(access.heap, access.image),
@@ -314,9 +317,11 @@ impl CompiledRun {
     }
 }
 
-// Rust owns rich errors and all admission-specific heap state. Native code sees
-// only an opaque invocation pointer and a success/failure bit, never a heap base.
+// Only the checked, fixed-layout read slots are visible to generated code.
+// The heap base, reference decoding, validation and errors remain in Rust.
+#[repr(C)]
 struct HeapContext<'frame, 'heap> {
+    reads: [ReadSlot; reads::SLOTS],
     spare: Option<crate::execution::frame::JitFrame<'frame>>,
     frame: crate::execution::frame::JitFrame<'frame>,
     heap: crate::execution::heap::native::NativeHeap<'heap>,
@@ -327,16 +332,22 @@ struct HeapContext<'frame, 'heap> {
 // speculation resumes at the original call without publishing an error.
 const RECEIVER_GUARD: u32 = u32::MAX;
 
+#[cfg(test)]
+thread_local! { static HEAP_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+
 unsafe extern "C" fn checked_heap<const OPCODE: u32>(
     context: *mut u8,
     dst: u32,
     lhs: u32,
     rhs: u32,
     window: u32,
+    site: u32,
 ) -> u32 {
     // SAFETY: only private generated calls use this symbol; execute supplies a
     // live, exclusive context for precisely the synchronous native invocation.
     let context = unsafe { &mut *context.cast::<HeapContext<'_, '_>>() };
+    #[cfg(test)]
+    HEAP_CALLS.set(HEAP_CALLS.get() + 1);
     if OPCODE == RECEIVER_GUARD {
         return u32::from(
             !std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -356,6 +367,11 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
                 .reborrow()
                 .window((window - 1) as usize)
         };
+        // A store may create an exclusive borrow of the entire arena.
+        // Discard borrowed addresses even for aliased or failing writes.
+        if matches!(OPCODE & 0xffff, 209..=215 | 225..=231) {
+            context.reads.fill(ReadSlot::default());
+        }
         context.heap.execute::<OPCODE>(
             Operation {
                 opcode: OPCODE,
@@ -364,6 +380,7 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
                 rhs,
             },
             &mut frame,
+            context.reads.get_mut(site as usize),
         )
     }))
     .unwrap_or(Err(InstructionFailure::Fault(VmFault::CorruptHeap)));
@@ -625,7 +642,7 @@ pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<Co
     helper_signature.params.push(AbiParam::new(pointer_type));
     helper_signature
         .params
-        .extend([AbiParam::new(types::I32); 4]);
+        .extend([AbiParam::new(types::I32); 5]);
     helper_signature.returns.push(AbiParam::new(types::I32));
     let helpers = helpers
         .into_iter()
@@ -664,6 +681,7 @@ pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<Co
             opaque,
             spare,
             window: 0,
+            next_read: &mut 0,
             plan: &plan,
             module,
             helpers: &helpers,
@@ -748,6 +766,7 @@ struct Emitter<'a> {
     spare: Value,
     window: u32,
     plan: &'a Plan,
+    next_read: &'a mut usize,
     module: &'a mut JITModule,
     helpers: &'a std::collections::BTreeMap<u32, cranelift_module::FuncId>,
     values: Option<slots::Cache>,
@@ -767,6 +786,7 @@ impl Emitter<'_> {
             module,
             helpers,
             values,
+            next_read,
             window,
             ..
         } = self;
@@ -777,16 +797,24 @@ impl Emitter<'_> {
             return false;
         }
         if heap_kind(op.opcode).is_some() {
+            let direct = reads::emit(b, base, opaque, op, next_read, !plan.region.is_empty());
+            let site = b
+                .ins()
+                .iconst(types::I32, direct.map_or(-1, |(id, _)| id as i64));
             let helper = module.declare_func_in_func(helpers[&op.opcode], b.func);
             let operands =
                 [op.dst, op.lhs, op.rhs].map(|value| b.ins().iconst(types::I32, value as i64));
             let offset = b.ins().iconst(types::I32, i64::from(*window));
             let call = b.ins().call(
                 helper,
-                &[opaque, operands[0], operands[1], operands[2], offset],
+                &[opaque, operands[0], operands[1], operands[2], offset, site],
             );
             let failed = b.inst_results(call)[0];
             guard(b, failed, 4, pc, exit);
+            if let Some((_, done)) = direct {
+                b.ins().jump(done, &[]);
+                b.switch_to_block(done);
+            }
             return false;
         }
         match op.opcode {

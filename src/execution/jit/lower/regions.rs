@@ -579,7 +579,7 @@ fn emit_call(
         let zero = b.ins().iconst(types::I32, 0);
         let check = b.ins().call(
             guard_function,
-            &[emitter.opaque, receiver, expected, zero, zero],
+            &[emitter.opaque, receiver, expected, zero, zero, zero],
         );
         let miss = b.inst_results(check)[0];
         exit.check(b, miss, 0);
@@ -611,6 +611,7 @@ fn emit_call(
         spare: emitter.spare,
         window: call.frame.base + 1,
         plan: &call.body,
+        next_read: emitter.next_read,
         module: emitter.module,
         helpers: emitter.helpers,
         values: None,
@@ -847,6 +848,206 @@ mod tests {
             cost: 1,
         });
         compile(plan, Reservation::acquire().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn guarded_array_reads_recheck_bounds_and_non_null_elements_on_hits() {
+        use crate::execution::{
+            heap::AllocationRequest, layout::RuntimeTypeLayout, prepared::tests::simple_code,
+        };
+        let primitives = fixtures::primitive_array_roundtrip_cases();
+        for (artifact, kind, width) in [
+            (primitives[0].0.clone(), 1, 4),
+            (primitives[1].0.clone(), 2, 8),
+            (fixtures::reference_array_roundtrip_artifact(), 7, 4),
+        ] {
+            let image = ExecutionImage::admit(artifact, fixtures::profile()).unwrap();
+            let array_type = (0..image.type_count())
+                .find(|&id| {
+                    matches!(
+                        image.type_layout(image.type_key(id).unwrap()),
+                        Some(RuntimeTypeLayout::Array { .. })
+                    )
+                })
+                .unwrap();
+            let mut heap = Heap::new(&image.storage_plan()).unwrap();
+            let reservation = heap
+                .reserve(AllocationRequest {
+                    block_bytes: 64,
+                    type_id: array_type as u32,
+                })
+                .unwrap()
+                .unwrap();
+            let array = heap.commit(reservation).unwrap();
+            heap.write_payload(array, 0, &3_i32.to_le_bytes()).unwrap();
+            let mut values = [0u64; 3];
+            for index in 0..2 {
+                let v = if kind == 7 {
+                    let r = heap
+                        .reserve(AllocationRequest {
+                            block_bytes: 64,
+                            type_id: 2,
+                        })
+                        .unwrap()
+                        .unwrap();
+                    u64::from(heap.commit(r).unwrap().to_bits())
+                } else {
+                    0x1122_3344_5500_0000u64 + index as u64
+                };
+                heap.write_payload(array, 8 + index * width, &v.to_le_bytes()[..width as usize])
+                    .unwrap();
+                values[index as usize] = v;
+            }
+            let opcode = if kind == 7 {
+                (ARRAY_LOAD + 7) | NON_NULL
+            } else {
+                ARRAY_LOAD + kind
+            };
+            let ops = [
+                Operation {
+                    opcode: ARRAY_LENGTH,
+                    dst: 12,
+                    lhs: 0,
+                    rhs: 0,
+                },
+                Operation {
+                    opcode,
+                    dst: 16,
+                    lhs: 0,
+                    rhs: 4,
+                },
+                Operation {
+                    opcode: 1,
+                    dst: 4,
+                    lhs: 4,
+                    rhs: 8,
+                },
+                Operation {
+                    opcode: JUMP,
+                    dst: 0,
+                    lhs: 0,
+                    rhs: 0,
+                },
+            ];
+            let compiled = linear(&simple_code(&ops), ops.len());
+            for step in [1i32, -1] {
+                let mut arena = backed_arena(32);
+                let mut frame = arena
+                    .prepared_frame(FrameReservation {
+                        base: 0,
+                        byte_len: 32,
+                    })
+                    .unwrap();
+                frame.jit_bytes().fill(0);
+                frame.write(0, array.to_bits().to_le_bytes()).unwrap();
+                frame
+                    .write(4, if step < 0 { 1_i32 } else { 0 }.to_le_bytes())
+                    .unwrap();
+                frame.write(8, step.to_le_bytes()).unwrap();
+                super::super::HEAP_CALLS.set(0);
+                let result = compiled.execute_region(
+                    &mut frame,
+                    HeapAccess {
+                        image: &image,
+                        heap: &mut heap,
+                    },
+                    RunState::new(100, 100, 1000, 0, 0),
+                );
+                assert!(result.run.failure.is_some());
+                assert_eq!(result.run.state.instruction, 1);
+                let stopped: i32 = if step < 0 {
+                    -1
+                } else if kind == 7 {
+                    2
+                } else {
+                    3
+                };
+                assert_eq!(frame.read::<4>(4).unwrap(), stopped.to_le_bytes());
+                assert_eq!(frame.read::<4>(12).unwrap(), 3_i32.to_le_bytes());
+                let expected = values[(stopped - step) as usize].to_le_bytes();
+                assert_eq!(
+                    &frame.jit_bytes()[16..16 + width as usize],
+                    &expected[..width as usize]
+                );
+                // First length and load, then the fault. The second successful
+                // iteration must bypass both helpers. Each invocation starts cold.
+                if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+                    assert_eq!(super::super::HEAP_CALLS.get(), 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_field_follows_receiver_and_never_reuses_previous_heap() {
+        use crate::execution::{heap::AllocationRequest, prepared::tests::simple_code};
+        let image = ExecutionImage::admit(
+            fixtures::primitive_field_roundtrip_cases().remove(0),
+            fixtures::profile(),
+        )
+        .unwrap();
+        let field = &image.code().fields[0];
+        let ops = [
+            Operation {
+                opcode: FIELD_GET + 1,
+                dst: 8,
+                lhs: 0,
+                rhs: 0,
+            },
+            Operation {
+                opcode: COPY32,
+                dst: 0,
+                lhs: 4,
+                rhs: 0,
+            },
+            Operation {
+                opcode: JUMP,
+                dst: 0,
+                lhs: 0,
+                rhs: 0,
+            },
+        ];
+        let compiled = linear(&simple_code(&ops), ops.len());
+        // A -> B -> B in each invocation. The same managed offsets must
+        // resolve to the current allocation even across heap replacement.
+        for value in [19_i32, -53] {
+            let mut heap = Heap::new(&image.storage_plan()).unwrap();
+            let mut arena = backed_arena(32);
+            let mut frame = arena
+                .prepared_frame(FrameReservation {
+                    base: 0,
+                    byte_len: 32,
+                })
+                .unwrap();
+            frame.jit_bytes().fill(0);
+            for (dst, number) in [(0, 1), (4, value)] {
+                let reservation = heap
+                    .reserve(AllocationRequest {
+                        block_bytes: 64,
+                        type_id: image.type_id(field.owner).unwrap(),
+                    })
+                    .unwrap()
+                    .unwrap();
+                let object = heap.commit(reservation).unwrap();
+                heap.write_payload(object, field.offset.unwrap(), &number.to_le_bytes())
+                    .unwrap();
+                frame.write(dst, object.to_bits().to_le_bytes()).unwrap();
+            }
+            super::super::HEAP_CALLS.set(0);
+            let result = compiled.execute_region(
+                &mut frame,
+                HeapAccess {
+                    image: &image,
+                    heap: &mut heap,
+                },
+                RunState::new(9, 9, 1000, 0, 0),
+            );
+            assert!(result.run.failure.is_none());
+            assert_eq!(frame.read::<4>(8).unwrap(), value.to_le_bytes());
+            if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+                assert_eq!(super::super::HEAP_CALLS.get(), 2);
+            }
+        }
     }
 
     fn failure_signature(failure: &InstructionFailure) -> String {
