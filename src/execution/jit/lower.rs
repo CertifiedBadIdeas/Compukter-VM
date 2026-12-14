@@ -43,6 +43,7 @@ pub(super) struct Plan {
     copies: Vec<Copy>,
     required_bytes: u32,
     has_heap: bool,
+    packed_arrays: Vec<u32>,
     #[cfg(test)]
     writes: Vec<Vec<(u32, u32)>>,
 }
@@ -704,13 +705,12 @@ pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<Co
         let memo = memo::Memo::new(&plan, &mut b, module, &helpers);
         let mut emitter = Emitter {
             memo: memo.as_ref(),
-            read_sites: Vec::new(),
+            span_sites: Vec::new(),
             base,
             opaque,
             spare,
             window: 0,
             next_slot: &mut 0,
-            reserved_read: None,
             plan: &plan,
             module,
             helpers: &helpers,
@@ -796,9 +796,8 @@ struct Emitter<'a> {
     window: u32,
     plan: &'a Plan,
     memo: Option<&'a memo::Memo>,
-    read_sites: Vec<(usize, usize)>,
+    span_sites: Vec<(usize, usize)>,
     next_slot: &'a mut usize,
-    reserved_read: Option<(usize, usize)>,
     module: &'a mut JITModule,
     helpers: &'a std::collections::BTreeMap<u32, cranelift_module::FuncId>,
     values: Option<slots::Cache>,
@@ -820,7 +819,7 @@ impl Emitter<'_> {
             values,
             memo,
             next_slot,
-            reserved_read,
+            span_sites,
             window,
             ..
         } = self;
@@ -834,7 +833,10 @@ impl Emitter<'_> {
             return false;
         }
         if heap_kind(op.opcode).is_some() {
-            let reserved = reserved_read.take_if(|(at, _)| *at == pc).map(|(_, id)| id);
+            let reserved = span_sites
+                .iter()
+                .find(|&&(at, _)| at == pc)
+                .map(|&(_, id)| id);
             let miss = memo.and_then(|m| m.probe(b, base, op));
             let proof = if miss.is_none()
                 && !plan.region.is_empty()
@@ -879,8 +881,8 @@ impl Emitter<'_> {
                 miss.fill(b, base, op.dst);
             }
             if let Some((id, done)) = direct {
-                if reads::read_type(op.opcode).is_some() {
-                    self.read_sites.push((pc, id));
+                if reserved.is_none() {
+                    self.span_sites.push((pc, id));
                 }
                 b.ins().jump(done, &[]);
                 b.switch_to_block(done);

@@ -150,7 +150,7 @@ impl Fold {
         &self,
         b: &mut FunctionBuilder<'_>,
         emitter: &mut Emitter<'_>,
-        span: &reads::IntSpan,
+        span: &reads::Span,
         slow: Block,
     ) {
         const {

@@ -1051,6 +1051,17 @@ fn batched_loops_restore_at_every_retirement_and_credit_cut() {
 }
 
 #[test]
+fn memory_groups_restore_at_every_cut_including_the_first_invalid_store_iteration() {
+    for limit in [None, Some(9), Some(20)] {
+        let artifact = fixtures::jit_array_update_artifact(limit);
+        check_batched_restoration(
+            ExecutionImage::admit(artifact, fixtures::profile()).unwrap(),
+            2..4,
+        );
+    }
+}
+
+#[test]
 fn invariant_reduction_limits_preserve_short_tails_and_oversize_faults() {
     for limit in [i32::MIN, 0, 7, 9, 16, 17, 19, 20, i32::MAX] {
         let artifact = fixtures::jit_bounded_reduction_artifact(true, limit == 16, Some(limit));

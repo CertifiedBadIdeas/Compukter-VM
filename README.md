@@ -471,6 +471,21 @@ through temporary slots. A grouped reduction must reconstruct every final
 scratch value. It checks the invariant array receiver once on entering the
 grouped loop, then checks the window and budget for each group.
 
+Short numeric loops can also use validated spans for multiple field and
+array loads and stores. Each receiver must have the same value at the
+backedge. After a successful scalar access, the preheader checks each
+receiver and any proven index interval against its own live span. For an
+index with a constant stride, widened endpoint checks cover up to eight
+iterations at a time, including descending traversal. A failed guard
+resumes at the unpaid block before any group effects. The loop condition
+still runs on every iteration, even if it depends on an updated value.
+
+The generated loop can keep lengths, unchanged fields and constant-index
+loads outside the repeated body. Array stores block such load reuse unless
+their index ranges are disjoint. Potential aliases retain the original
+order of reads and writes. Calls, trapping arithmetic, reference elements
+and narrow packed arrays keep their existing checks.
+
 Within an uninterrupted scalar cycle the JIT can defer NaN normalization until the loop
 exits or returns to exact budget checks. It tracks arithmetic results and
 copies in non-overlapping promoted slots. The set must be identical after
@@ -502,7 +517,8 @@ Each site has one fixed operation and field or element type. A successful
 checked access records the live receiver, payload offset and length.
 Stores change contents but cannot move, resize or retype a live allocation.
 Every subsequent access still requires the same nonzero receiver. Array
-indices must pass an unsigned bounds check before address calculation.
+indices must pass an unsigned bounds check or a covering range guard
+before address calculation.
 The generated code reloads the current payload bits, even through aliases.
 The arena base is refreshed after each Rust helper, so no borrowed payload
 address is reused across a helper call. The same receiver can also reuse

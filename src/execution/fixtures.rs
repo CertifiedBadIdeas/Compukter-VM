@@ -9237,6 +9237,16 @@ pub(super) fn jit_bounded_reduction_artifact(
     weighted: bool,
     limit: Option<i32>,
 ) -> VerifiedArtifact {
+    integer_loop(array, weighted, limit, false)
+}
+
+#[cfg(all(test, feature = "baseline-jit"))]
+pub(super) fn jit_array_update_artifact(limit: Option<i32>) -> VerifiedArtifact {
+    integer_loop(true, false, limit, true)
+}
+
+#[cfg(all(test, feature = "baseline-jit"))]
+fn integer_loop(array: bool, weighted: bool, limit: Option<i32>, update: bool) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         use Instruction::*;
         let int = primitive(1);
@@ -9395,6 +9405,13 @@ pub(super) fn jit_bounded_reduction_artifact(
                 },
             ]
         };
+        if update {
+            body.push(ArrayStore {
+                array: 0,
+                index: 1,
+                value: 2,
+            });
+        }
         body.extend([
             Const {
                 dst: 3,

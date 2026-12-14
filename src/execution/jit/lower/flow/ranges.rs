@@ -20,6 +20,10 @@ impl Range {
         self.1 < other.0 || other.1 < self.0
     }
 
+    pub fn nonnegative_max(self) -> Option<i32> {
+        (self.0 >= 0).then_some(self.1)
+    }
+
     pub fn boolean(self) -> bool {
         self.0 >= 0 && self.1 <= 1
     }

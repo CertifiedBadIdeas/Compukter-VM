@@ -9,6 +9,7 @@ use super::*;
 mod counted;
 mod floats;
 mod fold;
+mod memory;
 mod packed;
 
 // Small groups also fit short grants. Each rotation covers at most two
@@ -19,6 +20,7 @@ const MAX_BODY: usize = 32;
 pub(super) struct Cycle<'a> {
     body: &'a RegionBlock,
     fold: Option<fold::Fold>,
+    memory: Option<memory::Memory>,
     test: Option<&'a RegionBlock>,
     // Condition register, repeat polarity and the exit block.
     branch: Option<(u32, bool, usize)>,
@@ -41,19 +43,22 @@ impl<'a> Cycle<'a> {
         };
         let fold = test.and_then(|t| fold::Fold::find(plan, body, t));
         let mut size = 0;
+        let mut scalar = true;
         for r in std::iter::once(body).chain(test) {
             size += r.end - r.start;
             // An inlined call is represented by a NOP in the parent plan.
-            if size > MAX_BODY
-                || plan.calls.iter().any(|c| (r.start..r.end).contains(&c.pc))
-                || fold.is_none()
-                    && !plan.ops[r.start..r.end - 1]
-                        .iter()
-                        .all(|op| pure_scalar(op.opcode))
-            {
+            if size > MAX_BODY || plan.calls.iter().any(|c| (r.start..r.end).contains(&c.pc)) {
                 return None;
             }
+            scalar &= plan.ops[r.start..r.end - 1]
+                .iter()
+                .all(|op| pure_scalar(op.opcode));
         }
+        let memory = if !scalar && fold.is_none() {
+            Some(memory::Memory::find(plan, body, test)?)
+        } else {
+            None
+        };
         let tail = test.unwrap_or(body);
         let op = plan.ops[tail.end - 1];
         let branch = match op.opcode {
@@ -89,6 +94,7 @@ impl<'a> Cycle<'a> {
             test,
             branch,
             fold,
+            memory,
         })
     }
 
@@ -103,7 +109,13 @@ impl<'a> Cycle<'a> {
         targets: &[(usize, Block)],
         outside: &mut Vec<(Block, Exit)>,
     ) {
-        if self.fold.is_some() && *emitter.next_slot >= reads::SLOTS {
+        let slots = self
+            .memory
+            .as_ref()
+            .map_or(usize::from(self.fold.is_some()), memory::Memory::len);
+        if *emitter.next_slot + slots > reads::SLOTS
+            || (self.memory.is_some() && (emitter.memo.is_some() || emitter.values.is_some()))
+        {
             return;
         }
         let pending = floats::Pending::analyze(&self, emitter);
@@ -125,28 +137,39 @@ impl<'a> Cycle<'a> {
             exit.counts = std::array::from_fn(|i| b.block_params(header)[i]);
             flag
         });
-        // The fold proof establishes that the receiver is unchanged at
-        // every backedge. Check it once, before the first full group.
-        let span = self.fold.as_ref().map(|fold| {
-            let receiver = load(b, emitter.base, types::I32, fold.receiver);
-            let span = reads::IntSpan::prepare(b, emitter, fold.pc, receiver);
+        let mut spans = Vec::new();
+        let mut invariants = Vec::new();
+        let resume = if slots != 0 {
+            let valid = if let Some(memory) = &self.memory {
+                let (prepared, valid) = memory.prepare(b, emitter);
+                spans = prepared;
+                valid
+            } else {
+                let fold = self.fold.as_ref().unwrap();
+                let receiver = load(b, emitter.base, types::I32, fold.receiver);
+                spans.push(reads::Span::prepare(b, emitter, fold.pc, receiver));
+                spans[0].valid
+            };
+            let ready = b.create_block();
             let header = b.create_block();
             let resume = b.create_block();
             for _ in exit.counts {
                 b.append_block_param(header, types::I64);
                 b.append_block_param(resume, types::I64);
             }
-            b.ins().brif(
-                span.valid,
-                header,
-                &arguments(exit.counts),
-                resume,
-                &arguments(exit.counts),
-            );
+            b.ins()
+                .brif(valid, ready, &[], resume, &arguments(exit.counts));
+            b.switch_to_block(ready);
+            if let Some(memory) = &self.memory {
+                invariants = memory.hoist(b, &spans);
+            }
+            b.ins().jump(header, &arguments(exit.counts));
             b.switch_to_block(header);
             exit.counts = std::array::from_fn(|i| b.block_params(header)[i]);
-            (span, resume)
-        });
+            Some(resume)
+        } else {
+            None
+        };
         let entry = b.current_block().unwrap();
         let slow = b.create_block();
         let mut ops = 0;
@@ -170,8 +193,11 @@ impl<'a> Cycle<'a> {
             b.ins().brif(short, slow, &[], next, &[]);
             b.switch_to_block(next);
         }
-        let (repeat, done, stride) = if let (Some(fold), Some((span, _))) = (&self.fold, &span) {
-            fold.emit(b, emitter, span, slow);
+        if let Some(memory) = &self.memory {
+            memory.guard(b, emitter.base, &spans, slow);
+        }
+        let (repeat, done, stride) = if let Some(fold) = &self.fold {
+            fold.emit(b, emitter, &spans[0], slow);
             (None, b.ins().iconst(types::I64, BATCH), BATCH)
         } else if let Some((index, bound)) = counted::induction(&self, emitter, packed.as_ref()) {
             // The first BATCH-1 comparisons must all continue. Widen before
@@ -209,6 +235,17 @@ impl<'a> Cycle<'a> {
                     };
                     for pc in start..r.end - 1 {
                         let op = emitter.plan.ops[pc];
+                        if heap_kind(op.opcode).is_some() {
+                            self.memory.as_ref().unwrap().emit(
+                                b,
+                                emitter.base,
+                                pc,
+                                op,
+                                &spans,
+                                &invariants,
+                            );
+                            continue;
+                        }
                         if op.opcode == 9
                             && pc > r.start
                             && counted::multiply(b, emitter, r.start, pc)
@@ -306,7 +343,7 @@ impl<'a> Cycle<'a> {
         }
         b.ins().jump(entry, &arguments(totals));
         b.switch_to_block(slow);
-        if let Some((_, resume)) = span {
+        if let Some(resume) = resume {
             b.ins().jump(resume, &arguments(exit.counts));
             b.switch_to_block(resume);
             exit.counts = std::array::from_fn(|i| b.block_params(resume)[i]);

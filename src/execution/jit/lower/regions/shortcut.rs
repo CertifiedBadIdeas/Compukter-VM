@@ -126,7 +126,7 @@ impl Path<'_> {
         b.switch_to_block(ok);
     }
     pub(super) fn emit(&self, b: &mut FunctionBuilder<'_>, child: &Emitter<'_>) -> Option<()> {
-        if child.read_sites.is_empty() {
+        if child.span_sites.is_empty() {
             return None;
         }
         let flow = flow::Flow::args(self.call)?;
@@ -219,7 +219,7 @@ impl Path<'_> {
                         }
                     }
                     flow::Expr::Read(code, receiver, key) => {
-                        let &(_, site) = child.read_sites.iter().find(|&&(site, _)| site == pc)?;
+                        let &(_, site) = child.span_sites.iter().find(|&&(site, _)| site == pc)?;
                         let index = flow::is_indexed(code).then(|| state.values[key]);
                         let read = reads::Access {
                             id: site,

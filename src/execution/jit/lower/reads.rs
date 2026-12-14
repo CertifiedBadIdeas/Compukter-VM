@@ -170,27 +170,30 @@ impl Access {
     }
 }
 
-/// A validated slot is invariant across iterations without any stores,
-/// helper calls, or change of receiver. The index guard stays in the loop.
-pub(super) struct IntSpan {
-    data: Value,
-    length: Value,
+/// Layout is invariant across numeric stores. A single PC has a single
+/// slot whether its checked body or its loop preheader is emitted first.
+pub(super) struct Span {
+    pub data: Value,
+    pub length: Value,
     pub valid: Value,
 }
 
-impl IntSpan {
+impl Span {
     pub(super) fn prepare(
         b: &mut FunctionBuilder<'_>,
         emitter: &mut Emitter<'_>,
         pc: usize,
         receiver: Value,
     ) -> Self {
-        let op = emitter.plan.ops[pc];
-        assert_eq!(op.opcode, ARRAY_LOAD + 1);
-        let id = *emitter.next_slot;
-        assert!(id < SLOTS && emitter.reserved_read.is_none());
-        *emitter.next_slot += 1;
-        emitter.reserved_read = Some((pc, id));
+        let id = if let Some(&(_, id)) = emitter.span_sites.iter().find(|&&(at, _)| at == pc) {
+            id
+        } else {
+            let id = *emitter.next_slot;
+            assert!(id < SLOTS);
+            *emitter.next_slot += 1;
+            emitter.span_sites.push((pc, id));
+            id
+        };
         let slot = (offset_of!(HeapContext<'_, '_>, spans) + id * size_of::<SpanSlot>()) as u32;
         let known = load(
             b,

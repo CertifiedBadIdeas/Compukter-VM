@@ -43,6 +43,29 @@ pub(super) struct RegionBlock {
 }
 
 impl Plan {
+    // Profitability only. Narrow array helpers never publish a full-width
+    // span, so a group would keep trying the same cold guard on every lap.
+    // Unknown layouts still need the same live span proof as all others.
+    pub(super) fn note_packed_arrays(&mut self, image: &ExecutionImage, function: usize) {
+        use crate::execution::layout::RuntimeTypeLayout;
+        if !self.ops.iter().any(|op| matches!(op.opcode, 217 | 225)) {
+            return;
+        }
+        let Some(f) = image.function(function) else {
+            return;
+        };
+        for (reg, layout) in f.registers.iter().zip(&f.frame_layout.values) {
+            let [component] = layout.components.as_ref() else {
+                continue;
+            };
+            if matches!(reg.nominal.and_then(|key| image.type_layout(key)),
+                Some(RuntimeTypeLayout::Array { element }) if element.bytes() < 4)
+            {
+                self.packed_arrays.push(component.offset);
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "guest-benchmark"))]
     pub(in super::super) fn region(image: &ExecutionImage, entry: usize) -> Option<Self> {
         Self::region_from(image, entry, 0)
@@ -224,6 +247,7 @@ impl Plan {
                     .any(|b| b.first_instruction == 0 && b.id == *target as usize)
             })
         });
+        result.note_packed_arrays(image, function);
         (result.region.first()?.id == entry
             && (!result.calls.is_empty() || (connected && result.worth_compiling())))
         .then_some(result)
@@ -710,9 +734,8 @@ fn emit_call(
         window: call.frame.base + 1,
         plan: &call.body,
         memo: emitter.memo,
-        read_sites: Vec::new(),
+        span_sites: Vec::new(),
         next_slot: emitter.next_slot,
-        reserved_read: None,
         module: emitter.module,
         helpers: emitter.helpers,
         values: None,
@@ -2036,11 +2059,40 @@ mod tests {
         let limit = plan.ops[test.start + 1].lhs;
         let receiver = plan.ops[body.start + 1].lhs;
         let acc = plan.ops[body.start + 2].lhs;
-        // A limit derived from the running accumulator cannot guard a group.
-        let bound_copy = test.start + 1;
-        plan.ops[bound_copy].lhs = acc;
-        assert!(batch::Cycle::find(&plan, body).is_none());
-        plan.ops[bound_copy].lhs = limit;
+        // A changing bound forbids an unconditional reduction. A guarded
+        // memory group still evaluates the branch after every iteration.
+        plan.ops[test.start + 1].lhs = acc;
+        let changing = compile(plan, Reservation::acquire().unwrap()).unwrap();
+        let mut arena = backed_arena(128);
+        let mut frame = arena
+            .prepared_frame(FrameReservation {
+                base: 0,
+                byte_len: 128,
+            })
+            .unwrap();
+        frame.jit_bytes().fill(0);
+        frame
+            .write(receiver, array.to_bits().to_le_bytes())
+            .unwrap();
+        frame.write(acc, 1_i32.to_le_bytes()).unwrap();
+        // The accumulator stays one ahead until the fifth load returns zero.
+        heap.write_payload(array, 24, &0_i32.to_le_bytes()).unwrap();
+        let result = changing.execute_region(
+            &mut frame,
+            HeapAccess {
+                image: &image,
+                heap: &mut heap,
+            },
+            RunState::new(4096, 4096, 4096, 0, 0),
+        );
+        assert!(result.run.failure.is_none());
+        assert_eq!(result.run.state.batched, 4);
+        for slot in [index, acc] {
+            assert_eq!(frame.read::<4>(slot).unwrap(), 5_i32.to_le_bytes());
+        }
+        heap.write_payload(array, 24, &1_i32.to_le_bytes()).unwrap();
+
+        let plan = Plan::region(&image, 3).unwrap();
         let compiled = compile(plan, Reservation::acquire().unwrap()).unwrap();
         for n in [i32::MIN, 1, 8, 9, 10, 16, 17, 19, 20, i32::MAX] {
             let mut arena = backed_arena(128);

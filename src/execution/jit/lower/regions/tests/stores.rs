@@ -201,3 +201,83 @@ fn adjacent_call_sites_can_end_at_an_interpreter_boundary() {
     assert_eq!(plan.calls[1].pc, 2);
     assert!(plan.calls[1].returns.is_empty());
 }
+
+#[test]
+#[cfg(all(target_endian = "little", target_pointer_width = "64"))]
+fn memory_groups_keep_store_order_through_aliases_and_fall_back_before_a_fault() {
+    let image = ExecutionImage::admit(
+        fixtures::primitive_array_roundtrip_cases().remove(0).0,
+        fixtures::profile(),
+    )
+    .unwrap();
+    let ty = (0..image.type_count())
+        .find(|&id| {
+            matches!(
+                image.type_layout(image.type_key(id).unwrap()),
+                Some(RuntimeTypeLayout::Array { .. })
+            )
+        })
+        .unwrap();
+    for (mask, length, step, start, groups) in [
+        (None, 19i32, 1i32, 0i32, 16),
+        (None, 19, -1, 18, 16),
+        (Some(15), 16, 1, i32::MAX - 3, 24),
+        (Some(31), 19, 1, 0, 0),
+    ] {
+        let ops = [
+            op(IMMEDIATE32, 24, mask.unwrap_or(-1) as u32, 0),
+            op(121, 28, 8, 24),
+            op(ARRAY_STORE + 1, 16, 0, 28),
+            op(ARRAY_LOAD + 1, 20, 4, 28),
+            op(IMMEDIATE32, 24, 1, 0),
+            op(1, 16, 20, 24),
+            op(IMMEDIATE32, 24, step as u32, 0),
+            op(1, 8, 8, 24),
+            op(JUMP, 0, 0, 0),
+        ];
+        let native = linear(&simple_code(&ops), ops.len());
+        let mut heap = Heap::new(&image.storage_plan()).unwrap();
+        let reservation = heap
+            .reserve(AllocationRequest {
+                block_bytes: 128,
+                type_id: ty as u32,
+            })
+            .unwrap()
+            .unwrap();
+        let array = heap.commit(reservation).unwrap();
+        heap.write_payload(array, 0, &length.to_le_bytes()).unwrap();
+        let mut arena = backed_arena(32);
+        let mut frame = arena
+            .prepared_frame(FrameReservation {
+                base: 0,
+                byte_len: 32,
+            })
+            .unwrap();
+        frame.jit_bytes().fill(0);
+        for dst in [0, 4] {
+            frame.write(dst, array.to_bits().to_le_bytes()).unwrap();
+        }
+        frame.write(8, start.to_le_bytes()).unwrap();
+        let run = native
+            .execute_region(
+                &mut frame,
+                HeapAccess {
+                    image: &image,
+                    heap: &mut heap,
+                },
+                RunState::new(225, 225, 225, 0, 0),
+            )
+            .run;
+        let count = if mask == Some(15) { 25_i32 } else { 19 };
+        assert_eq!(run.failure.is_some(), count == 19);
+        if count == 19 {
+            assert_eq!(run.state.instruction, 2);
+        }
+        assert_eq!(frame.read::<4>(16).unwrap(), count.to_le_bytes());
+        assert_eq!(
+            frame.read::<4>(8).unwrap(),
+            start.wrapping_add(count * step).to_le_bytes()
+        );
+        assert_eq!(run.state.batched, groups);
+    }
+}

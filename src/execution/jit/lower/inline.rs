@@ -430,6 +430,7 @@ impl Call {
         if (returns.is_empty() && !external) || body.required_bytes > bytes {
             return None;
         }
+        body.note_packed_arrays(image, target);
         Some(Self {
             pc: 0,
             frame,

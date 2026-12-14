@@ -62,7 +62,15 @@ impl Flow {
         Some(f)
     }
 
-    fn operand(&mut self, offset: u32) -> Option<Id> {
+    pub(super) fn forget(&mut self, offset: u32) {
+        // Distinct writes of unknown bits must not compare equal.
+        let id = self.nodes.len();
+        self.nodes.push(Expr::Invalidated);
+        self.facts.push(Range::ANY);
+        self.slots.insert(offset, id);
+    }
+
+    pub(super) fn operand(&mut self, offset: u32) -> Option<Id> {
         if let Some(&v) = self.slots.get(&offset) {
             return Some(v);
         }
