@@ -15,15 +15,15 @@ use crate::execution::{
     TypeKey,
 };
 
-/// A single generated read site owns each slot, including in inline callees.
-/// Zero receiver means invalid. Pointers are only borrowed until the next
-/// store or native exit. The caller must invalidate all slots before writes.
+/// Layout proof for one static site in one invocation. Zero receiver
+/// means invalid. Stores change payload bits but cannot move, resize or
+/// retype live blocks. Keep offsets only, never a borrow across helpers.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
-pub(in crate::execution) struct ReadSlot {
+pub(in crate::execution) struct SpanSlot {
     pub(in crate::execution) receiver: u32,
     pub(in crate::execution) length: u32,
-    pub(in crate::execution) data: *const u8,
+    pub(in crate::execution) offset: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +54,12 @@ pub(in crate::execution) struct NativeHeap<'a> {
 }
 
 impl<'a> NativeHeap<'a> {
+    /// Reborrow the arena after each synchronous helper. Rust slices
+    /// into it have expired before native code may touch payload bytes.
+    pub(in crate::execution) fn arena_base(&mut self) -> *mut u8 {
+        self.heap.arena.as_mut_ptr().cast()
+    }
+
     pub(in crate::execution) fn new(heap: &'a mut Heap, image: &'a ExecutionImage) -> Self {
         Self {
             heap,
@@ -104,7 +110,7 @@ impl<'a> NativeHeap<'a> {
         &mut self,
         op: Operation,
         frame: &mut PreparedFrame<'_>,
-        slot: Option<&mut ReadSlot>,
+        slot: Option<&mut SpanSlot>,
     ) -> Result<(), InstructionFailure> {
         // Decline before any mutation. The general helper preserves the exact
         // error order, reference assignability checks and packed encodings.
@@ -156,7 +162,7 @@ impl<'a> NativeHeap<'a> {
         &mut self,
         op: Operation,
         frame: &mut PreparedFrame<'_>,
-        slot: Option<&mut ReadSlot>,
+        slot: Option<&mut SpanSlot>,
     ) -> Option<()> {
         let store = OP > FIELD_SET;
         let kind = OP - if store { FIELD_SET } else { FIELD_GET };
@@ -183,6 +189,13 @@ impl<'a> NativeHeap<'a> {
             } else {
                 bytes.copy_from_slice(&frame.read::<8>(op.dst).ok()?);
             }
+            if let Some(slot) = slot {
+                *slot = SpanSlot {
+                    receiver: receiver.to_bits(),
+                    length: 1,
+                    offset: start as u32,
+                };
+            }
             return Some(());
         }
         let bytes = &self.heap.backing()[range];
@@ -196,10 +209,10 @@ impl<'a> NativeHeap<'a> {
             frame.write::<8>(op.dst, bytes.try_into().ok()?).ok()?;
         }
         if let Some(slot) = slot {
-            *slot = ReadSlot {
+            *slot = SpanSlot {
                 receiver: receiver.to_bits(),
                 length: 1,
-                data: bytes.as_ptr(),
+                offset: start as u32,
             };
         }
         Some(())
@@ -210,7 +223,7 @@ impl<'a> NativeHeap<'a> {
         &mut self,
         op: Operation,
         frame: &mut PreparedFrame<'_>,
-        slot: Option<&mut ReadSlot>,
+        slot: Option<&mut SpanSlot>,
     ) -> Option<()> {
         let opcode = OP & 0xffff;
         // Stores of references require the full runtime assignability check.
@@ -222,10 +235,10 @@ impl<'a> NativeHeap<'a> {
         if opcode == ARRAY_LENGTH {
             frame.write(op.dst, array.length.to_le_bytes()).ok()?;
             if let Some(slot) = slot {
-                *slot = ReadSlot {
+                *slot = SpanSlot {
                     receiver: bits,
                     length: array.length,
-                    data: core::ptr::null(),
+                    offset: 0,
                 };
             }
             return Some(());
@@ -260,6 +273,20 @@ impl<'a> NativeHeap<'a> {
                 (2, I64) | (4, F64) => bytes.copy_from_slice(&frame.read::<8>(op.dst).ok()?),
                 _ => return None,
             }
+            // Only exact-width numeric elements permit an unchecked
+            // byte copy after the receiver and bounds guards succeed.
+            if matches!(
+                (kind, array.element),
+                (1, I32) | (2, I64) | (3, F32) | (4, F64)
+            ) {
+                if let Some(slot) = slot {
+                    *slot = SpanSlot {
+                        receiver: bits,
+                        length: array.length,
+                        offset: array.start,
+                    };
+                }
+            }
             return Some(());
         }
         let bytes = &self.heap.backing()[range];
@@ -270,10 +297,10 @@ impl<'a> NativeHeap<'a> {
             (1, I32) | (2, I64) | (3, F32) | (4, F64) | (7, Ref)
         ) {
             if let Some(slot) = slot {
-                *slot = ReadSlot {
+                *slot = SpanSlot {
                     receiver: bits,
                     length: array.length,
-                    data: self.heap.backing()[array.start as usize..].as_ptr(),
+                    offset: array.start,
                 };
             }
         }

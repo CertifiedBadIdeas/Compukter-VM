@@ -3,12 +3,12 @@
  * Copyright 2026 Vsevolod Petrov (lazyhat)
  * Licensed under the Apache License, Version 2.0.
  */
-//! Guarded reads of spans previously validated at the same static site.
+//! Guarded accesses of spans previously validated at the same static site.
 use super::*;
 use cranelift_codegen::ir::Block;
 use std::mem::{offset_of, size_of};
 
-pub(super) const SLOTS: usize = 8;
+pub(super) const SLOTS: usize = 24;
 
 pub(super) fn read_type(opcode: u32) -> Option<Type> {
     Some(match opcode & 0xffff {
@@ -37,7 +37,12 @@ pub(super) fn emit(
         return None;
     }
     let opcode = op.opcode & 0xffff;
-    let ty = read_type(opcode)?;
+    let write = matches!(opcode, 209..=212 | 225..=228);
+    let ty = match opcode {
+        209 | 211 | 225 | 227 => types::I32,
+        210 | 212 | 226 | 228 => types::I64,
+        _ => read_type(opcode)?,
+    };
     let id = reserved.unwrap_or_else(|| {
         let id = *next;
         *next += 1;
@@ -45,24 +50,73 @@ pub(super) fn emit(
     });
     let receiver = load(b, base, types::I32, op.lhs);
     let index =
-        (opcode > ARRAY_LOAD && opcode < ARRAY_STORE).then(|| load(b, base, types::I32, op.rhs));
+        (opcode > ARRAY_LOAD && opcode < ARRAY_LENGTH).then(|| load(b, base, types::I32, op.rhs));
     let miss = b.create_block();
     let done = b.create_block();
-    let value = Read { id, op, ty }.hit(b, opaque, receiver, index, miss);
-    store(b, base, op.dst, value);
+    let access = Access { id, op, ty };
+    if write {
+        let address = access.locate(b, opaque, receiver, index, miss);
+        let value = load(b, base, ty, op.dst);
+        store(b, address, 0, value);
+    } else {
+        let value = access.hit(b, opaque, receiver, index, miss);
+        store(b, base, op.dst, value);
+    }
     b.ins().jump(done, &[]);
     b.switch_to_block(miss);
     Some((id, done))
 }
 
-pub(super) struct Read {
+pub(super) struct Access {
     pub id: usize,
     pub op: Operation,
     pub ty: Type,
 }
 
-impl Read {
+fn payload(b: &mut FunctionBuilder<'_>, opaque: Value, slot: u32) -> Value {
+    let base = load(
+        b,
+        opaque,
+        types::I64,
+        offset_of!(HeapContext<'_, '_>, arena) as u32,
+    );
+    let offset = load(
+        b,
+        opaque,
+        types::I32,
+        slot + offset_of!(SpanSlot, offset) as u32,
+    );
+    let offset = b.ins().uextend(types::I64, offset);
+    b.ins().iadd(base, offset)
+}
+
+impl Access {
     pub(super) fn hit(
+        self,
+        b: &mut FunctionBuilder<'_>,
+        opaque: Value,
+        receiver: Value,
+        index: Option<Value>,
+        miss: Block,
+    ) -> Value {
+        let Self { op, ty, .. } = self;
+        let location = self.locate(b, opaque, receiver, index, miss);
+        let value = if op.opcode == ARRAY_LENGTH {
+            location
+        } else {
+            load(b, location, ty, 0)
+        };
+
+        if op.opcode & NON_NULL != 0 || op.opcode == FIELD_GET + 7 {
+            // Another index or an alias write can expose a null. For fields
+            // let the checked helper decide whether null is admissible.
+            let present = b.create_block();
+            b.ins().brif(value, present, &[], miss, &[]);
+            b.switch_to_block(present);
+        }
+        value
+    }
+    fn locate(
         self,
         b: &mut FunctionBuilder<'_>,
         opaque: Value,
@@ -72,13 +126,16 @@ impl Read {
     ) -> Value {
         let Self { id, op, ty } = self;
         let opcode = op.opcode & 0xffff;
-        assert_eq!(index.is_some(), opcode > ARRAY_LOAD && opcode < ARRAY_STORE);
-        let slot = (offset_of!(HeapContext<'_, '_>, reads) + id * size_of::<ReadSlot>()) as u32;
+        assert_eq!(
+            index.is_some(),
+            opcode > ARRAY_LOAD && opcode < ARRAY_LENGTH
+        );
+        let slot = (offset_of!(HeapContext<'_, '_>, spans) + id * size_of::<SpanSlot>()) as u32;
         let known = load(
             b,
             opaque,
             types::I32,
-            slot + offset_of!(ReadSlot, receiver) as u32,
+            slot + offset_of!(SpanSlot, receiver) as u32,
         );
         let same = b.ins().icmp(IntCC::Equal, receiver, known);
         let live = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);
@@ -87,7 +144,7 @@ impl Read {
             b,
             opaque,
             types::I32,
-            slot + offset_of!(ReadSlot, length) as u32,
+            slot + offset_of!(SpanSlot, length) as u32,
         );
         if let Some(i) = index {
             let inside = b.ins().icmp(IntCC::UnsignedLessThan, i, length);
@@ -97,31 +154,19 @@ impl Read {
 
         b.ins().brif(valid, hit, &[], miss, &[]);
         b.switch_to_block(hit);
-        let value = if op.opcode == ARRAY_LENGTH {
+        if op.opcode == ARRAY_LENGTH {
             length
         } else {
             // The helper checked the complete span and element width. The unsigned
             // bound rejects negative indices. Widen before scaling the index.
-            let mut addr = load(
-                b,
-                opaque,
-                types::I64,
-                slot + offset_of!(ReadSlot, data) as u32,
-            );
+            let mut addr = payload(b, opaque, slot);
             if let Some(i) = index {
                 let i = b.ins().uextend(types::I64, i);
                 let delta = b.ins().imul_imm_s(i, i64::from(ty.bytes()));
                 addr = b.ins().iadd(addr, delta);
             }
-            load(b, addr, ty, 0)
-        };
-        if op.opcode & NON_NULL != 0 {
-            // A different element of the same reference array may be null.
-            let present = b.create_block();
-            b.ins().brif(value, present, &[], miss, &[]);
-            b.switch_to_block(present);
+            addr
         }
-        value
     }
 }
 
@@ -142,16 +187,16 @@ impl IntSpan {
     ) -> Self {
         let op = emitter.plan.ops[pc];
         assert_eq!(op.opcode, ARRAY_LOAD + 1);
-        let id = *emitter.next_read;
+        let id = *emitter.next_slot;
         assert!(id < SLOTS && emitter.reserved_read.is_none());
-        *emitter.next_read += 1;
+        *emitter.next_slot += 1;
         emitter.reserved_read = Some((pc, id));
-        let slot = (offset_of!(HeapContext<'_, '_>, reads) + id * size_of::<ReadSlot>()) as u32;
+        let slot = (offset_of!(HeapContext<'_, '_>, spans) + id * size_of::<SpanSlot>()) as u32;
         let known = load(
             b,
             emitter.opaque,
             types::I32,
-            slot + offset_of!(ReadSlot, receiver) as u32,
+            slot + offset_of!(SpanSlot, receiver) as u32,
         );
         let live = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);
         let same = b.ins().icmp(IntCC::Equal, receiver, known);
@@ -160,14 +205,9 @@ impl IntSpan {
             b,
             emitter.opaque,
             types::I32,
-            slot + offset_of!(ReadSlot, length) as u32,
+            slot + offset_of!(SpanSlot, length) as u32,
         );
-        let data = load(
-            b,
-            emitter.opaque,
-            types::I64,
-            slot + offset_of!(ReadSlot, data) as u32,
-        );
+        let data = payload(b, emitter.opaque, slot);
         Self {
             data,
             length,
@@ -196,5 +236,57 @@ impl IntSpan {
         let addr = b.ins().iadd(data, delta);
         let next = b.ins().ireduce(types::I32, end);
         (addr, next, length)
+    }
+}
+
+/// A non-null receiver that passed this exact cast or dispatch check
+/// cannot change class before allocation or GC ends the native call.
+/// Only the full validated reference is re-used, never the object's data.
+pub(super) struct TypeGuard {
+    receiver: Value,
+    offset: u32,
+    done: Block,
+}
+
+impl TypeGuard {
+    pub(super) fn probe(
+        b: &mut FunctionBuilder<'_>,
+        opaque: Value,
+        next: &mut usize,
+        receiver: Value,
+        dest: Option<(Value, u32)>,
+    ) -> Option<Self> {
+        if *next >= SLOTS || !cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+            return None;
+        }
+        let offset = (offset_of!(HeapContext<'_, '_>, spans)
+            + *next * size_of::<SpanSlot>()
+            + offset_of!(SpanSlot, receiver)) as u32;
+        *next += 1;
+        let known = load(b, opaque, types::I32, offset);
+        let same = b.ins().icmp(IntCC::Equal, receiver, known);
+        let live = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);
+        let hit = b.ins().band(same, live);
+        let cached = b.create_block();
+        let miss = b.create_block();
+        let done = b.create_block();
+        b.ins().brif(hit, cached, &[], miss, &[]);
+        b.switch_to_block(cached);
+        if let Some((base, dst)) = dest {
+            store(b, base, dst, receiver);
+        }
+        b.ins().jump(done, &[]);
+        b.switch_to_block(miss);
+        Some(Self {
+            receiver,
+            offset,
+            done,
+        })
+    }
+
+    pub(super) fn accept(self, b: &mut FunctionBuilder<'_>, opaque: Value) {
+        store(b, opaque, self.offset, self.receiver);
+        b.ins().jump(self.done, &[]);
+        b.switch_to_block(self.done);
     }
 }

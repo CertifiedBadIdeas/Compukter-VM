@@ -9972,3 +9972,141 @@ pub(super) fn jit_array_reference_artifact() -> VerifiedArtifact {
         configure_stack(artifact, 5, 2);
     })
 }
+
+#[cfg(all(test, feature = "baseline-jit"))]
+pub(super) fn jit_store_then_allocate_artifact() -> VerifiedArtifact {
+    verified_mutated(|artifact| {
+        use Instruction::*;
+        let int = primitive(1);
+        let unit = primitive(0);
+        let array = ValueType {
+            kind: 7,
+            flags: 0,
+            nominal_type: TypeId(1),
+        };
+        let m = &mut artifact.modules[0];
+        m.types = vec![
+            function_type(unit, vec![]),
+            NominalType::Array {
+                storage: 0,
+                name: 0,
+                super_type: None,
+                element: int,
+            },
+            function_type(unit, vec![array, int]),
+            function_type(int, vec![array, int]),
+        ];
+        m.declared_types = 4;
+        m.constants = vec![Constant::I32(0), Constant::I32(1), Constant::I32(5)];
+        m.functions = vec![
+            function(0, 0, vec![array, int, int, int, int, primitive(5)], 0),
+            function(2, 2, vec![array, int], 4),
+            function(3, 2, vec![array, int, int, array], 5),
+        ];
+        m.functions[0].block_count = 4;
+        m.functions[2].block_count = 2;
+        m.declared_functions = 3;
+        install_owned_blocks(
+            artifact,
+            vec![
+                (
+                    FunctionId(0),
+                    vec![
+                        Const {
+                            dst: 2,
+                            constant: 2,
+                        },
+                        Jump { target: 1 },
+                    ],
+                ),
+                (
+                    FunctionId(0),
+                    vec![
+                        NewArray {
+                            dst: 0,
+                            type_ref: 1,
+                            length: 2,
+                        },
+                        Const {
+                            dst: 1,
+                            constant: 0,
+                        },
+                        Jump { target: 2 },
+                    ],
+                ),
+                (
+                    FunctionId(0),
+                    vec![
+                        Const {
+                            dst: 3,
+                            constant: 1,
+                        },
+                        CallDirect {
+                            dst: u16::MAX,
+                            function_ref: 1,
+                            args: Box::new([0, 1]),
+                        },
+                        CallDirect {
+                            dst: 4,
+                            function_ref: 2,
+                            args: Box::new([0, 1]),
+                        },
+                        Add {
+                            form: 1,
+                            dst: 1,
+                            lhs: 4,
+                            rhs: 3,
+                        },
+                        Less {
+                            form: 1,
+                            dst: 5,
+                            lhs: 1,
+                            rhs: 2,
+                        },
+                        Branch {
+                            condition: 5,
+                            true_block: 2,
+                            false_block: 3,
+                        },
+                    ],
+                ),
+                (FunctionId(0), vec![Return { value: u16::MAX }]),
+                (
+                    FunctionId(1),
+                    vec![
+                        ArrayStore {
+                            array: 0,
+                            index: 1,
+                            value: 1,
+                        },
+                        Return { value: u16::MAX },
+                    ],
+                ),
+                (
+                    FunctionId(2),
+                    vec![
+                        ArrayLoad {
+                            dst: 2,
+                            array: 0,
+                            index: 1,
+                        },
+                        Jump { target: 6 },
+                    ],
+                ),
+                (
+                    FunctionId(2),
+                    vec![
+                        NewArray {
+                            dst: 3,
+                            type_ref: 1,
+                            length: 1,
+                        },
+                        Return { value: 2 },
+                    ],
+                ),
+            ],
+        );
+        artifact.modules[0].blocks[2].flags = 1;
+        configure_stack(artifact, 6, 2);
+    })
+}

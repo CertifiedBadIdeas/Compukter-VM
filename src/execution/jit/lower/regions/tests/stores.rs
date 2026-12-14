@@ -1,0 +1,203 @@
+/*
+ * The Compukters Developers
+ * Copyright 2026 Vsevolod Petrov (lazyhat)
+ * Licensed under the Apache License, Version 2.0.
+ */
+use super::super::super::HEAP_CALLS;
+use super::*;
+use crate::execution::{
+    heap::AllocationRequest, layout::RuntimeTypeLayout, prepared::tests::simple_code,
+};
+
+fn op(opcode: u32, dst: u32, lhs: u32, rhs: u32) -> Operation {
+    Operation {
+        opcode,
+        dst,
+        lhs,
+        rhs,
+    }
+}
+
+#[test]
+fn repeated_array_updates_check_bounds_and_reload_aliased_bytes() {
+    let primitives = fixtures::primitive_array_roundtrip_cases()
+        .into_iter()
+        .enumerate()
+        .map(|(n, (artifact, _))| (artifact, n as u32 + 1, n < 4));
+    let packed = (1..=4).map(|storage| {
+        (
+            fixtures::packed_array_roundtrip_artifact(storage, -1, -1),
+            1,
+            false,
+        )
+    });
+    for (artifact, kind, direct) in primitives.chain(packed) {
+        let width = if matches!(kind, 2 | 4) { 8 } else { 4 };
+        let image = ExecutionImage::admit(artifact, fixtures::profile()).unwrap();
+        let ty = (0..image.type_count())
+            .find(|&id| {
+                matches!(
+                    image.type_layout(image.type_key(id).unwrap()),
+                    Some(RuntimeTypeLayout::Array { .. })
+                )
+            })
+            .unwrap();
+        let ops = [
+            op(ARRAY_STORE + kind, 16, 0, 8),
+            op(ARRAY_LOAD + kind, 24, 4, 8),
+            op(if width == 4 { COPY32 } else { COPY64 }, 16, 32, 0),
+            op(1, 8, 8, 12),
+            op(JUMP, 0, 0, 0),
+        ];
+        let native = linear(&simple_code(&ops), ops.len());
+        for step in [1i32, -1] {
+            let mut heap = Heap::new(&image.storage_plan()).unwrap();
+            let reservation = heap
+                .reserve(AllocationRequest {
+                    block_bytes: 64,
+                    type_id: ty as u32,
+                })
+                .unwrap()
+                .unwrap();
+            let array = heap.commit(reservation).unwrap();
+            heap.write_payload(array, 0, &2_i32.to_le_bytes()).unwrap();
+            let mut arena = backed_arena(48);
+            let mut frame = arena
+                .prepared_frame(FrameReservation {
+                    base: 0,
+                    byte_len: 48,
+                })
+                .unwrap();
+            frame.jit_bytes().fill(0);
+            for dst in [0, 4] {
+                frame.write(dst, array.to_bits().to_le_bytes()).unwrap();
+            }
+            let start = if step == 1 { 0i32 } else { 1 };
+            frame.write(8, start.to_le_bytes()).unwrap();
+            frame.write(12, step.to_le_bytes()).unwrap();
+            frame.write(16, 1_u64.to_le_bytes()).unwrap();
+            let next = if !direct { 0u64 } else { 0x1122_3344_5500_0012 };
+            frame.write(32, next.to_le_bytes()).unwrap();
+            HEAP_CALLS.set(0);
+            let run = native
+                .execute_region(
+                    &mut frame,
+                    HeapAccess {
+                        image: &image,
+                        heap: &mut heap,
+                    },
+                    RunState::new(100, 100, 100, 0, 0),
+                )
+                .run;
+            assert!(run.failure.is_some());
+            assert_eq!(run.state.instruction, 0);
+            assert_eq!(
+                frame.read::<4>(8).unwrap(),
+                (start + 2 * step).to_le_bytes()
+            );
+            assert_eq!(
+                frame.read::<8>(24).unwrap()[..width],
+                next.to_le_bytes()[..width]
+            );
+            if direct {
+                for (i, bits) in [(start, 1), (start + step, next)] {
+                    let actual = heap
+                        .read_payload(array, 8 + i as u32 * width as u32, width as u32)
+                        .unwrap();
+                    assert_eq!(actual[..width], bits.to_le_bytes()[..width]);
+                }
+            }
+            if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+                // Cold read and write, two hits, then a checked fault. Packed
+                // arrays, Bool and Char always use the general checked helpers.
+                assert_eq!(HEAP_CALLS.get(), if direct { 3 } else { 5 });
+            }
+        }
+    }
+}
+
+#[test]
+fn field_store_site_follows_receiver_and_does_not_authorize_null() {
+    let image = ExecutionImage::admit(
+        fixtures::primitive_field_roundtrip_cases().remove(0),
+        fixtures::profile(),
+    )
+    .unwrap();
+    let field = &image.code().fields[0];
+    let ops = [
+        op(FIELD_SET + 1, 12, 0, 0),
+        op(FIELD_GET + 1, 20, 0, 0),
+        op(COPY32, 0, 4, 0),
+        op(COPY32, 4, 8, 0),
+        op(COPY32, 8, 24, 0),
+        op(1, 12, 12, 16),
+        op(JUMP, 0, 0, 0),
+    ];
+    let native = linear(&simple_code(&ops), ops.len());
+    let mut heap = Heap::new(&image.storage_plan()).unwrap();
+    let mut allocate = || {
+        let r = heap
+            .reserve(AllocationRequest {
+                block_bytes: 64,
+                type_id: image.type_id(field.owner).unwrap(),
+            })
+            .unwrap()
+            .unwrap();
+        heap.commit(r).unwrap()
+    };
+    let (a, b) = (allocate(), allocate());
+    let mut arena = backed_arena(32);
+    let mut frame = arena
+        .prepared_frame(FrameReservation {
+            base: 0,
+            byte_len: 32,
+        })
+        .unwrap();
+    frame.jit_bytes().fill(0);
+    for (offset, value) in [
+        (0, a.to_bits()),
+        (4, b.to_bits()),
+        (8, b.to_bits()),
+        (12, 10),
+        (16, 1),
+    ] {
+        frame.write(offset, value.to_le_bytes()).unwrap();
+    }
+    HEAP_CALLS.set(0);
+    let run = native
+        .execute_region(
+            &mut frame,
+            HeapAccess {
+                image: &image,
+                heap: &mut heap,
+            },
+            RunState::new(100, 100, 100, 0, 0),
+        )
+        .run;
+    assert!(run.failure.is_some());
+    assert_eq!(run.state.instruction, 0);
+    assert_eq!(frame.read::<4>(20).unwrap(), 12_i32.to_le_bytes());
+    for (object, expected) in [(a, 10_i32), (b, 12)] {
+        assert_eq!(
+            heap.read_payload(object, field.offset.unwrap(), 4).unwrap()[..4],
+            expected.to_le_bytes()
+        );
+    }
+    if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+        assert_eq!(HEAP_CALLS.get(), 5);
+    }
+}
+
+#[test]
+fn adjacent_call_sites_can_end_at_an_interpreter_boundary() {
+    let image = ExecutionImage::admit(
+        fixtures::jit_store_then_allocate_artifact(),
+        fixtures::profile(),
+    )
+    .unwrap();
+    let plan = Plan::region(&image, 2).unwrap();
+    assert_eq!(plan.calls.len(), 2);
+    assert_eq!(plan.calls[0].pc, 1);
+    assert_eq!(plan.calls[1].pc, 2);
+    assert!(plan.calls[1].returns.is_empty());
+}

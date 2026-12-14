@@ -103,7 +103,7 @@ impl<'a> Cycle<'a> {
         targets: &[(usize, Block)],
         outside: &mut Vec<(Block, Exit)>,
     ) {
-        if self.fold.is_some() && *emitter.next_read >= reads::SLOTS {
+        if self.fold.is_some() && *emitter.next_slot >= reads::SLOTS {
             return;
         }
         let pending = floats::Pending::analyze(&self, emitter);

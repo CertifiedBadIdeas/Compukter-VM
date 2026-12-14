@@ -138,7 +138,7 @@ impl Flow {
     // A successful store cannot resize an array or change the class of
     // an object. Different receiver registers may still name the same
     // object. Only disjoint slot kinds and proven index ranges are safe.
-    // This reuses scalar bits only. The runtime drops every borrowed span.
+    // This reuses scalar bits only. Runtime span metadata is independent.
     fn invalidate(&mut self, store: Operation) {
         let array = store.opcode > ARRAY_STORE;
         let written = self
@@ -242,7 +242,7 @@ pub(super) fn reuse_reads(plan: &mut Plan) {
 // The slow path populates an initially empty slot. In a graph that
 // mutates the heap only speculate if the call can be reached again
 // without crossing a direct store. This is a profitability heuristic.
-// Stores in other calls still invalidate every runtime read slot.
+// Indirect stores may change values, but never the checked layout.
 pub(super) fn recurrent(plan: &Plan, pc: usize) -> bool {
     let Some(start) = plan.region.iter().find(|r| (r.start..r.end).contains(&pc)) else {
         return false;

@@ -1055,3 +1055,13 @@ fn check_batched_restoration(image: ExecutionImage, entries: std::ops::Range<usi
     }
     assert!(statistics(image.code()).hits > 0);
 }
+
+#[test]
+fn two_calls_in_one_block_restore_writes_and_exit_before_allocation() {
+    let image = ExecutionImage::admit(
+        fixtures::jit_store_then_allocate_artifact(),
+        fixtures::profile(),
+    )
+    .unwrap();
+    check_batched_restoration(image, 2..3);
+}

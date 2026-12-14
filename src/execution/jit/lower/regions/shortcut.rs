@@ -84,9 +84,9 @@ fn empty_return(call: &inline::Call, input: u32) -> Option<Cost> {
     None
 }
 
-// Keep code growth bounded even for diamonds sharing a long tail. Stores
-// in the caller invalidate ReadSlots at the write barrier. We only consume
-// live slots, and reject effects along the entire speculative path.
+// Keep code growth bounded even for diamonds sharing a long tail. Use
+// live span metadata to reload the current bits and reject effects along
+// the entire speculative path.
 pub(super) fn eligible(call: &inline::Call) -> bool {
     let plan = &call.body;
     plan.has_heap
@@ -221,7 +221,7 @@ impl Path<'_> {
                     flow::Expr::Read(code, receiver, key) => {
                         let &(_, site) = child.read_sites.iter().find(|&&(site, _)| site == pc)?;
                         let index = flow::is_indexed(code).then(|| state.values[key]);
-                        let read = reads::Read {
+                        let read = reads::Access {
                             id: site,
                             op,
                             ty: types::I32,

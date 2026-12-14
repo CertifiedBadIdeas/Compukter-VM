@@ -71,7 +71,8 @@ impl Plan {
             }
             if result.region.len() == 16
                 || limits.blocks >= inline::MAX_EXPANDED_BLOCKS
-                || limits.ops == MAX_OPS
+                || limits.ops == inline::MAX_EXPANDED_OPS
+                || result.ops.len() == MAX_OPS
             {
                 break;
             }
@@ -85,7 +86,8 @@ impl Plan {
                 block
                     .instruction_count
                     .checked_sub(first_instruction)?
-                    .min(MAX_OPS - limits.ops),
+                    .min(MAX_OPS - result.ops.len())
+                    .min(inline::MAX_EXPANDED_OPS - limits.ops),
             ) else {
                 continue;
             };
@@ -94,11 +96,13 @@ impl Plan {
             }
             limits.copies += prefix.copies.len();
             limits.blocks += 1;
-            let base_count = prefix.ops.len();
-            limits.ops += base_count;
-            if let Some(mut call) = prefix.extend_call(image, id, first_instruction, &mut limits) {
+            limits.ops += prefix.ops.len();
+            // The suffix can itself stop at another call in this block.
+            // Charge each expansion and its new suffix exactly once.
+            while let Some(mut call) =
+                prefix.extend_call(image, id, first_instruction, result.ops.len(), &mut limits)
+            {
                 call.pc += result.ops.len();
-                limits.ops += prefix.ops.len() - base_count - 1;
                 result.calls.push(call);
             }
 
@@ -589,6 +593,7 @@ fn emit_call(
             .module
             .declare_func_in_func(emitter.helpers[&RECEIVER_GUARD], b.func);
         let receiver = load(b, caller, types::I32, call.args[0].src);
+        let proof = reads::TypeGuard::probe(b, emitter.opaque, emitter.next_slot, receiver, None);
         let expected = b.ins().iconst(types::I32, i64::from(expected));
         let zero = b.ins().iconst(types::I32, 0);
         let check = b.ins().call(
@@ -597,6 +602,9 @@ fn emit_call(
         );
         let miss = b.inst_results(check)[0];
         exit.check(b, miss, 0);
+        if let Some(proof) = proof {
+            proof.accept(b, emitter.opaque);
+        }
     }
     for arg in &call.args {
         if matches!(arg.kind, 5 | 6) {
@@ -640,7 +648,7 @@ fn emit_call(
         plan: &call.body,
         memo: emitter.memo,
         read_sites: Vec::new(),
-        next_read: emitter.next_read,
+        next_slot: emitter.next_slot,
         reserved_read: None,
         module: emitter.module,
         helpers: emitter.helpers,
@@ -886,6 +894,7 @@ fn emit_graph(
 
 #[cfg(test)]
 mod tests {
+    mod stores;
     use super::*;
     use crate::execution::{
         fixtures, frame::FrameReservation, heap::Heap, prepared::tests::backed_arena,

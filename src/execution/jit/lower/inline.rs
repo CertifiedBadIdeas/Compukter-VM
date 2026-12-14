@@ -11,12 +11,14 @@ use crate::execution::{
     machine::Frame,
 };
 
-const MAX_DEPTH: usize = 3;
-const MAX_CALLS: usize = 5;
+const MAX_DEPTH: usize = 4;
+const MAX_CALLS: usize = 12;
 const MAX_FRAME: u32 = 96;
 const MAX_BODY: usize = 64;
 type Visited = u16;
-pub(super) const MAX_EXPANDED_BLOCKS: usize = 32;
+// Keep the outer operation limit independent of inlined bodies.
+pub(super) const MAX_EXPANDED_BLOCKS: usize = 48;
+pub(super) const MAX_EXPANDED_OPS: usize = 192;
 
 pub(super) struct Call {
     pub pc: usize,
@@ -44,21 +46,42 @@ impl Plan {
         image: &ExecutionImage,
         id: usize,
         first: usize,
+        outer: usize,
         limits: &mut Expansion,
     ) -> Option<Call> {
         let pc = first + self.ops.len();
+        let block = image.block(id)?;
+        let room = MAX_OPS.checked_sub(outer + self.ops.len() + 1)?;
+        if pc >= block.instruction_count || limits.ops >= MAX_EXPANDED_OPS || room == 0 {
+            return None;
+        }
         let mut next = *limits;
         next.ops += 1;
         let mut call = Call::read(image, id, pc, 0, &mut next)?;
-        let block = image.block(id)?;
-        let suffix = Self::prefix(
-            image.code(),
-            block.code_start + pc + 1,
-            (block.instruction_count - pc - 1).min(MAX_OPS.checked_sub(next.ops)?),
-        )?;
+        // Another call may follow immediately. Its marker is a valid
+        // paid continuation even if the next expansion is declined.
+        let suffix = if pc + 1 < block.instruction_count
+            && matches!(
+                image.instruction(id, pc + 1),
+                Some(
+                    ResolvedInstruction::PreparedCall { .. }
+                        | ResolvedInstruction::PreparedDispatch { .. }
+                )
+            ) {
+            Self::default()
+        } else {
+            Self::prefix(
+                image.code(),
+                block.code_start + pc + 1,
+                (block.instruction_count - pc - 1)
+                    .min(room)
+                    .min(MAX_EXPANDED_OPS.checked_sub(next.ops)?),
+            )?
+        };
         if !suffix.copies.is_empty() {
             return None;
         }
+        next.ops += suffix.ops.len();
         call.pc = self.ops.len();
         self.required_bytes = self.required_bytes.max(suffix.required_bytes);
         self.has_heap |= suffix.has_heap || call.body.has_heap;
@@ -203,6 +226,7 @@ impl Call {
             ..Plan::default()
         };
         let mut returns = Vec::new();
+        let mut external = false;
         let blocks = callee.first_block..callee.first_block + callee.block_count;
         let mut pending = vec![callee.first_block];
         let mut visited: Visited = 0;
@@ -243,12 +267,13 @@ impl Call {
                 if block_id == callee.first_block {
                     return None;
                 }
+                external = true;
                 continue;
             }
             limits.blocks += 1;
             limits.ops = limits.ops.checked_add(block.instruction_count)?;
             if limits.blocks > MAX_EXPANDED_BLOCKS
-                || limits.ops > MAX_OPS
+                || limits.ops > MAX_EXPANDED_OPS
                 || body.ops.len() + block.instruction_count > MAX_BODY
             {
                 return None;
@@ -363,7 +388,10 @@ impl Call {
                 cost: block.fixed_cost,
             });
         }
-        if returns.is_empty() || body.required_bytes > bytes {
+        // An inlined prefix may transfer to an outside block on every
+        // path (e.g. allocation). That exit materializes the active frames
+        // and lets the ordinary executor perform the return and its checks.
+        if (returns.is_empty() && !external) || body.required_bytes > bytes {
             return None;
         }
         Some(Self {

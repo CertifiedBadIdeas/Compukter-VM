@@ -24,7 +24,7 @@ mod access;
 mod flow;
 mod memo;
 mod reads;
-use crate::execution::heap::native::ReadSlot;
+use crate::execution::heap::native::SpanSlot;
 #[cfg(feature = "jit-diagnostics")]
 mod dump;
 mod inline;
@@ -257,7 +257,8 @@ impl CompiledRun {
         if self.has_heap {
             let access = heap.expect("heap plan requires a scoped heap borrow");
             let mut context = HeapContext {
-                reads: [ReadSlot::default(); reads::SLOTS],
+                spans: [SpanSlot::default(); reads::SLOTS],
+                arena: core::ptr::null_mut(),
                 frame: frame.jit_view(),
                 spare,
                 heap: crate::execution::heap::native::NativeHeap::new(access.heap, access.image),
@@ -334,11 +335,12 @@ impl CompiledRun {
     }
 }
 
-// Only the checked, fixed-layout read slots are visible to generated code.
-// The heap base, reference decoding, validation and errors remain in Rust.
+// Generated code sees only the fixed-layout span slots and arena base.
+// Rust owns reference decoding, initial validation and error reporting.
 #[repr(C)]
 struct HeapContext<'frame, 'heap> {
-    reads: [ReadSlot; reads::SLOTS],
+    spans: [SpanSlot; reads::SLOTS],
+    arena: *mut u8,
     spare: Option<crate::execution::frame::JitFrame<'frame>>,
     frame: crate::execution::frame::JitFrame<'frame>,
     heap: crate::execution::heap::native::NativeHeap<'heap>,
@@ -365,15 +367,10 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
     let context = unsafe { &mut *context.cast::<HeapContext<'_, '_>>() };
     #[cfg(test)]
     HEAP_CALLS.set(HEAP_CALLS.get() + 1);
-    if OPCODE == RECEIVER_GUARD {
-        return u32::from(
-            !std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                context.heap.matches_receiver(dst, lhs)
-            }))
-            .unwrap_or(false),
-        );
-    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if OPCODE == RECEIVER_GUARD {
+            return Ok(u32::from(!context.heap.matches_receiver(dst, lhs)));
+        }
         let mut frame = if window == 0 {
             context.frame.reborrow()
         } else {
@@ -384,25 +381,27 @@ unsafe extern "C" fn checked_heap<const OPCODE: u32>(
                 .reborrow()
                 .window((window - 1) as usize)
         };
-        // A store may create an exclusive borrow of the entire arena.
-        // Discard borrowed addresses even for aliased or failing writes.
-        if matches!(OPCODE & 0xffff, 209..=215 | 225..=231) {
-            context.reads.fill(ReadSlot::default());
-        }
-        context.heap.execute::<OPCODE>(
-            Operation {
-                opcode: OPCODE,
-                dst,
-                lhs,
-                rhs,
-            },
-            &mut frame,
-            context.reads.get_mut(site as usize),
-        )
+        context
+            .heap
+            .execute::<OPCODE>(
+                Operation {
+                    opcode: OPCODE,
+                    dst,
+                    lhs,
+                    rhs,
+                },
+                &mut frame,
+                context.spans.get_mut(site as usize),
+            )
+            .map(|()| 0)
     }))
     .unwrap_or(Err(InstructionFailure::Fault(VmFault::CorruptHeap)));
+    // No address obtained before this helper may be used afterwards.
+    // The slot guards require a successful call before the first hit.
+    context.arena = context.heap.arena_base();
     match result {
-        Ok(()) => 0,
+        Ok(status) => status,
+        Err(_) if OPCODE == RECEIVER_GUARD => 1,
         Err(failure) => {
             context.failure = Some(failure);
             1
@@ -709,7 +708,7 @@ pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<Co
             opaque,
             spare,
             window: 0,
-            next_read: &mut 0,
+            next_slot: &mut 0,
             reserved_read: None,
             plan: &plan,
             module,
@@ -797,7 +796,7 @@ struct Emitter<'a> {
     plan: &'a Plan,
     memo: Option<&'a memo::Memo>,
     read_sites: Vec<(usize, usize)>,
-    next_read: &'a mut usize,
+    next_slot: &'a mut usize,
     reserved_read: Option<(usize, usize)>,
     module: &'a mut JITModule,
     helpers: &'a std::collections::BTreeMap<u32, cranelift_module::FuncId>,
@@ -819,7 +818,7 @@ impl Emitter<'_> {
             helpers,
             values,
             memo,
-            next_read,
+            next_slot,
             reserved_read,
             window,
             ..
@@ -836,7 +835,17 @@ impl Emitter<'_> {
         if heap_kind(op.opcode).is_some() {
             let reserved = reserved_read.take_if(|(at, _)| *at == pc).map(|(_, id)| id);
             let miss = memo.and_then(|m| m.probe(b, base, op));
-            let direct = if miss.is_some() {
+            let proof = if miss.is_none()
+                && !plan.region.is_empty()
+                && matches!(op.opcode, CAST | CAST_NONNULL)
+                && !read_only(helpers)
+            {
+                let receiver = load(b, base, types::I32, op.lhs);
+                reads::TypeGuard::probe(b, opaque, next_slot, receiver, Some((base, op.dst)))
+            } else {
+                None
+            };
+            let direct = if miss.is_some() || proof.is_some() {
                 None
             } else {
                 reads::emit(
@@ -844,7 +853,7 @@ impl Emitter<'_> {
                     base,
                     opaque,
                     op,
-                    next_read,
+                    next_slot,
                     !plan.region.is_empty(),
                     reserved,
                 )
@@ -862,11 +871,16 @@ impl Emitter<'_> {
             );
             let failed = b.inst_results(call)[0];
             guard(b, failed, 4, pc, exit);
+            if let Some(proof) = proof {
+                proof.accept(b, opaque);
+            }
             if let Some(miss) = miss {
                 miss.fill(b, base, op.dst);
             }
             if let Some((id, done)) = direct {
-                self.read_sites.push((pc, id));
+                if reads::read_type(op.opcode).is_some() {
+                    self.read_sites.push((pc, id));
+                }
                 b.ins().jump(done, &[]);
                 b.switch_to_block(done);
             }
