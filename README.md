@@ -418,11 +418,23 @@ checks whether up to eight complete iterations fit both the retirement and
 work limits, including counter headroom. It debits only completed iterations,
 including the final comparison on an early exit. A failed check transfers
 to the original per-block guards before any guest effect or charge.
-The path excludes calls, heap access, possibly trapping arithmetic and
+The scalar path excludes calls, heap access, possibly trapping arithmetic and
 branches without an immediately proven Boolean. No batch state survives
 the native invocation.
 
-Within such a cycle the JIT can defer NaN normalization until the loop
+The JIT can unroll a small integer body with a proven unit-step counter
+and a signed constant upper bound. Wrapping Int multiplication by selected
+constants next to powers of two can use shifts and additions or subtractions.
+
+On little-endian x86-64 and AArch64, a separate guarded path handles
+sequential IntArray reductions. It reuses the ordinary load site's validated
+span and checks the receiver and all eight indices before reading data.
+A miss or partial window takes the original path. Addition, subtraction and
+bitwise reductions can use 128-bit vectors. Recurrences with multiplication
+between loads preserve the order of every element. Stores invalidate the
+cached span, and each native invocation starts with empty read slots.
+
+Within an uninterrupted scalar cycle the JIT can defer NaN normalization until the loop
 exits or returns to exact budget checks. It tracks arithmetic results and
 copies in non-overlapping promoted slots. The set must be identical after
 the first and second iterations. Integer uses of those bits, overlapping

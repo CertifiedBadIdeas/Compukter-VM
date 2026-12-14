@@ -10,7 +10,7 @@ use super::*;
 pub(super) fn induction(
     cycle: &Cycle<'_>,
     emitter: &Emitter<'_>,
-    packed: &packed::Packed,
+    packed: Option<&packed::Packed>,
 ) -> Option<(u32, i32)> {
     let cache = emitter.values.as_ref()?;
     let ops = &emitter.plan.ops;
@@ -40,11 +40,57 @@ pub(super) fn induction(
         || !cache.promoted(read.dst, types::I32)
         || read.dst == bound.dst
         || [one.dst, bound.dst, cmp.dst].contains(&index)
-        // Bound code growth to the packed updates and six scalar operations.
-        // Independence from the index was established by the packer.
-        || prefix.len() != packed.operations()
     {
         return None;
     }
+    if let Some(group) = packed {
+        if prefix.len() != group.operations() {
+            return None;
+        }
+    } else {
+        // Keep small constant bounds on the ordinary rotated loop.
+        // Partial aliases of the counter cannot be promoted. Allow reads,
+        // never a second write to the induction variable.
+        if (bound.lhs as i32) < BATCH as i32
+            || prefix.len() > 8
+            || prefix.iter().any(|op| {
+                op.dst == index
+                    || !matches!(op.opcode, IMMEDIATE32 | IMMEDIATE64 | COPY32 | COPY64)
+                        && !numeric_type(op.opcode).is_some_and(|ty| ty.is_int())
+            })
+        {
+            return None;
+        }
+    }
     Some((index, bound.lhs as i32))
+}
+
+// A dominating immediate and wrapping arithmetic allow x * (2^k ± 1)
+// to use a shift and add/subtract on a dependent integer chain.
+pub(super) fn multiply(b: &mut FunctionBuilder<'_>, emitter: &Emitter<'_>, pc: usize) -> bool {
+    let k = emitter.plan.ops[pc - 1];
+    let op = emitter.plan.ops[pc];
+    if k.opcode != IMMEDIATE32 || k.dst != op.rhs {
+        return false;
+    }
+    let cache = emitter.values.as_ref();
+    let x = slots::read(b, emitter.base, cache, types::I32, op.lhs);
+    let value = times_constant(b, x, k.lhs);
+    slots::write(b, emitter.base, cache, op.dst, value);
+    true
+}
+
+pub(super) fn times_constant(b: &mut FunctionBuilder<'_>, x: Value, k: u32) -> Value {
+    // Smaller positive addends already fit a single scaled LEA on x86.
+    let factor = k.wrapping_add(1);
+    let addend = k.wrapping_sub(1);
+    if factor.is_power_of_two() && factor >= 8 {
+        let shifted = b.ins().ishl_imm_s(x, i64::from(factor.trailing_zeros()));
+        b.ins().isub(shifted, x)
+    } else if addend.is_power_of_two() && addend >= 16 {
+        let shifted = b.ins().ishl_imm_s(x, i64::from(addend.trailing_zeros()));
+        b.ins().iadd(shifted, x)
+    } else {
+        b.ins().imul_imm_s(x, i64::from(k as i32))
+    }
 }

@@ -9222,6 +9222,184 @@ pub(super) fn jit_leaf_loop_artifact(divide: bool) -> VerifiedArtifact {
     })
 }
 
+#[cfg(feature = "baseline-jit")]
+pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> VerifiedArtifact {
+    verified_mutated(|artifact| {
+        use Instruction::*;
+        let int = primitive(1);
+        let reference = ValueType {
+            kind: 7,
+            flags: 0,
+            nominal_type: TypeId(1),
+        };
+        let m = &mut artifact.modules[0];
+        m.types = vec![
+            function_type(int, vec![]),
+            NominalType::Array {
+                storage: 0,
+                name: 0,
+                super_type: None,
+                element: int,
+            },
+        ];
+        m.declared_types = 2;
+        m.constants = [0, 1, 8, 16, 19, 31, i32::MAX]
+            .into_iter()
+            .map(Constant::I32)
+            .collect();
+        m.functions = vec![function(
+            0,
+            0,
+            vec![reference, int, int, int, int, primitive(5)],
+            0,
+        )];
+        m.declared_functions = 1;
+        let mut init = vec![
+            NewArray {
+                dst: 0,
+                type_ref: 1,
+                length: 1,
+            },
+            Const {
+                dst: 2,
+                constant: 6,
+            },
+        ];
+        for constant in 0..4 {
+            init.extend([
+                Const { dst: 1, constant },
+                ArrayStore {
+                    array: 0,
+                    index: 1,
+                    value: 2,
+                },
+            ]);
+        }
+        init.extend([
+            Const {
+                dst: 1,
+                constant: 0,
+            },
+            Jump { target: 2 },
+        ]);
+        let test = vec![
+            Move { dst: 3, src: 1 },
+            if array {
+                ArrayLength { dst: 4, array: 0 }
+            } else {
+                Const {
+                    dst: 4,
+                    constant: 4,
+                }
+            },
+            Less {
+                form: 1,
+                dst: 5,
+                lhs: 3,
+                rhs: 4,
+            },
+            Branch {
+                condition: 5,
+                true_block: 3,
+                false_block: 4,
+            },
+        ];
+        let mut body = if weighted {
+            vec![
+                Const {
+                    dst: 3,
+                    constant: 5,
+                },
+                Mul {
+                    form: 1,
+                    dst: 4,
+                    lhs: 2,
+                    rhs: 3,
+                },
+                Move { dst: 2, src: 1 },
+                ArrayLoad {
+                    dst: 3,
+                    array: 0,
+                    index: 2,
+                },
+                BitXor {
+                    form: 1,
+                    dst: 2,
+                    lhs: 4,
+                    rhs: 3,
+                },
+            ]
+        } else if array {
+            vec![
+                Move { dst: 3, src: 1 },
+                ArrayLoad {
+                    dst: 4,
+                    array: 0,
+                    index: 3,
+                },
+                Add {
+                    form: 1,
+                    dst: 3,
+                    lhs: 2,
+                    rhs: 4,
+                },
+                Move { dst: 2, src: 3 },
+            ]
+        } else {
+            vec![
+                Const {
+                    dst: 3,
+                    constant: 5,
+                },
+                Mul {
+                    form: 1,
+                    dst: 4,
+                    lhs: 2,
+                    rhs: 3,
+                },
+                BitXor {
+                    form: 1,
+                    dst: 2,
+                    lhs: 4,
+                    rhs: 1,
+                },
+            ]
+        };
+        body.extend([
+            Const {
+                dst: 3,
+                constant: 1,
+            },
+            Add {
+                form: 1,
+                dst: 4,
+                lhs: 1,
+                rhs: 3,
+            },
+            Move { dst: 1, src: 4 },
+            Jump { target: 2 },
+        ]);
+        install_entry_blocks(
+            artifact,
+            vec![
+                vec![
+                    Const {
+                        dst: 1,
+                        constant: 4,
+                    },
+                    Jump { target: 1 },
+                ],
+                init,
+                test,
+                body,
+                vec![Return { value: 2 }],
+            ],
+        );
+        artifact.modules[0].blocks[2].flags = 1;
+        configure_stack(artifact, 6, 1);
+    })
+}
+
 #[cfg(all(test, feature = "baseline-jit"))]
 pub(super) fn jit_nested_array_loop_artifact() -> VerifiedArtifact {
     verified_mutated(|artifact| {

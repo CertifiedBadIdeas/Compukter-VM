@@ -625,6 +625,7 @@ fn emit_call(
         window: call.frame.base + 1,
         plan: &call.body,
         next_read: emitter.next_read,
+        reserved_read: None,
         module: emitter.module,
         helpers: emitter.helpers,
         values: None,
@@ -1629,6 +1630,114 @@ mod tests {
                 result.run.state.packed_stride, expected,
                 "form={form} lanes={lanes} bound={bound} dependent={dependent}"
             );
+        }
+    }
+
+    #[test]
+    #[cfg(all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn int_array_groups_only_read_complete_windows_and_keep_the_final_frame() {
+        use crate::execution::heap::AllocationRequest;
+        let image = ExecutionImage::admit(
+            fixtures::jit_integer_reduction_artifact(true, false),
+            fixtures::profile(),
+        )
+        .unwrap();
+        let mut heap = Heap::new(&image.storage_plan()).unwrap();
+        let reservation = heap
+            .reserve(AllocationRequest {
+                block_bytes: 128,
+                type_id: 1,
+            })
+            .unwrap()
+            .unwrap();
+        let array = heap.commit(reservation).unwrap();
+        let data = [
+            i32::MAX,
+            1,
+            -3,
+            5,
+            37,
+            71,
+            2,
+            i32::MIN,
+            91,
+            77,
+            41,
+            5,
+            -8,
+            201,
+            202,
+            7,
+            45,
+            -1,
+            0,
+        ];
+        let length = data.len() as i32;
+        heap.write_payload(array, 0, &length.to_le_bytes()).unwrap();
+        for (i, x) in data.iter().enumerate() {
+            heap.write_payload(array, 8 + i as u32 * 4, &x.to_le_bytes())
+                .unwrap();
+        }
+        for opcode in [1, 5, 121, 125, 129] {
+            let mut plan = Plan::region(&image, 3).unwrap();
+            let body = &plan.region[0];
+            let test = plan.region.iter().find(|r| r.id == 2).unwrap();
+            let index = plan.ops[test.start].lhs;
+            let receiver = plan.ops[test.start + 1].lhs;
+            let acc = plan.ops[body.start + 2].lhs;
+            plan.ops[body.start + 2].opcode = opcode;
+            let compiled = compile(plan, Reservation::acquire().unwrap()).unwrap();
+            for start in [-1, 0, 1, 2, 3, 10, 11, 18, 19, i32::MAX] {
+                let mut arena = backed_arena(128);
+                let mut frame = arena
+                    .prepared_frame(FrameReservation {
+                        base: 0,
+                        byte_len: 128,
+                    })
+                    .unwrap();
+                frame.jit_bytes().fill(0);
+                frame
+                    .write(receiver, array.to_bits().to_le_bytes())
+                    .unwrap();
+                frame.write(index, start.to_le_bytes()).unwrap();
+                frame.write(acc, 11_i32.to_le_bytes()).unwrap();
+                let result = compiled.execute_region(
+                    &mut frame,
+                    HeapAccess {
+                        image: &image,
+                        heap: &mut heap,
+                    },
+                    RunState::new(4096, 4096, 4096, 0, 0),
+                );
+                if !(0..length).contains(&start) {
+                    assert!(result.run.failure.is_some());
+                    assert_eq!(result.run.state.attempts, 2);
+                    assert_eq!(result.run.state.batched, 0);
+                    continue;
+                }
+                // Entry is already paid. The first scalar load validates
+                // the span; only subsequent full groups can use it.
+                assert!(result.run.failure.is_none());
+                assert_eq!(
+                    result.run.state.batched,
+                    ((length - start - 1) / 8 * 8) as u64
+                );
+                let expected = data[start as usize..]
+                    .iter()
+                    .fold(11_i32, |a, &x| match opcode {
+                        1 => a.wrapping_add(x),
+                        5 => a.wrapping_sub(x),
+                        121 => a & x,
+                        125 => a | x,
+                        129 => a ^ x,
+                        _ => unreachable!(),
+                    });
+                assert_eq!(frame.read::<4>(acc).unwrap(), expected.to_le_bytes());
+                assert_eq!(frame.read::<4>(index).unwrap(), length.to_le_bytes());
+            }
         }
     }
 

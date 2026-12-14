@@ -20,9 +20,10 @@ pub(super) fn emit(
     op: Operation,
     next: &mut usize,
     region: bool,
+    reserved: Option<usize>,
 ) -> Option<(usize, Block)> {
     if !region
-        || *next >= SLOTS
+        || (reserved.is_none() && *next >= SLOTS)
         || !cfg!(all(target_endian = "little", target_pointer_width = "64"))
     {
         return None;
@@ -33,8 +34,11 @@ pub(super) fn emit(
         202 | 204 | 218 | 220 => types::I64,
         _ => return None,
     };
-    let id = *next;
-    *next += 1;
+    let id = reserved.unwrap_or_else(|| {
+        let id = *next;
+        *next += 1;
+        id
+    });
     let slot = (offset_of!(HeapContext<'_, '_>, reads) + id * size_of::<ReadSlot>()) as u32;
     let receiver = load(b, base, types::I32, op.lhs);
     let known = load(
@@ -92,4 +96,60 @@ pub(super) fn emit(
     b.ins().jump(done, &[]);
     b.switch_to_block(miss);
     Some((id, done))
+}
+
+/// Reserve the ordinary IntArray load's own slot. A miss runs the original
+/// block, where the typed helper validates the array and fills this slot.
+/// An intervening store invalidates all slots, including this one.
+pub(super) fn int_window(
+    b: &mut FunctionBuilder<'_>,
+    emitter: &mut Emitter<'_>,
+    pc: usize,
+    index: Value,
+    count: i64,
+    slow: Block,
+) -> (Value, Value, Value) {
+    let op = emitter.plan.ops[pc];
+    assert_eq!(op.opcode, ARRAY_LOAD + 1);
+    let id = *emitter.next_read;
+    assert!(id < SLOTS && emitter.reserved_read.is_none());
+    *emitter.next_read += 1;
+    emitter.reserved_read = Some((pc, id));
+    let slot = (offset_of!(HeapContext<'_, '_>, reads) + id * size_of::<ReadSlot>()) as u32;
+    let known = load(
+        b,
+        emitter.opaque,
+        types::I32,
+        slot + offset_of!(ReadSlot, receiver) as u32,
+    );
+    let receiver = load(b, emitter.base, types::I32, op.lhs);
+    let live = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);
+    let same = b.ins().icmp(IntCC::Equal, receiver, known);
+    let valid = b.ins().band(live, same);
+    let length = load(
+        b,
+        emitter.opaque,
+        types::I32,
+        slot + offset_of!(ReadSlot, length) as u32,
+    );
+    // Reject negative indices by zero extension. Widen before adding so
+    // wraparound cannot turn an oversized index into a valid window.
+    let first = b.ins().uextend(types::I64, index);
+    let end = b.ins().iadd_imm_s(first, count);
+    let bound = b.ins().sextend(types::I64, length);
+    let inside = b.ins().icmp(IntCC::SignedLessThanOrEqual, end, bound);
+    let hit = b.create_block();
+    let valid = b.ins().band(valid, inside);
+    b.ins().brif(valid, hit, &[], slow, &[]);
+    b.switch_to_block(hit);
+    let data = load(
+        b,
+        emitter.opaque,
+        types::I64,
+        slot + offset_of!(ReadSlot, data) as u32,
+    );
+    let delta = b.ins().imul_imm_s(first, 4);
+    let addr = b.ins().iadd(data, delta);
+    let next = b.ins().ireduce(types::I32, end);
+    (addr, next, length)
 }

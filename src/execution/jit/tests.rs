@@ -968,11 +968,21 @@ fn batched_loops_restore_at_every_retirement_and_credit_cut() {
         fixtures::jit_packed_loop_artifact(3, 5, 19, false),
         fixtures::jit_packed_loop_artifact(4, 2, 16, false),
     ] {
-        check_batched_restoration(ExecutionImage::admit(artifact, fixtures::profile()).unwrap());
+        check_batched_restoration(
+            ExecutionImage::admit(artifact, fixtures::profile()).unwrap(),
+            0..3,
+        );
+    }
+    for (array, weighted) in [(false, false), (true, false), (true, true)] {
+        let artifact = fixtures::jit_integer_reduction_artifact(array, weighted);
+        check_batched_restoration(
+            ExecutionImage::admit(artifact, fixtures::profile()).unwrap(),
+            2..4,
+        );
     }
 }
 
-fn check_batched_restoration(image: ExecutionImage) {
+fn check_batched_restoration(image: ExecutionImage, entries: std::ops::Range<usize>) {
     let owner = image
         .code()
         .jit
@@ -980,7 +990,7 @@ fn check_batched_restoration(image: ExecutionImage) {
     for slot in &owner.slots {
         slot.progress.store(FINISHED, Ordering::Relaxed);
     }
-    for id in 0..3 {
+    for id in entries {
         let plan = lower::Plan::region(&image, id).unwrap();
         let compiled = lower::compile(plan, Reservation::acquire().unwrap()).unwrap();
         let key = image.block(id).unwrap().code_start;

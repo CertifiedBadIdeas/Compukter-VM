@@ -8,6 +8,7 @@
 use super::*;
 mod counted;
 mod floats;
+mod fold;
 mod packed;
 
 // Small groups also fit short grants. Each rotation covers at most two
@@ -17,6 +18,7 @@ const MAX_BODY: usize = 32;
 
 pub(super) struct Cycle<'a> {
     body: &'a RegionBlock,
+    fold: Option<fold::Fold>,
     test: Option<&'a RegionBlock>,
     // Condition register, repeat polarity and the exit block.
     branch: Option<(u32, bool, usize)>,
@@ -37,15 +39,17 @@ impl<'a> Cycle<'a> {
             JUMP | BRANCH => None,
             _ => return None,
         };
+        let fold = test.and_then(|t| fold::Fold::find(plan, body, t));
         let mut size = 0;
         for r in std::iter::once(body).chain(test) {
             size += r.end - r.start;
             // An inlined call is represented by a NOP in the parent plan.
             if size > MAX_BODY
                 || plan.calls.iter().any(|c| (r.start..r.end).contains(&c.pc))
-                || !plan.ops[r.start..r.end - 1]
-                    .iter()
-                    .all(|op| pure_scalar(op.opcode))
+                || fold.is_none()
+                    && !plan.ops[r.start..r.end - 1]
+                        .iter()
+                        .all(|op| pure_scalar(op.opcode))
             {
                 return None;
             }
@@ -74,7 +78,12 @@ impl<'a> Cycle<'a> {
             }
             _ => return None,
         };
-        Some(Self { body, test, branch })
+        Some(Self {
+            body,
+            test,
+            branch,
+            fold,
+        })
     }
 
     /// The original block is still unpaid. Check all four limits before
@@ -88,6 +97,9 @@ impl<'a> Cycle<'a> {
         targets: &[(usize, Block)],
         outside: &mut Vec<(Block, Exit)>,
     ) {
+        if self.fold.is_some() && *emitter.next_read >= reads::SLOTS {
+            return;
+        }
         let pending = floats::Pending::analyze(&self, emitter);
         let packed = pending
             .as_ref()
@@ -130,10 +142,10 @@ impl<'a> Cycle<'a> {
             b.ins().brif(short, slow, &[], next, &[]);
             b.switch_to_block(next);
         }
-        let (repeat, done, stride) = if let Some((index, bound)) = packed
-            .as_ref()
-            .and_then(|group| counted::induction(&self, emitter, group))
-        {
+        let (repeat, done, stride) = if let Some(fold) = &self.fold {
+            fold.emit(b, emitter, slow);
+            (None, b.ins().iconst(types::I64, BATCH), BATCH)
+        } else if let Some((index, bound)) = counted::induction(&self, emitter, packed.as_ref()) {
             // The first BATCH-1 comparisons must all continue. Widen before
             // comparing so a signed bound near MIN cannot wrap. Equality
             // permits the final test to leave via its normal edge.
@@ -156,24 +168,29 @@ impl<'a> Cycle<'a> {
             (Some(repeat), b.ins().iadd_imm_s(completed, 1), 1)
         };
         let skip = packed.as_ref().map_or(0, packed::Packed::operations);
-        for _ in 0..stride {
-            if let Some(group) = &packed {
-                group.step(b);
-            }
-            for r in std::iter::once(self.body).chain(self.test) {
-                let start = if r.id == self.body.id {
-                    r.start + skip
-                } else {
-                    r.start
-                };
-                for pc in start..r.end - 1 {
-                    let op = emitter.plan.ops[pc];
-                    if let (Some(_), Some(ty)) = (&pending, float_arithmetic(op.opcode)) {
-                        let cache = emitter.values.as_ref();
-                        let raw = raw_number(b, emitter.base, op, pc, ty, None, cache);
-                        slots::write(b, emitter.base, cache, op.dst, raw);
+        if self.fold.is_none() {
+            for _ in 0..stride {
+                if let Some(group) = &packed {
+                    group.step(b);
+                }
+                for r in std::iter::once(self.body).chain(self.test) {
+                    let start = if r.id == self.body.id {
+                        r.start + skip
                     } else {
-                        assert!(!emitter.operation(b, op, pc, None));
+                        r.start
+                    };
+                    for pc in start..r.end - 1 {
+                        let op = emitter.plan.ops[pc];
+                        if op.opcode == 9 && pc > r.start && counted::multiply(b, emitter, pc) {
+                            continue;
+                        }
+                        if let (Some(_), Some(ty)) = (&pending, float_arithmetic(op.opcode)) {
+                            let cache = emitter.values.as_ref();
+                            let raw = raw_number(b, emitter.base, op, pc, ty, None, cache);
+                            slots::write(b, emitter.base, cache, op.dst, raw);
+                        } else {
+                            assert!(!emitter.operation(b, op, pc, None));
+                        }
                     }
                 }
             }

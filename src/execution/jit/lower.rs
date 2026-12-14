@@ -692,6 +692,7 @@ pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<Co
             spare,
             window: 0,
             next_read: &mut 0,
+            reserved_read: None,
             plan: &plan,
             module,
             helpers: &helpers,
@@ -777,6 +778,7 @@ struct Emitter<'a> {
     window: u32,
     plan: &'a Plan,
     next_read: &'a mut usize,
+    reserved_read: Option<(usize, usize)>,
     module: &'a mut JITModule,
     helpers: &'a std::collections::BTreeMap<u32, cranelift_module::FuncId>,
     values: Option<slots::Cache>,
@@ -797,6 +799,7 @@ impl Emitter<'_> {
             helpers,
             values,
             next_read,
+            reserved_read,
             window,
             ..
         } = self;
@@ -810,7 +813,16 @@ impl Emitter<'_> {
             return false;
         }
         if heap_kind(op.opcode).is_some() {
-            let direct = reads::emit(b, base, opaque, op, next_read, !plan.region.is_empty());
+            let reserved = reserved_read.take_if(|(at, _)| *at == pc).map(|(_, id)| id);
+            let direct = reads::emit(
+                b,
+                base,
+                opaque,
+                op,
+                next_read,
+                !plan.region.is_empty(),
+                reserved,
+            );
             let site = b
                 .ins()
                 .iconst(types::I32, direct.map_or(-1, |(id, _)| id as i64));
