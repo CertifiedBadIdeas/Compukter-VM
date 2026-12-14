@@ -196,6 +196,7 @@ impl Path<'_> {
                         let &(_, site) = child.span_sites.iter().find(|&&(site, _)| site == pc)?;
                         let index = flow::is_indexed(code).then(|| state.values[key]);
                         let read = reads::Access {
+                            checked_index: false,
                             id: site,
                             op,
                             ty: types::I32,

@@ -44,6 +44,7 @@ pub(super) struct Plan {
     required_bytes: u32,
     has_heap: bool,
     packed_arrays: Vec<u32>,
+    checked_indices: Vec<usize>,
     #[cfg(test)]
     writes: Vec<Vec<(u32, u32)>>,
 }
@@ -848,7 +849,7 @@ impl Emitter<'_> {
             } else {
                 None
             };
-            let direct = if miss.is_some() || proof.is_some() {
+            let direct = if miss.is_some() || proof.is_some() || plan.region.is_empty() {
                 None
             } else {
                 reads::emit(
@@ -857,7 +858,7 @@ impl Emitter<'_> {
                     opaque,
                     op,
                     next_slot,
-                    !plan.region.is_empty(),
+                    plan.checked_indices.contains(&pc),
                     reserved,
                 )
             };

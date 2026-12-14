@@ -26,7 +26,9 @@ fn key(op: Operation) -> Option<(u32, u32)> {
         // Both casts have identical behavior for non-null objects. Zero
         // is the invalid tag, so a nullable cast can never authorize null.
         CAST | CAST_NONNULL => Some((CAST, op.rhs)),
-        201 | 203 | 207 => Some((op.opcode, op.rhs)),
+        // An is-test also caches negative results. Never let a failed
+        // test supply the proof for a cast to the same target type.
+        IS_TYPE | 201 | 203 | 207 => Some((op.opcode, op.rhs)),
         _ => None,
     }
 }
@@ -58,7 +60,7 @@ impl Memo {
         if plan.region.is_empty()
             || (plan.region.len() == 1 && !matches!(plan.ops.last()?.opcode, BRANCH | JUMP))
             || !cfg!(all(target_endian = "little", target_pointer_width = "64"))
-            || !helpers.contains_key(&CAST_NONNULL)
+            || !(helpers.contains_key(&CAST_NONNULL) || helpers.contains_key(&IS_TYPE))
             || !read_only(helpers)
         {
             return None;

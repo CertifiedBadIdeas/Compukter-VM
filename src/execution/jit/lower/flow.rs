@@ -254,54 +254,8 @@ pub(super) fn is_indexed(code: u32) -> bool {
     (ARRAY_LOAD + 1..ARRAY_STORE).contains(&(code & 0xffff))
 }
 
-// Every block can be an independent entry. A backedge, call,
-// partial overlap or unknown effect ends the proof. A successful read can
-// only be replaced if an unchanged copy still holds its exact bits.
-pub(super) fn reuse_reads(plan: &mut Plan) {
-    for call in &mut plan.calls {
-        reuse_reads(&mut call.body);
-        for variant in &mut call.alternatives {
-            reuse_reads(&mut variant.body);
-        }
-    }
-    if !plan.has_heap {
-        return;
-    }
-    for block in &plan.region {
-        let ops = &mut plan.ops[block.start..block.end];
-        if ops
-            .iter()
-            .filter(|o| reads::read_type(o.opcode) == Some(types::I32))
-            .take(2)
-            .count()
-            < 2
-        {
-            continue;
-        }
-        let mut flow = Flow::default();
-        for op in ops {
-            if matches!(op.opcode,209..=215 | 225..=231) {
-                flow.invalidate(*op);
-                continue;
-            }
-            let Some(id) = flow.step(*op) else {
-                flow = Flow::default();
-                continue;
-            };
-            if reads::read_type(op.opcode) != Some(types::I32) {
-                continue;
-            }
-            if let Some((&src, _)) = flow.slots.iter().find(|&(o, v)| *o != op.dst && *v == id) {
-                *op = Operation {
-                    opcode: COPY32,
-                    dst: op.dst,
-                    lhs: src,
-                    rhs: 0,
-                };
-            }
-        }
-    }
-}
+mod reuse;
+pub(super) use reuse::reuse_reads;
 
 // The slow path populates an initially empty slot. In a graph that
 // mutates the heap only speculate if the call can be reached again
@@ -357,6 +311,147 @@ mod tests {
             lhs,
             rhs,
         }
+    }
+
+    fn optimized(blocks: Vec<Vec<Operation>>) -> Plan {
+        let mut plan = Plan {
+            has_heap: true,
+            ..Plan::default()
+        };
+        for (id, ops) in blocks.into_iter().enumerate() {
+            let start = plan.ops.len();
+            plan.ops.extend(ops);
+            plan.region.push(regions::RegionBlock {
+                id,
+                first_instruction: 0,
+                start,
+                end: plan.ops.len(),
+                cost: 1,
+            });
+        }
+        reuse_reads(&mut plan);
+        plan
+    }
+
+    #[test]
+    fn repeated_guards_and_reads_require_a_dominating_success() {
+        let cast = op(CAST_NONNULL, 16, 0, 7);
+        let get = op(ARRAY_LOAD + 1, 8, 0, 4);
+        let plan = optimized(vec![
+            vec![op(IS_TYPE, 12, 0, 7), op(BRANCH, 12, 1, 2)],
+            vec![cast, get, op(BRANCH, 12, 3, 4)],
+            vec![cast, op(JUMP, 4, 0, 0)],
+            vec![op(ARRAY_LOAD + 1, 24, 16, 4), op(JUMP, 4, 0, 0)],
+            vec![cast, get],
+        ]);
+        assert_eq!(plan.ops[2].opcode, COPY32);
+        assert_eq!(plan.ops[5].opcode, CAST_NONNULL);
+        assert_eq!(plan.ops[7].opcode, COPY32);
+        assert_eq!(plan.ops[7].lhs, 8);
+        assert_eq!(plan.ops[9].opcode, CAST_NONNULL);
+        assert_eq!(plan.ops[10].opcode, ARRAY_LOAD + 1);
+    }
+
+    #[test]
+    fn repeated_casts_keep_the_first_strict_check_and_new_operands() {
+        let plan = optimized(vec![vec![
+            op(CAST, 4, 0, 3),
+            op(CAST_NONNULL, 8, 4, 3),
+            op(CAST_NONNULL, 12, 0, 3),
+            op(CAST_NONNULL, 16, 8, 7),
+            op(IMMEDIATE32, 0, 0, 0),
+            op(CAST_NONNULL, 4, 0, 3),
+        ]]);
+        assert_eq!(plan.ops[1].opcode, CAST_NONNULL);
+        assert_eq!(plan.ops[2].opcode, COPY32);
+        assert_eq!(plan.ops[3].opcode, CAST_NONNULL);
+        assert_eq!(plan.ops[5].opcode, CAST_NONNULL);
+    }
+
+    #[test]
+    fn only_a_proven_non_null_value_can_fold_a_null_test() {
+        for (cast, folded) in [(CAST, false), (CAST_NONNULL, true)] {
+            let plan = optimized(vec![vec![
+                op(cast, 4, 0, 3),
+                op(IMMEDIATE32, 8, 0, 0),
+                op(29, 12, 4, 8),
+                op(33, 16, 8, 0),
+                op(IS_TYPE, 20, 4, 3),
+            ]]);
+            for pc in 2..=4 {
+                assert_eq!(plan.ops[pc].opcode == IMMEDIATE32, folded);
+                if folded {
+                    assert_eq!(plan.ops[pc].lhs, u32::from(pc != 2));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_require_the_checked_receiver_and_index_on_every_entry() {
+        let load = op(ARRAY_LOAD + 1, 8, 0, 4);
+        let write = op(ARRAY_STORE + 1, 8, 0, 4);
+        let plan = optimized(vec![
+            vec![load, op(COPY32, 12, 4, 0), write, op(JUMP, 1, 0, 0)],
+            vec![
+                op(ARRAY_LOAD + 1, 16, 0, 12),
+                op(1, 4, 4, 8),
+                write,
+                op(COPY32, 0, 24, 0),
+                load,
+                op(JUMP, 0, 0, 0),
+            ],
+        ]);
+        assert_eq!(plan.checked_indices, [2, 4]);
+        // Bounds survive stores, contents do not.
+        assert_eq!(plan.ops[4].opcode, ARRAY_LOAD + 1);
+        let join = optimized(vec![
+            vec![op(BRANCH, 12, 1, 2)],
+            vec![load, op(JUMP, 2, 0, 0)],
+            vec![write],
+        ]);
+        assert!(join.checked_indices.is_empty());
+    }
+
+    #[test]
+    fn a_signed_upper_bound_needs_a_separate_nonnegative_proof() {
+        for (lower, upper, safe) in [(49, 37, true), (41, 37, false), (49, 41, false)] {
+            let plan = optimized(vec![
+                vec![
+                    op(IMMEDIATE32, 8, 0, 0),
+                    op(lower, 12, 4, 8),
+                    op(BRANCH, 12, 1, 8),
+                ],
+                vec![
+                    op(ARRAY_LENGTH, 16, 0, 0),
+                    op(upper, 20, 4, 16),
+                    op(BRANCH, 20, 2, 8),
+                ],
+                vec![op(ARRAY_LOAD + 1, 24, 0, 4), op(ARRAY_LOAD + 1, 28, 32, 4)],
+            ]);
+            assert_eq!(plan.checked_indices.contains(&6), safe);
+            assert!(!plan.checked_indices.contains(&7));
+        }
+    }
+
+    #[test]
+    fn forwarding_does_not_cross_aliasing_fields_calls_or_narrow_array_stores() {
+        let set = op(FIELD_SET + 1, 8, 0, 3);
+        let get = op(FIELD_GET + 1, 12, 0, 3);
+        for (effect, reuse) in [
+            (op(COPY32, 4, 8, 0), true),
+            (op(FIELD_SET + 1, 8, 4, 3), false),
+            (op(IMMEDIATE32, 8, 7, 0), false),
+            (op(NOP, 0, 0, 0), false),
+        ] {
+            let plan = optimized(vec![vec![set, effect, get]]);
+            assert_eq!(plan.ops[2].opcode == COPY32, reuse);
+        }
+        let plan = optimized(vec![vec![
+            op(ARRAY_STORE + 1, 8, 0, 4),
+            op(ARRAY_LOAD + 1, 12, 0, 4),
+        ]]);
+        assert_eq!(plan.ops[1].opcode, ARRAY_LOAD + 1);
     }
 
     #[test]

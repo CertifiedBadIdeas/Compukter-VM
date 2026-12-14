@@ -27,11 +27,10 @@ pub(super) fn emit(
     opaque: Value,
     op: Operation,
     next: &mut usize,
-    region: bool,
+    checked_index: bool,
     reserved: Option<usize>,
 ) -> Option<(usize, Block)> {
-    if !region
-        || (reserved.is_none() && *next >= SLOTS)
+    if (reserved.is_none() && *next >= SLOTS)
         || !cfg!(all(target_endian = "little", target_pointer_width = "64"))
     {
         return None;
@@ -53,7 +52,12 @@ pub(super) fn emit(
         (opcode > ARRAY_LOAD && opcode < ARRAY_LENGTH).then(|| load(b, base, types::I32, op.rhs));
     let miss = b.create_block();
     let done = b.create_block();
-    let access = Access { id, op, ty };
+    let access = Access {
+        id,
+        op,
+        ty,
+        checked_index,
+    };
     if write {
         let address = access.locate(b, opaque, receiver, index, miss);
         let value = load(b, base, ty, op.dst);
@@ -71,6 +75,7 @@ pub(super) struct Access {
     pub id: usize,
     pub op: Operation,
     pub ty: Type,
+    pub checked_index: bool,
 }
 
 fn payload(b: &mut FunctionBuilder<'_>, opaque: Value, slot: u32) -> Value {
@@ -124,7 +129,12 @@ impl Access {
         index: Option<Value>,
         miss: Block,
     ) -> Value {
-        let Self { id, op, ty } = self;
+        let Self {
+            id,
+            op,
+            ty,
+            checked_index,
+        } = self;
         let opcode = op.opcode & 0xffff;
         assert_eq!(
             index.is_some(),
@@ -146,7 +156,7 @@ impl Access {
             types::I32,
             slot + offset_of!(SpanSlot, length) as u32,
         );
-        if let Some(i) = index {
+        if let Some(i) = index.filter(|_| !checked_index) {
             let inside = b.ins().icmp(IntCC::UnsignedLessThan, i, length);
             valid = b.ins().band(valid, inside);
         }
@@ -157,8 +167,8 @@ impl Access {
         if op.opcode == ARRAY_LENGTH {
             length
         } else {
-            // The helper checked the complete span and element width. The unsigned
-            // bound rejects negative indices. Widen before scaling the index.
+            // An earlier successful access or an unsigned guard covers the
+            // exact receiver and index. Still validate the current span above.
             let mut addr = payload(b, opaque, slot);
             if let Some(i) = index {
                 let i = b.ins().uextend(types::I64, i);

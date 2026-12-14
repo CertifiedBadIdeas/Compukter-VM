@@ -10,6 +10,16 @@ use crate::execution::{
 };
 
 #[test]
+fn repeated_field_descriptors_share_an_identity() {
+    let image = ExecutionImage::admit(
+        fixtures::primitive_field_roundtrip_cases().remove(0),
+        fixtures::profile(),
+    )
+    .unwrap();
+    assert_eq!(image.code().fields.len(), 1);
+}
+
+#[test]
 fn operation_lookup_checks_logical_end_before_cache_line_padding() {
     let mut code = PreparedCode {
         #[cfg(feature = "baseline-jit")]

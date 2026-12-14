@@ -278,7 +278,7 @@ impl Plan {
             && (!result.calls.is_empty() || (connected && result.worth_compiling())))
         .then_some(result)
     }
-    fn successors(&self) -> Vec<Vec<Option<usize>>> {
+    pub(super) fn successors(&self) -> Vec<Vec<Option<usize>>> {
         let successors = |index: usize| {
             let last = self.ops[self.region[index].end - 1];
             let targets = match last.opcode {
@@ -1405,7 +1405,13 @@ mod tests {
                     if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
                         assert_eq!(
                             super::super::HEAP_CALLS.get(),
-                            if write || !repeats { 5 } else { 2 }
+                            // A write forwards the stored value. Straight-line
+                            // reads retain both first casts and the first load.
+                            match (write, repeats) {
+                                (true, _) => 4,
+                                (false, false) => 3,
+                                (false, true) => 2,
+                            }
                         );
                     }
                 }

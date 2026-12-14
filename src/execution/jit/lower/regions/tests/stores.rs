@@ -19,7 +19,75 @@ fn op(opcode: u32, dst: u32, lhs: u32, rhs: u32) -> Operation {
 }
 
 #[test]
+fn negative_type_test_is_reusable_but_cannot_authorize_a_cast() {
+    let image = ExecutionImage::admit(
+        fixtures::primitive_field_roundtrip_cases().remove(0),
+        fixtures::profile(),
+    )
+    .unwrap();
+    let owner = image.code().fields[0].owner;
+    let ty = image.type_id(owner).unwrap();
+    let child = ty + 1;
+    assert!(!image.is_assignable(owner, image.type_key(child as usize).unwrap()));
+    let ops = [
+        op(IS_TYPE, 4, 0, child),
+        // Break local value numbering so the second test probes the memo.
+        op(NOP, 0, 0, 0),
+        op(IS_TYPE, 8, 0, child),
+        op(CAST_NONNULL, 12, 0, child),
+        op(JUMP, 0, 0, 0),
+    ];
+    let compiled = linear(&simple_code(&ops), ops.len());
+    let mut heap = Heap::new(&image.storage_plan()).unwrap();
+    let reservation = heap
+        .reserve(AllocationRequest {
+            block_bytes: 64,
+            type_id: ty,
+        })
+        .unwrap()
+        .unwrap();
+    let object = heap.commit(reservation).unwrap();
+    let mut arena = backed_arena(32);
+    let mut frame = arena
+        .prepared_frame(FrameReservation {
+            base: 0,
+            byte_len: 32,
+        })
+        .unwrap();
+    frame.jit_bytes().fill(1);
+    frame.write(0, object.to_bits().to_le_bytes()).unwrap();
+    HEAP_CALLS.set(0);
+    let run = compiled
+        .execute_region(
+            &mut frame,
+            HeapAccess {
+                image: &image,
+                heap: &mut heap,
+            },
+            RunState::new(20, 20, 100, 0, 0),
+        )
+        .run;
+    assert_eq!(frame.read::<4>(4).unwrap(), [0; 4]);
+    assert_eq!(frame.read::<4>(8).unwrap(), [0; 4]);
+    assert_eq!(run.state.instruction, 3);
+    assert!(matches!(
+        run.failure,
+        Some(InstructionFailure::Trap(GuestTrap::ClassCast))
+    ));
+    if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+        assert_eq!(HEAP_CALLS.get(), 2);
+    }
+}
+
+#[test]
 fn repeated_array_updates_check_bounds_and_reload_aliased_bytes() {
+    // Exercise both an identical checked receiver and a separate alias.
+    for receiver in [0, 4] {
+        check_array_updates(receiver);
+    }
+}
+
+fn check_array_updates(receiver: u32) {
     let primitives = fixtures::primitive_array_roundtrip_cases()
         .into_iter()
         .enumerate()
@@ -44,7 +112,7 @@ fn repeated_array_updates_check_bounds_and_reload_aliased_bytes() {
             .unwrap();
         let ops = [
             op(ARRAY_STORE + kind, 16, 0, 8),
-            op(ARRAY_LOAD + kind, 24, 4, 8),
+            op(ARRAY_LOAD + kind, 24, receiver, 8),
             op(if width == 4 { COPY32 } else { COPY64 }, 16, 32, 0),
             op(1, 8, 8, 12),
             op(JUMP, 0, 0, 0),
@@ -184,7 +252,9 @@ fn field_store_site_follows_receiver_and_does_not_authorize_null() {
         );
     }
     if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
-        assert_eq!(HEAP_CALLS.get(), 5);
+        // A and B each miss once, then the null store traps. Reads
+        // take their value from the preceding successful store.
+        assert_eq!(HEAP_CALLS.get(), 3);
     }
 }
 

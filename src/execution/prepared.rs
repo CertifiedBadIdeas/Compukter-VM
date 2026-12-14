@@ -83,6 +83,26 @@ struct Plans {
     fields: Vec<ResolvedField>,
 }
 
+impl Plans {
+    fn field_id(&mut self, field: ResolvedField) -> Result<u32, AdmissionError> {
+        // Field IDs also key JIT reads. Compare complete resolved descriptors,
+        // with bounded work even for programs containing many distinct fields.
+        let start = self.fields.len().saturating_sub(32);
+        let id = match self.fields[start..].iter().position(|&old| old == field) {
+            Some(i) => start + i,
+            None => {
+                let next = self.fields.len();
+                self.fields
+                    .try_reserve(1)
+                    .map_err(|_| AdmissionError::AllocationFailed)?;
+                self.fields.push(field);
+                next
+            }
+        };
+        u32::try_from(id).map_err(|_| AdmissionError::StoragePlanOverflow)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PreparedCode {
     #[cfg(feature = "baseline-jit")]
@@ -856,13 +876,7 @@ fn prepare_extra(
             let Some(receiver) = offset(function, u32::from(*receiver), 7) else {
                 return Ok(None);
             };
-            let id = u32::try_from(plans.fields.len())
-                .map_err(|_| AdmissionError::StoragePlanOverflow)?;
-            plans
-                .fields
-                .try_reserve(1)
-                .map_err(|_| AdmissionError::AllocationFailed)?;
-            plans.fields.push(*field);
+            let id = plans.field_id(*field)?;
             Ok(Some(op(
                 if matches!(instruction, FieldGet { .. }) {
                     FIELD_GET

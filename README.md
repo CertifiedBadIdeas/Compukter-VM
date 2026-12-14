@@ -457,10 +457,12 @@ bitwise reductions can use 128-bit vectors. Recurrences with multiplication
 between loads preserve the order of every element. Each native invocation
 starts with empty span slots.
 
-Read-only regions can reuse successful field reads and non-null cast checks
-within a single native invocation. A bounded stack table compares the full
-receiver and separates field IDs and target types. A collision costs a miss.
-A store anywhere in the expanded call graph disables this optimization.
+Read-only regions can reuse successful field reads, type tests and non-null
+cast checks within a single native invocation. A bounded stack table compares
+the full receiver and separates field IDs, cast targets and type tests. Both
+positive and negative test results can be reused. A negative test never
+authorizes a cast. A collision costs a miss. A store anywhere in the expanded
+call graph disables this table.
 
 For supported 32-bit operations the compiler gives each computed value an
 identity that survives copies. It tracks signed intervals and drops bounds
@@ -472,11 +474,21 @@ caller. Unsupported paths, backedges and failed guards take the original
 call with its normal suspension points. Budget checks cover the actual
 blocks on the chosen path, including nested Boolean checks.
 
-Within a block, a saved scalar can replace an equivalent load while a copy
-of that value is live. A heap write invalidates potentially aliased values,
-even when the two receiver slots differ. Array lengths and elements at
-provably disjoint indices can survive. Calls and unknown frame effects
-end this value analysis.
+Preparation reuses equal resolved field descriptors within a window of 32
+descriptors. Within a native region, a saved scalar can replace an equivalent
+load while a copy of that value is live. A successful full-width 32-bit
+numeric field write can also supply the next value. Potentially aliased
+writes invalidate cached contents, even when the receiver slots differ.
+Array lengths and elements at provably disjoint indices can survive.
+
+Only forward edges to single-predecessor blocks inherit these facts. Calls,
+joins, backedges and unknown frame effects end this analysis. Successful
+casts preserve reference identity. A nullable cast alone cannot prove a
+non-null result. A successful type test proves both facts on its true edge.
+A validated span still checks the receiver. Its index check can be omitted
+after a successful access with the same receiver and index, or after a
+nonnegative index was proven strictly below that array's length. Instructions
+retain their original positions and charges, including on short slices.
 
 The same value identities track induction variables and integer reductions
 through temporary slots. A grouped reduction must reconstruct every final
@@ -547,8 +559,8 @@ Each site has one fixed operation and field or element type. A successful
 checked access records the live receiver, payload offset and length.
 Stores change contents but cannot move, resize or retype a live allocation.
 Every subsequent access still requires the same nonzero receiver. Array
-indices must pass an unsigned bounds check or a covering range guard
-before address calculation.
+indices require an unsigned bounds check, a covering range guard or a
+dominating proof for that exact access before address calculation.
 The generated code reloads the current payload bits, even through aliases.
 The arena base is refreshed after each Rust helper, so no borrowed payload
 address is reused across a helper call. The same receiver can also reuse
