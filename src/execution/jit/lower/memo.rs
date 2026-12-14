@@ -53,7 +53,10 @@ impl Memo {
     ) -> Option<Self> {
         // The helper set covers nested calls too. No store, allocation, GC or
         // host boundary is possible in the admitted read-only graph.
+        // A straight-line fragment that exits before a branch cannot revisit
+        // its sites. Clearing a table there costs more than checking the reads.
         if plan.region.is_empty()
+            || (plan.region.len() == 1 && !matches!(plan.ops.last()?.opcode, BRANCH | JUMP))
             || !cfg!(all(target_endian = "little", target_pointer_width = "64"))
             || !helpers.contains_key(&CAST_NONNULL)
             || !read_only(helpers)

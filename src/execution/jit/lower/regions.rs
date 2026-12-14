@@ -1137,14 +1137,22 @@ mod tests {
             lhs: 8,
             rhs: 0,
         };
-        for write in [false, true] {
-            let ops = [
+        for (write, repeats) in [(false, true), (true, true), (false, false)] {
+            let mut ops = vec![
                 cast,
                 strict,
                 get,
                 if write { set } else { strict },
                 Operation { dst: 16, ..get },
             ];
+            if repeats {
+                ops.push(Operation {
+                    opcode: JUMP,
+                    dst: 0,
+                    lhs: 0,
+                    rhs: 0,
+                });
+            }
             let compiled = linear(&simple_code(&ops), ops.len());
             for value in [19_i32, -53, 0] {
                 let mut heap = Heap::new(&image.storage_plan()).unwrap();
@@ -1178,7 +1186,7 @@ mod tests {
                             image: &image,
                             heap: &mut heap,
                         },
-                        RunState::new(5, 5, 1000, 0, 0),
+                        RunState::new(6, 6, 1000, 0, 0),
                     )
                     .run;
                 if value == 0 {
@@ -1192,7 +1200,10 @@ mod tests {
                         if write { 99 } else { value }.to_le_bytes()
                     );
                     if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
-                        assert_eq!(super::super::HEAP_CALLS.get(), if write { 5 } else { 2 });
+                        assert_eq!(
+                            super::super::HEAP_CALLS.get(),
+                            if write || !repeats { 5 } else { 2 }
+                        );
                     }
                 }
             }
