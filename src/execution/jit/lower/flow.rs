@@ -16,6 +16,7 @@ pub(super) enum Expr {
     Input(u32),
     Const(u32),
     Binary(u32, Id, Id),
+    Select(Id, Id, Id),
     // The final operand is an SSA index for array loads and a field ID
     // for fields. An invalidated read still names its old scalar bits.
     Read(u32, Id, usize),
@@ -38,6 +39,7 @@ impl Flow {
         let range = match expr {
             Expr::Const(k) => Range::exact(k as i32),
             Expr::Binary(code, a, b) => self.facts[a].binary(code, self.facts[b]),
+            Expr::Select(_, a, b) => self.facts[a].union(self.facts[b]),
             Expr::Read(ARRAY_LENGTH, ..) => Range::NON_NEGATIVE,
             _ => Range::ANY,
         };
@@ -45,6 +47,21 @@ impl Flow {
         self.nodes.push(expr);
         self.facts.push(range);
         id
+    }
+
+    pub(super) fn constant(&mut self, bits: u32) -> Id {
+        self.intern(Expr::Const(bits))
+    }
+
+    pub(super) fn select(&mut self, cond: Id, yes: Id, no: Id) -> Id {
+        if yes == no {
+            return yes;
+        }
+        match self.range(cond).constant() {
+            Some(0) => no,
+            Some(1) => yes,
+            _ => self.intern(Expr::Select(cond, yes, no)),
+        }
     }
 
     pub fn args(call: &inline::Call) -> Option<Self> {

@@ -3,9 +3,10 @@
  * Copyright 2026 Vsevolod Petrov (lazyhat)
  * Licensed under the Apache License, Version 2.0.
  */
-//! Share one expression arena across straight-line calls. Argument binding
+//! Share one expression arena across acyclic calls. Argument binding
 //! switches the frame's slot map, not the identity of the values it holds.
 use super::*;
+mod graph;
 use flow::{Expr, Flow, Id};
 
 pub(super) struct Chain {
@@ -23,13 +24,16 @@ struct Arm {
     fork: Option<Fork>,
     flow: Flow,
     cost: Cost,
+    conditional: Vec<(Id, Cost)>,
     guards: Vec<(u32, u32)>,
     result: Option<(u32, Id)>,
 }
 
 impl Chain {
     pub(super) fn find(root: &inline::Call) -> Option<Self> {
-        if root.body.calls.is_empty() || root.args.iter().any(|a| matches!(a.kind, 5 | 6)) {
+        if (root.body.calls.is_empty() && root.body.region.len() == 1)
+            || root.args.iter().any(|a| matches!(a.kind, 5 | 6))
+        {
             return None;
         }
         let first = Arm::build(root, 0)?;
@@ -78,16 +82,22 @@ impl Arm {
             fork: None,
             flow: Flow::args(root)?,
             cost: Cost::default(),
+            conditional: Vec::new(),
             guards: Vec::new(),
             result: None,
         };
-        arm.result = arm.visit(root, index)?;
+        arm.result = arm.visit(root, index, None)?;
         Some(arm)
     }
 
-    fn visit(&mut self, call: &inline::Call, index: usize) -> Option<Option<(u32, Id)>> {
+    fn visit(
+        &mut self,
+        call: &inline::Call,
+        index: usize,
+        taken: Option<Id>,
+    ) -> Option<Option<(u32, Id)>> {
         let [block] = call.body.region.as_slice() else {
-            return None;
+            return self.graph(call, index, taken);
         };
         let [(end, ret)] = call.returns.as_slice() else {
             return None;
@@ -95,8 +105,29 @@ impl Arm {
         if *end + 1 != block.end {
             return None;
         }
+        self.block(call, index, block, taken)?;
+        self.return_value(ret)
+    }
+
+    fn block(
+        &mut self,
+        call: &inline::Call,
+        index: usize,
+        block: &RegionBlock,
+        taken: Option<Id>,
+    ) -> Option<()> {
         self.cost.add(block);
-        for pc in block.start..*end {
+        if let Some(path) = taken {
+            if self.cost.attempts > 64 || self.conditional.len() >= 16 {
+                return None;
+            }
+            if self.flow.range(path).constant() != Some(1) {
+                let mut cost = Cost::default();
+                cost.add(block);
+                self.conditional.push((path, cost));
+            }
+        }
+        for pc in block.start..block.end - 1 {
             if let Some(child) = call.body.calls.iter().find(|c| c.pc == pc) {
                 // Specialize at most one nested dispatch per chain. Multiple
                 // forks use the ordinary inlined CFG, never a Cartesian product.
@@ -133,7 +164,7 @@ impl Arm {
                     }
                 }
                 let parent = std::mem::replace(&mut self.flow.slots, slots);
-                let result = self.visit(child, index)?;
+                let result = self.visit(child, index, taken)?;
                 self.flow.slots = parent;
                 if let Some((dst, id)) = result {
                     self.flow.slots.insert(dst, id);
@@ -148,6 +179,10 @@ impl Arm {
                 }
             }
         }
+        Some(())
+    }
+
+    fn return_value(&mut self, ret: &Option<Copy>) -> Option<Option<(u32, Id)>> {
         Some(match ret {
             Some(copy) if copy.width == 4 && copy.dst.is_multiple_of(4) => {
                 Some((copy.dst, self.flow.operand(copy.src)?))
@@ -178,19 +213,34 @@ impl Arm {
             control.block_budget,
         );
         exit.counts[0] = b.ins().iadd_imm_s(exit.counts[0], 1);
-        let Some((dst, result)) = self.result else {
-            return;
-        };
+
         let mut values = Vec::new();
         for &node in &self.flow.nodes {
             let value = match node {
                 Expr::Input(src) => load(b, emitter.base, types::I32, src),
                 Expr::Const(bits) => b.ins().iconst(types::I32, i64::from(bits)),
                 Expr::Binary(code, l, r) => flow::emit_binary(b, code, values[l], values[r]),
+                Expr::Select(cond, yes, no) => {
+                    b.ins().select(values[cond], values[yes], values[no])
+                }
                 Expr::Read(..) | Expr::Invalidated => unreachable!(),
             };
             values.push(value);
         }
-        store(b, emitter.base, dst, values[result]);
+        // The guard admitted the sum of all blocks. Only the executed
+        // path may be visible to the caller, including for a Unit return.
+        for (predicate, cost) in &self.conditional {
+            for (counter, delta) in
+                exit.counts
+                    .iter_mut()
+                    .zip([-cost.attempts, cost.fixed, -cost.fixed, -cost.blocks])
+            {
+                let skipped = b.ins().iadd_imm_s(*counter, delta);
+                *counter = b.ins().select(values[*predicate], *counter, skipped);
+            }
+        }
+        if let Some((dst, result)) = self.result {
+            store(b, emitter.base, dst, values[result]);
+        }
     }
 }

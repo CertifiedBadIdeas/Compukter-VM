@@ -10370,3 +10370,144 @@ pub(super) fn jit_store_then_allocate_artifact() -> VerifiedArtifact {
         configure_stack(artifact, 6, 2);
     })
 }
+
+#[cfg(feature = "baseline-jit")]
+pub(super) fn jit_conditional_callee(seed: i32, early: bool, divide: bool) -> VerifiedArtifact {
+    verified_mutated(|artifact| {
+        use Instruction::*;
+        let int = primitive(1);
+        let module = &mut artifact.modules[0];
+        module.types = vec![function_type(int, vec![]), function_type(int, vec![int])];
+        module.declared_types = 2;
+        let constants = [0, 3, 7, 9, -4];
+        let input = constants.iter().position(|&n| n == seed).unwrap() as u32;
+        module.constants = constants.into_iter().map(Constant::I32).collect();
+        module.functions = vec![
+            function(0, 0, vec![int, int], 0),
+            function(1, 1, vec![int, int], 2),
+            function(1, 1, vec![int, int, primitive(5)], 3),
+        ];
+        module.declared_functions = 3;
+        module.functions[0].block_count = 2;
+        module.functions[2].block_count = 4;
+        let outer = || CallDirect {
+            dst: 1,
+            function_ref: 1,
+            args: Box::new([0]),
+        };
+        let blocks = vec![
+            (
+                FunctionId(0),
+                vec![
+                    Const {
+                        dst: 0,
+                        constant: input,
+                    },
+                    outer(),
+                    Jump { target: 1 },
+                ],
+            ),
+            (
+                FunctionId(0),
+                vec![
+                    Const {
+                        dst: 0,
+                        constant: input,
+                    },
+                    outer(),
+                    Add {
+                        form: 1,
+                        dst: 0,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Return { value: 0 },
+                ],
+            ),
+            (
+                FunctionId(1),
+                vec![
+                    CallDirect {
+                        dst: 1,
+                        function_ref: 2,
+                        args: Box::new([0]),
+                    },
+                    Add {
+                        form: 1,
+                        dst: 0,
+                        lhs: 1,
+                        rhs: 0,
+                    },
+                    Return { value: 0 },
+                ],
+            ),
+            (
+                FunctionId(2),
+                vec![
+                    Const {
+                        dst: 1,
+                        constant: 0,
+                    },
+                    Less {
+                        form: 1,
+                        dst: 2,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Branch {
+                        condition: 2,
+                        true_block: 4,
+                        false_block: 5,
+                    },
+                ],
+            ),
+            (
+                FunctionId(2),
+                vec![
+                    Const {
+                        dst: 1,
+                        constant: 1,
+                    },
+                    if divide {
+                        Div {
+                            form: 1,
+                            dst: 0,
+                            lhs: 0,
+                            rhs: 1,
+                        }
+                    } else {
+                        Add {
+                            form: 1,
+                            dst: 0,
+                            lhs: 0,
+                            rhs: 1,
+                        }
+                    },
+                    Jump { target: 6 },
+                ],
+            ),
+            (
+                FunctionId(2),
+                vec![if early {
+                    Return { value: 0 }
+                } else {
+                    Jump { target: 6 }
+                }],
+            ),
+            (
+                FunctionId(2),
+                vec![
+                    Add {
+                        form: 1,
+                        dst: 1,
+                        lhs: 0,
+                        rhs: 0,
+                    },
+                    Return { value: 1 },
+                ],
+            ),
+        ];
+        install_owned_blocks(artifact, blocks);
+        configure_stack(artifact, 3, 3);
+    })
+}

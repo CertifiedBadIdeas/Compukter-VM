@@ -596,9 +596,15 @@ stack, before its first charge or effect. Local exception handlers and
 callee initialization keep the ordinary call path.
 
 Inline execution requires already observed stack depth, available frame
-records and backed free storage disjoint from the caller. A chain of
-straight-line calls over supported 32-bit values can share a single SSA
-expression graph. Nested receiver checks must trace back to caller inputs.
+records and backed free storage disjoint from the caller.
+Calls over supported 32-bit values can share a single SSA expression
+graph across an acyclic control flow graph. Only pure, non-trapping
+operations qualify. Branch predicates select values at joins and early
+returns. Every incoming path must supply each value read after a join.
+The guard reserves enough budget for all blocks. The published counts
+include only the selected path, even for nested calls returning Unit.
+Loops, omitted edges and unsupported operations use normal inline execution.
+Nested receiver checks must trace back to caller inputs.
 One nested polymorphic site can split this graph into separate scalar
 paths. More sites use the regular inlined control flow to bound code growth.
 All required type checks and aggregate cost checks precede the only
@@ -611,7 +617,10 @@ budget on return. A short callee block exits before payment. Each native
 exit identifies the active call chain using immutable module metadata.
 The executor publishes those frames and the exact PC before handling a
 fault, suspending or continuing in the interpreter. Prior writes stay in
-place. The checkpoint format contains only ordinary VM state.
+place. The checkpoint format contains only ordinary VM state. Free frame
+regions keep their allocation headers. Checkpoint serialization writes
+zeroes for their unused payloads so scratch from an earlier call cannot
+change a snapshot when compiled execution elides that call frame.
 
 Heap-free numeric regions without inlined calls promote at most 64 exact typed frame ranges to SSA
 for the current invocation. Arithmetic and checked values are selected; copy-only

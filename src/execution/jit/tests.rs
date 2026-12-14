@@ -1320,3 +1320,17 @@ fn shared_receiver_profile_keeps_three_distinct_concurrent_samples() {
     hints.sort_unstable();
     assert_eq!(hints, [Some(0), Some(7), Some(31)]);
 }
+
+#[test]
+fn conditional_callee_preserves_every_cut_through_joins_and_early_returns() {
+    for seed in [-4, 0, 9] {
+        for early in [false, true] {
+            let image = ExecutionImage::admit(
+                fixtures::jit_conditional_callee(seed, early, false),
+                fixtures::profile(),
+            )
+            .unwrap();
+            check_batched_restoration(image, 1..2);
+        }
+    }
+}

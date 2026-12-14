@@ -1073,6 +1073,21 @@ mod tests {
         fixtures, frame::FrameReservation, heap::Heap, prepared::tests::backed_arena,
     };
 
+    #[test]
+    fn conditional_callee_admits_pure_diamonds_but_not_trapping_alternatives() {
+        for early in [false, true] {
+            for divide in [true, false] {
+                let image = ExecutionImage::admit(
+                    fixtures::jit_conditional_callee(7, early, divide),
+                    fixtures::profile(),
+                )
+                .unwrap();
+                let plan = Plan::region(&image, 1).unwrap();
+                assert_eq!(scalar::Chain::find(&plan.calls[0]).is_some(), !divide);
+            }
+        }
+    }
+
     fn linear(code: &PreparedCode, len: usize) -> CompiledRun {
         let mut plan = Plan::prefix(code, 0, len).unwrap();
         assert_eq!(plan.ops.len(), len);

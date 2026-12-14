@@ -17,7 +17,9 @@
  */
 
 use super::*;
-use crate::execution::checkpoint::{checkpoint_enum, checkpoint_struct, CheckpointError, Result};
+use crate::execution::checkpoint::{
+    checkpoint_enum, checkpoint_struct, Checkpoint, CheckpointError, Reader, Result, Writer,
+};
 
 checkpoint_struct!(ComponentLayout { offset, atom });
 
@@ -31,7 +33,56 @@ checkpoint_struct!(ValueLayout { components });
 
 checkpoint_struct!(FrameReservation { base, byte_len });
 
-checkpoint_struct!(FrameArena { bytes, capacity, free_head } defaults { #[cfg(test)] active_bytes: 0, #[cfg(test)] peak_active_bytes: 0, #[cfg(test)] initialized: vec![true; <Vec<u8> as AsRef<[u8]>>::as_ref(&bytes).len()] });
+impl Checkpoint for FrameArena {
+    fn write(&self, writer: &mut Writer) -> Result<()> {
+        // Preserve the Vec<u8> layout, including each free-list header.
+        // Payloads of released frames may contain scratch from calls that
+        // scalar execution never materializes. They are not machine state.
+        self.bytes.len().write(writer)?;
+        let mut start = 0;
+        let mut cursor = self.free_head;
+        while let Some(base) = cursor {
+            let (next, length) = self
+                .read_free(base)
+                .map_err(|_| CheckpointError::InvalidState)?;
+            if (base as usize) < start {
+                return Err(CheckpointError::InvalidState);
+            }
+            let header_end = base as usize + 8;
+            writer.put(&self.bytes[start..header_end])?;
+            let end = base
+                .checked_add(length)
+                .ok_or(CheckpointError::InvalidState)?;
+            start = (end as usize).min(self.bytes.len());
+            let mut remaining = start - header_end;
+            const ZEROES: [u8; 1024] = [0; 1024];
+            while remaining != 0 {
+                let count = remaining.min(ZEROES.len());
+                writer.put(&ZEROES[..count])?;
+                remaining -= count;
+            }
+            cursor = next;
+        }
+        writer.put(&self.bytes[start..])?;
+        self.capacity.write(writer)?;
+        self.free_head.write(writer)
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+        let bytes = Vec::<u8>::read(reader)?;
+        Ok(Self {
+            #[cfg(test)]
+            initialized: vec![true; bytes.len()],
+            #[cfg(test)]
+            active_bytes: 0,
+            #[cfg(test)]
+            peak_active_bytes: 0,
+            bytes,
+            capacity: u32::read(reader)?,
+            free_head: Option::<u32>::read(reader)?,
+        })
+    }
+}
 
 checkpoint_struct!(StaticArena {
     arena,
@@ -137,7 +188,6 @@ impl StaticArena {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::checkpoint::{Checkpoint, Reader, Writer};
 
     fn layout() -> FrameLayout {
         FrameLayout {
@@ -208,6 +258,32 @@ mod tests {
         );
         restored.pop(first).unwrap();
         restored.pop(third).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_ignores_scratch_in_free_frame_payloads() {
+        let mut arena = FrameArena::new(4096).unwrap();
+        let mut wide = layout();
+        wide.byte_len = 24;
+        let hole = arena.push(&wide).unwrap();
+        let live = arena.push(&layout()).unwrap();
+        arena.write_i64(live.base, &layout(), 0, 0, 42).unwrap();
+        arena.pop(hole).unwrap();
+        let save = |arena: &FrameArena| {
+            let mut writer = Writer::new(4096);
+            arena.write(&mut writer).unwrap();
+            writer.finish()
+        };
+        let expected = save(&arena);
+        arena.bytes[8..24].fill(0xa5);
+        arena.bytes[40..].fill(0x5a);
+        assert!(expected == save(&arena));
+        assert_eq!(arena.bytes[8], 0xa5);
+        let mut reader = Reader::new(&expected, 4096, 4096).unwrap();
+        let mut restored = FrameArena::read(&mut reader).unwrap();
+        restored.validate_checkpoint(4096, &[live]).unwrap();
+        assert_eq!(restored.read_i64(live.base, &layout(), 0, 0).unwrap(), 42);
+        assert_eq!(restored.push(&wide).unwrap(), hole);
     }
 
     #[test]
