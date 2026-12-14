@@ -429,6 +429,16 @@ the first and second iterations. Integer uses of those bits, overlapping
 accesses or ambiguous copies keep per-operation normalization. Raw input
 payloads and signed zeros survive copies unchanged.
 
+On little-endian x86-64 and AArch64 the JIT can keep independent Float or
+Double accumulators in 128-bit vectors across batches. It recognizes runs
+of additions, subtractions or multiplications by per-lane constants with
+shared scratch slots. A proven unit increment and signed constant upper
+bound allow eight iterations to be unrolled after a widened trip check.
+Partial groups retain the exact block checks. No operations are reassociated.
+Signed Int conversions to and from Float and Double, and unsigned Int
+conversions to floating point, can stay inside the region. Conversion to
+Int saturates and maps NaN to zero.
+
 An invocation-local stack record publishes remaining budget, exact block/instruction,
 attempts and fixed/block counters on every exit. Traced sessions retain the ordinary
 trace-preserving path; no native state is persisted. Checked division, Bool/Char and branch

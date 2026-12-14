@@ -6,7 +6,9 @@
 //! Rotate a loop so the only branch is at the end of a complete iteration.
 //! Its initial condition, paid entries and interrupted tails keep the normal path.
 use super::*;
+mod counted;
 mod floats;
+mod packed;
 
 // Small groups also fit short grants. Each rotation covers at most two
 // complete blocks, so even the maximum combined u32 costs fit in an i64.
@@ -87,6 +89,9 @@ impl<'a> Cycle<'a> {
         outside: &mut Vec<(Block, Exit)>,
     ) {
         let pending = floats::Pending::analyze(&self, emitter);
+        let packed = pending
+            .as_ref()
+            .and_then(|_| packed::Packed::start(&self, b, emitter));
         // Initial entry may contain raw NaN payloads. Only a backedge from
         // a completed group owes normalization on the path to exact checks.
         let dirty = pending.as_ref().map(|_| {
@@ -125,34 +130,71 @@ impl<'a> Cycle<'a> {
             b.ins().brif(short, slow, &[], next, &[]);
             b.switch_to_block(next);
         }
-        let repeat = b.create_block();
-        b.append_block_param(repeat, types::I64);
-        let zero = b.ins().iconst(types::I64, 0);
-        b.ins().jump(repeat, &[zero.into()]);
-        b.switch_to_block(repeat);
-        let completed = b.block_params(repeat)[0];
-        let done = b.ins().iadd_imm_s(completed, 1);
-        for r in std::iter::once(self.body).chain(self.test) {
-            for pc in r.start..r.end - 1 {
-                let op = emitter.plan.ops[pc];
-                if let (Some(_), Some(ty)) = (&pending, float_arithmetic(op.opcode)) {
-                    let cache = emitter.values.as_ref();
-                    let raw = raw_number(b, emitter.base, op, pc, ty, None, cache);
-                    slots::write(b, emitter.base, cache, op.dst, raw);
+        let (repeat, done, stride) = if let Some((index, bound)) = packed
+            .as_ref()
+            .and_then(|group| counted::induction(&self, emitter, group))
+        {
+            // The first BATCH-1 comparisons must all continue. Widen before
+            // comparing so a signed bound near MIN cannot wrap. Equality
+            // permits the final test to leave via its normal edge.
+            let i = slots::read(b, emitter.base, emitter.values.as_ref(), types::I32, index);
+            let wide = b.ins().sextend(types::I64, i);
+            let short =
+                b.ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThan, wide, i64::from(bound) - BATCH);
+            let next = b.create_block();
+            b.ins().brif(short, slow, &[], next, &[]);
+            b.switch_to_block(next);
+            (None, b.ins().iconst(types::I64, BATCH), BATCH)
+        } else {
+            let repeat = b.create_block();
+            b.append_block_param(repeat, types::I64);
+            let zero = b.ins().iconst(types::I64, 0);
+            b.ins().jump(repeat, &[zero.into()]);
+            b.switch_to_block(repeat);
+            let completed = b.block_params(repeat)[0];
+            (Some(repeat), b.ins().iadd_imm_s(completed, 1), 1)
+        };
+        let skip = packed.as_ref().map_or(0, packed::Packed::operations);
+        for _ in 0..stride {
+            if let Some(group) = &packed {
+                group.step(b);
+            }
+            for r in std::iter::once(self.body).chain(self.test) {
+                let start = if r.id == self.body.id {
+                    r.start + skip
                 } else {
-                    assert!(!emitter.operation(b, op, pc, None));
-                }
-                #[cfg(test)]
-                if exit.site == 0 {
-                    mark_write(b, control.state, pc);
+                    r.start
+                };
+                for pc in start..r.end - 1 {
+                    let op = emitter.plan.ops[pc];
+                    if let (Some(_), Some(ty)) = (&pending, float_arithmetic(op.opcode)) {
+                        let cache = emitter.values.as_ref();
+                        let raw = raw_number(b, emitter.base, op, pc, ty, None, cache);
+                        slots::write(b, emitter.base, cache, op.dst, raw);
+                    } else {
+                        assert!(!emitter.operation(b, op, pc, None));
+                    }
                 }
             }
         }
         #[cfg(test)]
         {
+            if exit.site == 0 {
+                for r in std::iter::once(self.body).chain(self.test) {
+                    for pc in r.start..r.end - 1 {
+                        mark_write(b, control.state, pc);
+                    }
+                }
+            }
+            if packed.is_some() {
+                let at = std::mem::offset_of!(RunState, packed_stride) as u32;
+                let width = b.ins().iconst(types::I64, stride);
+                store(b, control.state, at, width);
+            }
             let at = std::mem::offset_of!(RunState, batched) as u32;
             let n = load(b, control.state, types::I64, at);
-            let n = b.ins().iadd_imm_s(n, 1);
+            let n = b.ins().iadd_imm_s(n, stride);
             store(b, control.state, at, n);
             if pending.is_some() {
                 let at = std::mem::offset_of!(RunState, deferred_nan) as u32;
@@ -180,6 +222,9 @@ impl<'a> Cycle<'a> {
             // The final comparison ran, but no work in the next block has
             // been paid. Publish the exact completed prefix to its normal edge.
             if let Some(values) = &pending {
+                if let Some(p) = &packed {
+                    p.finish(b, emitter);
+                }
                 values.normalize(b, emitter);
             }
             let destination = edge(b, target, *exit, targets, outside);
@@ -195,10 +240,12 @@ impl<'a> Cycle<'a> {
             b.ins().jump(destination, &arguments(totals));
             b.switch_to_block(again);
         }
-        let full = b.create_block();
-        let more = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, done, BATCH);
-        b.ins().brif(more, repeat, &[done.into()], full, &[]);
-        b.switch_to_block(full);
+        if let Some(repeat) = repeat {
+            let full = b.create_block();
+            let more = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, done, BATCH);
+            b.ins().brif(more, repeat, &[done.into()], full, &[]);
+            b.switch_to_block(full);
+        }
         let totals = [
             b.ins().iadd_imm_s(attempts, BATCH * ops),
             b.ins().iadd_imm_s(remaining, -BATCH * cost),
@@ -217,6 +264,9 @@ impl<'a> Cycle<'a> {
             let owed = b.use_var(flag);
             b.ins().brif(owed, fix, &[], ready, &[]);
             b.switch_to_block(fix);
+            if let Some(p) = &packed {
+                p.finish(b, emitter);
+            }
             values.normalize(b, emitter);
             b.ins().jump(ready, &[]);
             b.switch_to_block(ready);

@@ -84,7 +84,17 @@ fn compare_run(
 fn generated_numeric_operations_match_interpreter_edge_bits_and_random_inputs() {
     for opcode in (1..=142).filter(|&op| {
         lower::numeric_type(op).is_some()
-            || matches!(op, I32_TO_F64 | U32_TO_F64 | BOOL_EQ | BOOL_NE)
+            || matches!(
+                op,
+                I32_TO_F32
+                    | U32_TO_F32
+                    | F32_TO_I32
+                    | F64_TO_I32
+                    | I32_TO_F64
+                    | U32_TO_F64
+                    | BOOL_EQ
+                    | BOOL_NE
+            )
     }) {
         let code = simple_code(
             &(0..4)
@@ -101,6 +111,12 @@ fn generated_numeric_operations_match_interpreter_edge_bits_and_random_inputs() 
             0_u64,
             1,
             u64::MAX,
+            16_777_217,
+            0x4eff_ffff,
+            0x4f00_0000,
+            0xcf00_0001,
+            2_147_483_647.75_f64.to_bits(),
+            (-2_147_483_648.25_f64).to_bits(),
             0x7fff_ffff,
             0x8000_0000,
             0x8000_0000_0000_0000,
@@ -949,6 +965,8 @@ fn batched_loops_restore_at_every_retirement_and_credit_cut() {
     for artifact in [
         fixtures::jit_counted_loop_artifact(false, 98),
         fixtures::jit_float_loop_artifact(),
+        fixtures::jit_packed_loop_artifact(3, 5, 19, false),
+        fixtures::jit_packed_loop_artifact(4, 2, 16, false),
     ] {
         check_batched_restoration(ExecutionImage::admit(artifact, fixtures::profile()).unwrap());
     }

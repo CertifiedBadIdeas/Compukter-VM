@@ -226,6 +226,8 @@ pub(in crate::execution) struct RunState {
     batched: u64,
     #[cfg(test)]
     deferred_nan: u64,
+    #[cfg(test)]
+    packed_stride: u64,
 }
 impl RunState {
     pub(in crate::execution) fn new(
@@ -250,6 +252,8 @@ impl RunState {
             batched: 0,
             #[cfg(test)]
             deferred_nan: 0,
+            #[cfg(test)]
+            packed_stride: 0,
         }
     }
 }
@@ -1493,7 +1497,21 @@ mod tests {
         let jump = op(JUMP, 0, 0, 0);
         let add = op(4, 16, 0, 8);
         let copy = op(COPY64, 24, 16, 0);
+        let packed = |math| {
+            vec![
+                op(IMMEDIATE32, 16, 0x3f80_0001, 0),
+                op(math, 20, 0, 16),
+                op(27, 0, 20, 20),
+                op(IMMEDIATE32, 16, 0x8000_0000, 0),
+                op(math, 20, 8, 16),
+                op(27, 8, 20, 20),
+                jump,
+            ]
+        };
         for (deferred, ops) in [
+            (true, packed(3)),
+            (true, packed(7)),
+            (true, packed(11)),
             (
                 true,
                 vec![
@@ -1568,6 +1586,49 @@ mod tests {
                     assert_eq!(candidate.jit_bytes(), reference.jit_bytes());
                 }
             }
+        }
+    }
+
+    #[test]
+    #[cfg(all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn packed_updates_require_independent_lanes_and_a_full_counted_group() {
+        for (form, lanes, bound, dependent, expected) in [
+            (3, 3, 7, false, 0),
+            (3, 3, 8, false, 8),
+            (3, 5, 19, false, 8),
+            (4, 2, 16, false, 8),
+            (3, 3, 16, true, 0),
+        ] {
+            let image = ExecutionImage::admit(
+                fixtures::jit_packed_loop_artifact(form, lanes, bound, dependent),
+                fixtures::profile(),
+            )
+            .unwrap();
+            let plan = Plan::region(&image, 0).unwrap();
+            let compiled = compile(plan, Reservation::acquire().unwrap()).unwrap();
+            let mut arena = backed_arena(128);
+            let mut frame = arena
+                .prepared_frame(FrameReservation {
+                    base: 0,
+                    byte_len: 128,
+                })
+                .unwrap();
+            let mut heap = Heap::new(&image.storage_plan()).unwrap();
+            let result = compiled.execute_region(
+                &mut frame,
+                HeapAccess {
+                    image: &image,
+                    heap: &mut heap,
+                },
+                RunState::new(4096, 4096, 4096, 0, 0),
+            );
+            assert_eq!(
+                result.run.state.packed_stride, expected,
+                "form={form} lanes={lanes} bound={bound} dependent={dependent}"
+            );
         }
     }
 

@@ -864,12 +864,28 @@ impl Emitter<'_> {
                 }
                 slots::write(b, base, values.as_ref(), op.dst, value);
             }
-            I32_TO_F64 | U32_TO_F64 => {
-                let input = slots::read(b, base, values.as_ref(), types::I32, op.lhs);
-                let value = if op.opcode == I32_TO_F64 {
-                    b.ins().fcvt_from_sint(types::F64, input)
+            F32_TO_I32 | F64_TO_I32 => {
+                let ty = if op.opcode == F32_TO_I32 {
+                    types::F32
                 } else {
-                    b.ins().fcvt_from_uint(types::F64, input)
+                    types::F64
+                };
+                let input = slots::read(b, base, values.as_ref(), ty, op.lhs);
+                // Guest toInt truncates, maps NaN to zero and clamps overflow.
+                let value = b.ins().fcvt_to_sint_sat(types::I32, input);
+                slots::write(b, base, values.as_ref(), op.dst, value);
+            }
+            I32_TO_F32 | U32_TO_F32 | I32_TO_F64 | U32_TO_F64 => {
+                let ty = if matches!(op.opcode, I32_TO_F32 | U32_TO_F32) {
+                    types::F32
+                } else {
+                    types::F64
+                };
+                let input = slots::read(b, base, values.as_ref(), types::I32, op.lhs);
+                let value = if matches!(op.opcode, I32_TO_F32 | I32_TO_F64) {
+                    b.ins().fcvt_from_sint(ty, input)
+                } else {
+                    b.ins().fcvt_from_uint(ty, input)
                 };
                 slots::write(b, base, values.as_ref(), op.dst, value);
             }

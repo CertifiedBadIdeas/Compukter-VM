@@ -8971,6 +8971,131 @@ pub(super) fn jit_float_loop_artifact() -> VerifiedArtifact {
 }
 
 #[cfg(feature = "baseline-jit")]
+pub(super) fn jit_packed_loop_artifact(
+    form: u8,
+    lanes: u16,
+    bound: i32,
+    dependent: bool,
+) -> VerifiedArtifact {
+    use Instruction::*;
+    let mut registers = vec![primitive(1), primitive(1), primitive(1), primitive(5)];
+    registers.extend((0..lanes + 2).map(|_| primitive(form)));
+    let mut init = vec![
+        Const {
+            dst: 0,
+            constant: 0,
+        },
+        Const {
+            dst: 1,
+            constant: 1,
+        },
+    ];
+    let mut body = Vec::new();
+    for x in 6..6 + lanes {
+        init.push(if x == 6 {
+            Const {
+                dst: x,
+                constant: 4,
+            }
+        } else {
+            Convert {
+                form: 0,
+                dst: x,
+                src: 1,
+            }
+        });
+        body.extend([
+            Const {
+                dst: 4,
+                constant: 3,
+            },
+            Add {
+                form,
+                dst: 5,
+                lhs: if dependent && x == 7 { 6 } else { x },
+                rhs: 4,
+            },
+            Move { dst: x, src: 5 },
+        ]);
+    }
+    init.push(Jump { target: 1 });
+    body.extend([
+        Const {
+            dst: 1,
+            constant: 1,
+        },
+        Add {
+            form: 1,
+            dst: 2,
+            lhs: 0,
+            rhs: 1,
+        },
+        Move { dst: 0, src: 2 },
+        Jump { target: 1 },
+    ]);
+    let (step, nan) = if form == 3 {
+        (
+            Constant::F32(1.25_f32.to_bits()),
+            Constant::F32(0xff80_1234),
+        )
+    } else {
+        (
+            Constant::F64(1.25_f64.to_bits()),
+            Constant::F64(0xfff0_0000_0000_1234),
+        )
+    };
+    verified_blocks(
+        primitive(1),
+        0,
+        registers,
+        vec![
+            Constant::I32(0),
+            Constant::I32(1),
+            Constant::I32(bound),
+            step,
+            nan,
+        ],
+        vec![
+            (1, init),
+            (
+                1,
+                vec![
+                    Move { dst: 1, src: 0 },
+                    Const {
+                        dst: 2,
+                        constant: 2,
+                    },
+                    Less {
+                        form: 1,
+                        dst: 3,
+                        lhs: 1,
+                        rhs: 2,
+                    },
+                    Branch {
+                        condition: 3,
+                        true_block: 2,
+                        false_block: 3,
+                    },
+                ],
+            ),
+            (1, body),
+            (
+                0,
+                vec![
+                    Convert {
+                        form: 0,
+                        dst: 1,
+                        src: 5 + lanes,
+                    },
+                    Return { value: 1 },
+                ],
+            ),
+        ],
+        1,
+    )
+}
+
+#[cfg(feature = "baseline-jit")]
 pub(super) fn jit_large_region_artifact(wide: bool) -> VerifiedArtifact {
     let mut blocks = Vec::new();
     for block in 0..24 {

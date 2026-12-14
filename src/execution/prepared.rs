@@ -44,6 +44,10 @@ pub(super) const I32_TO_F64: u32 = 90;
 pub(super) const U32_TO_F64: u32 = 91;
 pub(super) const BOOL_EQ: u32 = 92;
 pub(super) const BOOL_NE: u32 = 93;
+pub(super) const I32_TO_F32: u32 = 94;
+pub(super) const U32_TO_F32: u32 = 95;
+pub(super) const F32_TO_I32: u32 = 96;
+pub(super) const F64_TO_I32: u32 = 97;
 pub(super) const FIELD_GET: u32 = 200;
 pub(super) const FIELD_SET: u32 = 208;
 pub(super) const ARRAY_LOAD: u32 = 216;
@@ -564,16 +568,20 @@ fn prepare_extra(
     };
     let simple = || -> Option<Operation> {
         Some(match instruction {
-            Convert {
-                form: form @ (0 | 1),
-                dst,
-                src,
-            } => op(
-                if *form == 0 { I32_TO_F64 } else { U32_TO_F64 },
-                offset(function, u32::from(*dst), 4)?,
-                offset(function, u32::from(*src), 1)?,
-                0,
-            ),
+            Convert { form, dst, src } => {
+                let (from, input) = scalar(function, *src)?;
+                let (to, output) = scalar(function, *dst)?;
+                let opcode = match (from, to, *form) {
+                    (1, 3, 0) => I32_TO_F32,
+                    (1, 3, 1) => U32_TO_F32,
+                    (1, 4, 0) => I32_TO_F64,
+                    (1, 4, 1) => U32_TO_F64,
+                    (3, 1, 0) => F32_TO_I32,
+                    (4, 1, 0) => F64_TO_I32,
+                    _ => return None,
+                };
+                op(opcode, output, input, 0)
+            }
             // Ref32 uses zero for null and distinct bits for every domain.
             // Identity equality is the same bit comparison as I32 equality.
             RefEqual { dst, lhs, rhs } | RefNotEqual { dst, lhs, rhs } => op(
@@ -1070,6 +1078,10 @@ pub(super) fn execute_frame(
     }
     match op.opcode {
         NOP => Ok(()),
+        I32_TO_F32 => write!(numeric::i32_to_f32(read!(i32, op.lhs))),
+        U32_TO_F32 => write!(read!(u32, op.lhs) as f32),
+        F32_TO_I32 => write!(numeric::f32_to_i32(read!(f32, op.lhs))),
+        F64_TO_I32 => write!(numeric::f64_to_i32(read!(f64, op.lhs))),
         I32_TO_F64 => write!(numeric::i32_to_f64(read!(i32, op.lhs))),
         U32_TO_F64 => write!(f64::from(read!(u32, op.lhs))),
         COPY32 => write!(read!(u32, op.lhs)),
