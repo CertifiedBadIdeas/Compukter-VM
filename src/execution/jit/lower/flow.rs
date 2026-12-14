@@ -74,6 +74,27 @@ impl Flow {
         Some(v)
     }
 
+    // Identity laws are exact for wrapping Guest Int operations. Inputs
+    // have already executed, including their guards and observable costs.
+    fn combine(&mut self, code: u32, a: Id, b: Id) -> Id {
+        let (left, right) = (self.range(a).constant(), self.range(b).constant());
+        let constant = match (code, left, right) {
+            (1, Some(x), Some(y)) => Some(x.wrapping_add(y)),
+            (5, Some(x), Some(y)) => Some(x.wrapping_sub(y)),
+            (9, Some(x), Some(y)) => Some(x.wrapping_mul(y)),
+            (9 | 121, Some(0), _) | (9 | 121, _, Some(0)) => Some(0),
+            (5 | 129, _, _) if a == b => Some(0),
+            (1 | 5 | 125 | 129, _, Some(0)) | (9, _, Some(1)) | (121, _, Some(-1)) => return a,
+            (1 | 125 | 129, Some(0), _) | (9, Some(1), _) | (121, Some(-1), _) => return b,
+            (121 | 125, _, _) if a == b => return a,
+            _ => self.range(a).binary(code, self.range(b)).constant(),
+        };
+        match constant {
+            Some(x) => self.intern(Expr::Const(x as u32)),
+            None => self.intern(Expr::Binary(code, a, b)),
+        }
+    }
+
     pub fn step(&mut self, op: Operation) -> Option<Id> {
         if !op.dst.is_multiple_of(4) {
             return None;
@@ -84,7 +105,7 @@ impl Flow {
             code if binary(code) => {
                 let a = self.operand(op.lhs)?;
                 let b = self.operand(op.rhs)?;
-                self.intern(Expr::Binary(op.opcode, a, b))
+                self.combine(op.opcode, a, b)
             }
             code if reads::read_type(code) == Some(types::I32) => {
                 let owner = self.operand(op.lhs)?;
@@ -290,7 +311,8 @@ mod tests {
         f.step(op(IMMEDIATE32, 0, i32::MAX as u32, 0)).unwrap();
         f.step(op(IMMEDIATE32, 4, 1, 0)).unwrap();
         let sum = f.step(op(1, 8, 0, 4)).unwrap();
-        assert_eq!(f.range(sum), Range::ANY);
+        assert_eq!(f.range(sum), Range::exact(i32::MIN));
+        assert_eq!(Range::NON_NEGATIVE.binary(1, Range::exact(1)), Range::ANY);
     }
 
     #[test]
@@ -308,5 +330,21 @@ mod tests {
         assert_eq!(f.induction(16), Some((0, f.slots[&8])));
         f.step(op(COPY32, 0, 12, 0)).unwrap();
         assert_eq!(f.induction(16), None);
+    }
+
+    #[test]
+    fn neutral_integer_operations_and_cancellation_preserve_value_identity() {
+        let mut f = Flow::default();
+        let x = f.operand(0).unwrap();
+        let zero = f.intern(Expr::Const(0));
+        let one = f.intern(Expr::Const(1));
+        let ones = f.intern(Expr::Const(u32::MAX));
+        for (code, k) in [(1, zero), (125, zero), (129, zero), (9, one), (121, ones)] {
+            assert_eq!(f.combine(code, k, x), x);
+            assert_eq!(f.combine(code, x, k), x);
+        }
+        assert_eq!(f.combine(5, x, zero), x);
+        assert_ne!(f.combine(5, zero, x), x);
+        assert_eq!(f.combine(5, x, x), zero);
     }
 }
