@@ -5,6 +5,7 @@
  */
 //! Same-function CFG plans and invocation-local deterministic accounting.
 mod batch;
+mod shortcut;
 use super::*;
 use crate::execution::image::ExecutionImage;
 use cranelift_codegen::ir::Block;
@@ -617,6 +618,20 @@ fn emit_call(
             control.block_budget,
         );
     }
+    let shortcut = if !fast
+        && control.block_budget
+        && call.body.region.len() == 1
+        && call.body.has_heap
+        && read_only(emitter.helpers)
+    {
+        let probe = b.create_block();
+        let fallback = b.create_block();
+        b.ins().jump(probe, &[]);
+        b.switch_to_block(fallback);
+        Some((probe, fallback, exit.counts))
+    } else {
+        None
+    };
     let (base, header) = call.enter(b, caller, emitter.spare);
     let mut child = Emitter {
         base,
@@ -624,6 +639,8 @@ fn emit_call(
         spare: emitter.spare,
         window: call.frame.base + 1,
         plan: &call.body,
+        memo: emitter.memo,
+        read_sites: Vec::new(),
         next_read: emitter.next_read,
         reserved_read: None,
         module: emitter.module,
@@ -655,6 +672,20 @@ fn emit_call(
                 resume,
             }),
         );
+        if let Some((probe, fallback, counts)) = shortcut {
+            b.switch_to_block(probe);
+            let path = shortcut::Path {
+                call,
+                caller,
+                control,
+                counts,
+                fallback,
+                resume,
+            };
+            if path.emit(b, &child).is_none() {
+                b.ins().jump(fallback, &[]);
+            }
+        }
         b.switch_to_block(resume);
         exit.counts = std::array::from_fn(|i| b.block_params(resume)[i]);
     }
@@ -1070,6 +1101,100 @@ mod tests {
             assert_eq!(frame.read::<4>(8).unwrap(), value.to_le_bytes());
             if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
                 assert_eq!(super::super::HEAP_CALLS.get(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn memo_requires_non_null_identity_and_a_read_only_invocation() {
+        use crate::execution::{heap::AllocationRequest, prepared::tests::simple_code};
+        let image = ExecutionImage::admit(
+            fixtures::primitive_field_roundtrip_cases().remove(0),
+            fixtures::profile(),
+        )
+        .unwrap();
+        let field = &image.code().fields[0];
+        let ty = image.type_id(field.owner).unwrap();
+        let cast = Operation {
+            opcode: CAST,
+            dst: 8,
+            lhs: 0,
+            rhs: ty,
+        };
+        let strict = Operation {
+            opcode: CAST_NONNULL,
+            ..cast
+        };
+        let get = Operation {
+            opcode: FIELD_GET + 1,
+            dst: 12,
+            lhs: 8,
+            rhs: 0,
+        };
+        let set = Operation {
+            opcode: FIELD_SET + 1,
+            dst: 4,
+            lhs: 8,
+            rhs: 0,
+        };
+        for write in [false, true] {
+            let ops = [
+                cast,
+                strict,
+                get,
+                if write { set } else { strict },
+                Operation { dst: 16, ..get },
+            ];
+            let compiled = linear(&simple_code(&ops), ops.len());
+            for value in [19_i32, -53, 0] {
+                let mut heap = Heap::new(&image.storage_plan()).unwrap();
+                let mut arena = backed_arena(32);
+                let mut frame = arena
+                    .prepared_frame(FrameReservation {
+                        base: 0,
+                        byte_len: 32,
+                    })
+                    .unwrap();
+                frame.jit_bytes().fill(0);
+                if value != 0 {
+                    let reserved = heap
+                        .reserve(AllocationRequest {
+                            block_bytes: 64,
+                            type_id: ty,
+                        })
+                        .unwrap()
+                        .unwrap();
+                    let object = heap.commit(reserved).unwrap();
+                    heap.write_payload(object, field.offset.unwrap(), &value.to_le_bytes())
+                        .unwrap();
+                    frame.write(0, object.to_bits().to_le_bytes()).unwrap();
+                    frame.write(4, 99_i32.to_le_bytes()).unwrap();
+                }
+                super::super::HEAP_CALLS.set(0);
+                let run = compiled
+                    .execute_region(
+                        &mut frame,
+                        HeapAccess {
+                            image: &image,
+                            heap: &mut heap,
+                        },
+                        RunState::new(5, 5, 1000, 0, 0),
+                    )
+                    .run;
+                if value == 0 {
+                    assert!(run.failure.is_some());
+                    assert_eq!(run.state.instruction, 1);
+                } else {
+                    assert!(run.failure.is_none());
+                    assert_eq!(frame.read::<4>(12).unwrap(), value.to_le_bytes());
+                    assert_eq!(
+                        frame.read::<4>(16).unwrap(),
+                        if write { 99 } else { value }.to_le_bytes()
+                    );
+                    if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+                        assert_eq!(super::super::HEAP_CALLS.get(), if write { 5 } else { 2 });
+                    }
+                }
             }
         }
     }

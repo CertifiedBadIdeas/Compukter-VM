@@ -434,6 +434,18 @@ bitwise reductions can use 128-bit vectors. Recurrences with multiplication
 between loads preserve the order of every element. Stores invalidate the
 cached span, and each native invocation starts with empty read slots.
 
+Read-only regions can reuse successful field reads and non-null cast checks
+within a single native invocation. A bounded stack table compares the full
+receiver and separates field IDs and target types. A collision costs a miss.
+A store anywhere in the expanded call graph disables this optimization.
+
+Short read-only calls can use previously validated read slots to compute a
+result without materializing a callee frame. The compiler tracks arguments
+and intermediate values by slot and can follow a side-effect-free return
+path through a nested Boolean check. It commits the result and charges all
+calls and blocks together only when every guard and counter check passes.
+Otherwise the original call runs with its normal frames and suspension points.
+
 Within an uninterrupted scalar cycle the JIT can defer NaN normalization until the loop
 exits or returns to exact budget checks. It tracks arithmetic results and
 copies in non-overlapping promoted slots. The set must be identical after

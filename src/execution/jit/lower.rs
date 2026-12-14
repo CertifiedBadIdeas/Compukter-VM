@@ -21,6 +21,7 @@ use cranelift_module::{default_libcall_names, Linkage, Module, ModuleResult};
 use std::{io, sync::Mutex};
 
 mod access;
+mod memo;
 mod reads;
 use crate::execution::heap::native::ReadSlot;
 #[cfg(feature = "jit-diagnostics")]
@@ -77,6 +78,14 @@ fn heap_kind(opcode: u32) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+// Every heap helper, including those in nested calls, must be known to
+// preserve the heap for the lifetime of a cached result. Fail closed when
+// adding opcodes. Host calls, allocation and GC end the native invocation.
+fn read_only(helpers: &std::collections::BTreeMap<u32, cranelift_module::FuncId>) -> bool {
+    helpers.keys().all(|&op| matches!(op, 201..=207 | 217..=223 | ARRAY_LENGTH | IS_TYPE | CAST | CAST_NONNULL | RECEIVER_GUARD)
+        || (217..=223).contains(&(op ^ NON_NULL)))
 }
 
 impl Plan {
@@ -686,7 +695,10 @@ pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<Co
         let state = b.block_params(block)[2];
         let spare = b.block_params(block)[3];
         let values = slots::Cache::new(&plan, &mut b, base);
+        let memo = memo::Memo::new(&plan, &mut b, module, &helpers);
         let mut emitter = Emitter {
+            memo: memo.as_ref(),
+            read_sites: Vec::new(),
             base,
             opaque,
             spare,
@@ -777,6 +789,8 @@ struct Emitter<'a> {
     spare: Value,
     window: u32,
     plan: &'a Plan,
+    memo: Option<&'a memo::Memo>,
+    read_sites: Vec<(usize, usize)>,
     next_read: &'a mut usize,
     reserved_read: Option<(usize, usize)>,
     module: &'a mut JITModule,
@@ -798,6 +812,7 @@ impl Emitter<'_> {
             module,
             helpers,
             values,
+            memo,
             next_read,
             reserved_read,
             window,
@@ -814,15 +829,20 @@ impl Emitter<'_> {
         }
         if heap_kind(op.opcode).is_some() {
             let reserved = reserved_read.take_if(|(at, _)| *at == pc).map(|(_, id)| id);
-            let direct = reads::emit(
-                b,
-                base,
-                opaque,
-                op,
-                next_read,
-                !plan.region.is_empty(),
-                reserved,
-            );
+            let miss = memo.and_then(|m| m.probe(b, base, op));
+            let direct = if miss.is_some() {
+                None
+            } else {
+                reads::emit(
+                    b,
+                    base,
+                    opaque,
+                    op,
+                    next_read,
+                    !plan.region.is_empty(),
+                    reserved,
+                )
+            };
             let site = b
                 .ins()
                 .iconst(types::I32, direct.map_or(-1, |(id, _)| id as i64));
@@ -836,7 +856,11 @@ impl Emitter<'_> {
             );
             let failed = b.inst_results(call)[0];
             guard(b, failed, 4, pc, exit);
-            if let Some((_, done)) = direct {
+            if let Some(miss) = miss {
+                miss.fill(b, base, op.dst);
+            }
+            if let Some((id, done)) = direct {
+                self.read_sites.push((pc, id));
                 b.ins().jump(done, &[]);
                 b.switch_to_block(done);
             }
