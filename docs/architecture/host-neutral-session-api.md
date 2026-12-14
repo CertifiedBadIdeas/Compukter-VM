@@ -450,3 +450,22 @@ detach accounting retain the same progress fields through the bounded lifecycle 
 A root request retains its positive task ID prefix. A request owned by another scope starts with a zero u32, the nonzero u64 scope and the positive u32 task ID, all little endian. The remaining fields start with the unchanged external request ID. Use the encoded scope for timers and host resources. Siblings can retire in any order.
 
 Process capability 4 appends independent launch, status, signal and local mailbox operations to version 3. A foreground child retains terminal access. Background stdout and stderr go to a bounded process log. Independent processes retire in round-robin slices of at most 4096 instructions under the same computer allowance. IPC sends 1 to 4092 bytes. The VM prepends a big-endian sender PID to each delivered packet. A full inbox (eight packets or 16384 bytes) rejects the send. Blocked receivers consume no polling instructions. A child exit or shutdown request can wake a receiver with an empty packet.
+
+### Autonomous frame and mailbox waits
+
+The autonomous fleet implements two additional asynchronous operations on the supplied
+`compukters:network` 3.0 binding. Older operations keep their signatures and behavior.
+
+- 9 takes an interface index and timeout in link ticks as I32 values. It returns a frame as a
+  ByteArray, or an empty array on timeout, local mail or stop. Only a still-parked read can yield
+  to IPC. Once the network has committed a reply, the worker accepts it even under backpressure.
+  Losing the final neighbor interrupts this read.
+- 10 takes a nonnegative timeout in computer ticks and a nonnegative local PID, both I32.
+  Zero disables peer monitoring. The result is the remaining tick count when the mailbox is
+  readable, -1 on timeout, or -2 on process stop or peer exit. Mail has priority over peer loss.
+  A zero duration polls once. The worker admits one such wait per process scope.
+
+Neither operation removes local mail. A wake can resume work only within the existing frame
+and host budgets. Lifecycle cancellation uses the original scoped request identity. These
+transient waits settle as unavailable at checkpoint, unlike portable sleep timers. No change
+to the checkpoint encoding, fleet transport or C ABI is required.

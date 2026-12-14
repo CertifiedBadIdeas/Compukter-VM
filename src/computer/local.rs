@@ -228,6 +228,22 @@ impl ComputerMachine {
                 || ((f.pending_terminal_event.is_some() || f.pending_stdio_read.is_some())
                     && !self.terminal.input_is_empty()))
     }
+    /// Mail has priority over peer exit, so the last reply can still be read.
+    /// A vanished scope is handled by the process lifecycle cancellation path.
+    #[cfg(feature = "experimental-fleet-scheduler")]
+    pub(crate) fn mailbox_event(&self, scope: u64, peer: i32) -> Option<bool> {
+        let local = &self.sessions.iter().find(|f| f.scope_id == scope)?.local;
+        if !local.inbox.is_empty() {
+            Some(true)
+        } else if local.stopping
+            || (peer != 0 && !self.sessions.iter().any(|f| f.local.pid == peer))
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn ready_peer(&self) -> bool {
         self.local.supervised
             && (0..self.sessions.len()).any(|i| i != self.local.active && self.ready_process(i))
@@ -500,6 +516,27 @@ impl ComputerMachine {
 mod tests {
     use super::*;
     use crate::execution::checkpoint::{Checkpoint, Reader, Writer};
+    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[test]
+    fn mailbox_readiness_is_scoped_and_preserves_a_departed_senders_reply() {
+        let mut machine = ComputerMachine::start(
+            crate::execution::fixtures::two_block_artifact(1, 1),
+            super::super::tests::profile(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(machine.mailbox_event(0, 0), None);
+        assert_eq!(machine.mailbox_event(0, 1), None);
+        assert_eq!(machine.mailbox_event(0, 2), Some(false));
+        assert!(machine.sessions[0].local.deliver(vec![0, 0, 0, 2, 42]));
+        assert_eq!(machine.mailbox_event(1, 2), None);
+        assert_eq!(machine.mailbox_event(0, 2), Some(true));
+        assert_eq!(machine.sessions[0].local.inbox.pop_front().unwrap()[4], 42);
+        machine.sessions[0].local.stopping = true;
+        assert_eq!(machine.mailbox_event(0, 0), Some(false));
+    }
+
     #[test]
     fn inbox_backpressure_is_bounded_and_checkpoint_preserves_fifo() {
         for size in [5, 4096] {

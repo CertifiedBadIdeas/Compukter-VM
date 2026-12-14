@@ -116,6 +116,7 @@ struct Send {
 struct Endpoint {
     inbox: VecDeque<Frame>,
     receive: Option<Key>,
+    interruptible: bool,
 }
 
 #[derive(Default)]
@@ -179,6 +180,9 @@ impl Network {
         }
         let mut next = next;
         for (segment, group) in &mut next.segments {
+            if group.members.len() == 1 {
+                self.interrupt_isolated(*group.members.values().next().unwrap());
+            }
             if let Some(old) = self.topology.segments.get_mut(segment) {
                 if group.switched
                     && group.members == old.members
@@ -193,6 +197,20 @@ impl Network {
         }
         self.topology = next;
     }
+
+    // The local port can survive the departure of its last neighbor. A daemon
+    // must recheck the link even when there have been no mailbox messages.
+    fn interrupt_isolated(&mut self, id: u64) {
+        let Some(endpoint) = self.endpoints.get(&id) else {
+            return;
+        };
+        if let Some(key) = endpoint.receive.filter(|_| endpoint.interruptible) {
+            self.release_read(id, key);
+            self.ready
+                .push_back((id, key, failure("Disconnected frame port")));
+        }
+    }
+
     fn disconnect(&mut self, id: u64) {
         self.deadlines.remove(&id);
         if let Some(key) = self.monitors.remove(&id) {
@@ -250,6 +268,9 @@ impl Network {
                 group.learned.remove(&port.address);
                 if group.members.is_empty() {
                     self.topology.segments.remove(&port.segment);
+                } else if group.members.len() == 1 {
+                    let survivor = *group.members.values().next().unwrap();
+                    self.interrupt_isolated(survivor);
                 }
                 if port.directional {
                     self.topology.links.retain(|&(a, b)| a != id && b != id);
@@ -273,15 +294,27 @@ impl Network {
         if self.tx.get(&id).is_some_and(|s| s.key == key) {
             self.tx.remove(&id);
         }
-        if let Some(endpoint) = self.endpoints.get_mut(&id) {
-            if endpoint.receive == Some(key) {
-                endpoint.receive = None;
-                self.deadlines.remove(&id);
-                self.waiting -= 1;
-            }
-        }
+        self.release_read(id, key);
         self.ready.retain(|(to, k, _)| (*to, *k) != (id, key));
     }
+
+    fn release_read(&mut self, port: u64, key: Key) -> bool {
+        let Some(endpoint) = self.endpoints.get_mut(&port) else {
+            return false;
+        };
+        if endpoint.receive != Some(key) {
+            return false;
+        }
+        endpoint.receive = None;
+        self.deadlines.remove(&port);
+        self.waiting -= 1;
+        true
+    }
+
+    pub(super) fn interrupt_read(&mut self, id: u64, key: Key) -> bool {
+        self.release_read(id, key) || self.release_read(id | SECONDARY, key)
+    }
+
     pub(super) fn handles(&self, id: u64) -> bool {
         self.opted.contains(&id)
     }
@@ -295,6 +328,11 @@ impl Network {
                 4,
                 [ComputerValue::I32(index), ComputerValue::I32(timeout), ComputerValue::Bool(monitor)],
             ) if (0..=65535).contains(timeout) => (*index, *timeout, *monitor),
+            (9, [ComputerValue::I32(index), ComputerValue::I32(timeout)])
+                if (0..=65535).contains(timeout) =>
+            {
+                (*index, *timeout, false)
+            }
             (5 | 7, [ComputerValue::I32(index)]) => (*index, 0, false),
             (6, []) => return Some(ReplyValue::I64(self.tick as i64)),
             (8, [ComputerValue::I32(index), ComputerValue::ByteArray(_)]) => (*index, 0, false),
@@ -375,7 +413,7 @@ impl Network {
                 );
                 None
             }
-            (2, []) | (4, _) => {
+            (2, []) | (4 | 9, _) => {
                 if endpoint.receive.is_some() || self.monitors.contains_key(&id) {
                     return Some(failure("Receive already pending"));
                 }
@@ -385,7 +423,7 @@ impl Network {
                 if !monitor && !endpoint.inbox.is_empty() {
                     return Some(self.read(id));
                 }
-                if r.operation == 4 {
+                if matches!(r.operation, 4 | 9) {
                     if timeout == 0 {
                         return Some(ReplyValue::Bytes(Box::default()));
                     }
@@ -395,6 +433,7 @@ impl Network {
                     self.monitors.insert(id, key);
                 } else {
                     endpoint.receive = Some(key);
+                    endpoint.interruptible = r.operation == 9;
                 }
                 self.waiting += 1;
                 None
@@ -869,6 +908,84 @@ mod tests {
                 ComputerValue::Bool(listen),
             ],
         )
+    }
+
+    fn interruptible(nic: i32, ticks: i32) -> ComputerHostRequest {
+        call(9, vec![ComputerValue::I32(nic), ComputerValue::I32(ticks)])
+    }
+
+    #[test]
+    fn mailbox_interrupt_claims_only_a_still_parked_read() {
+        let mut net = Network::default();
+        net.replace(topology(2, 1, None));
+        let key = (1, 9);
+        assert!(net.request(2, &interruptible(0, 3)).is_none());
+        assert!(!net.interrupt_read(2, (2, 9)));
+        assert!(net.interrupt_read(2, key));
+        assert!(!net.interrupt_read(2, key));
+        assert_eq!(net.waiting, 0);
+        assert!(net.deadlines.is_empty());
+        assert!(net.request(1, &send(2, 1, &[42])).is_none());
+        net.advance();
+        assert!(
+            matches!(net.request(2, &interruptible(0, 0)), Some(ReplyValue::Bytes(b)) if b[10] == 42)
+        );
+        assert!(net.request(2, &interruptible(0, 3)).is_none());
+        assert!(net.request(1, &send(2, 1, &[43])).is_none());
+        net.advance();
+        // A delivery already queued on the control side wins. Its bytes cannot be discarded.
+        assert!(!net.interrupt_read(2, key));
+        assert!(matches!(net.ready.back(), Some((2, (1, 9), ReplyValue::Bytes(b))) if b[10] == 43));
+        assert_eq!(net.waiting, 0);
+    }
+
+    #[test]
+    fn mailbox_read_validates_and_obeys_deadline_and_disconnect() {
+        let mut net = Network::default();
+        net.replace(topology(2, 1, None));
+        for (port, ticks) in [(-1, 1), (2, 0), (0, -1), (0, 65536)] {
+            assert!(matches!(
+                net.request(1, &interruptible(port, ticks)),
+                Some(ReplyValue::Failure(..))
+            ));
+        }
+        assert!(net.request(1, &interruptible(0, 2)).is_none());
+        net.advance();
+        assert_eq!(net.waiting, 1);
+        net.advance();
+        assert!(
+            matches!(net.ready.pop_front(), Some((1, (1, 9), ReplyValue::Bytes(b))) if b.is_empty())
+        );
+        assert!(net.request(1, &interruptible(0, 2)).is_none());
+        net.replace(Topology::default());
+        assert!(!net.interrupt_read(1, (1, 9)));
+        assert!(matches!(
+            net.ready.pop_front(),
+            Some((1, (1, 9), ReplyValue::Failure(..)))
+        ));
+        assert_eq!(net.waiting, 0);
+    }
+
+    #[test]
+    fn mailbox_read_detects_loss_of_last_neighbor_even_if_port_stays() {
+        for removed in [false, true] {
+            let mut net = Network::default();
+            net.replace(topology(2, 1, None));
+            assert!(net.request(1, &interruptible(0, 65535)).is_none());
+            if removed {
+                net.remove(2);
+            } else {
+                net.replace(topology(1, 1, None));
+            }
+            assert_eq!(net.waiting, 0);
+            assert!(matches!(
+                net.ready.pop_front(),
+                Some((1, (1, 9), ReplyValue::Failure(..)))
+            ));
+            assert!(net.deadlines.is_empty());
+            net.replace(topology(2, 1, None));
+            assert!(net.request(1, &interruptible(0, 2)).is_none());
+        }
     }
 
     #[test]

@@ -785,6 +785,143 @@ impl LaneMailbox {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NativeWait {
+    Network,
+    InterruptibleRead,
+    Mailbox { peer: i32, due: u64 },
+}
+
+impl Actor {
+    // The local mailbox belongs to the machine's worker. Only the frame reservation
+    // needs a cross-worker lock. Never consume a message from the scheduler.
+    fn wake_mailboxes(
+        &mut self,
+        id: u64,
+        network: &Mutex<network::Network>,
+    ) -> Result<bool, crate::ComputerError> {
+        let mut replies = Vec::new();
+        for (&key, wait) in &mut self.native_pending {
+            let value = match *wait {
+                NativeWait::Network => continue,
+                NativeWait::InterruptibleRead => {
+                    if self
+                        .machine
+                        .mailbox_event(self.request_scopes[&key], 0)
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    // If the control side already claimed this read, its reply owns
+                    // the identity even when it is backlogged in a full mailbox.
+                    if !network
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .interrupt_read(id, key)
+                    {
+                        *wait = NativeWait::Network;
+                        continue;
+                    }
+                    ReplyValue::Bytes(Box::default())
+                }
+                NativeWait::Mailbox { peer, due } => {
+                    let result = match self.machine.mailbox_event(self.request_scopes[&key], peer) {
+                        Some(true) => due.saturating_sub(self.tick) as i32,
+                        Some(false) => -2,
+                        None if self.tick >= due => -1,
+                        None => continue,
+                    };
+                    ReplyValue::I32(result)
+                }
+            };
+            replies.push((key, value));
+        }
+        let woke = !replies.is_empty();
+        for (key, value) in replies {
+            self.native_pending.remove(&key);
+            self.pending.remove(&key);
+            self.request_scopes.remove(&key);
+            self.machine
+                .resume_host_request_for(key.0, key.1, value.as_response())?;
+        }
+        Ok(woke)
+    }
+
+    // None leaves the operation with the external adapter. Native requests either
+    // complete here or register exactly one identity with this worker.
+    fn native_request(
+        &mut self,
+        id: u64,
+        request: &ComputerHostRequest,
+        policy: ExecutionPolicy,
+        network: &Mutex<network::Network>,
+    ) -> Option<Option<ReplyValue>> {
+        if request.namespace.as_ref() != "compukters"
+            || request.name.as_ref() != "network"
+            || (request.abi_major, request.abi_minor) != (3, 0)
+        {
+            return None;
+        }
+        let wait = if request.operation == 10 && policy == ExecutionPolicy::AutonomousFrames {
+            // No NIC is needed to wait on this machine's own mailbox.
+            match self.mailbox_wait(request) {
+                Ok(wait) => wait,
+                Err(error) => return Some(Some(error)),
+            }
+        } else {
+            let mut net = network.lock().unwrap_or_else(|e| e.into_inner());
+            if !net.handles(id) {
+                return None;
+            }
+            let frames = self
+                .native_pending
+                .values()
+                .filter(|w| !matches!(w, NativeWait::Mailbox { .. }));
+            if frames.count() >= 4 {
+                return Some(Some(ReplyValue::Failure(
+                    HostFailureKind::Unavailable,
+                    "Frame requests pending".into(),
+                )));
+            }
+            if let Some(value) = net.request(id, request) {
+                return Some(Some(value));
+            }
+            if request.operation == 9 {
+                NativeWait::InterruptibleRead
+            } else {
+                NativeWait::Network
+            }
+        };
+        self.native_pending
+            .insert((request.task_id, request.id), wait);
+        Some(None)
+    }
+
+    fn mailbox_wait(&self, request: &ComputerHostRequest) -> Result<NativeWait, ReplyValue> {
+        match request.arguments.as_ref() {
+            [ComputerValue::I32(ticks), ComputerValue::I32(peer)] if *ticks >= 0 && *peer >= 0 => {
+                if self.native_pending.iter().any(|(key, wait)| {
+                    matches!(wait, NativeWait::Mailbox { .. })
+                        && self.request_scopes[key] == request.scope
+                }) {
+                    return Err(ReplyValue::Failure(
+                        HostFailureKind::Unavailable,
+                        "Mailbox wait already pending".into(),
+                    ));
+                }
+                Ok(NativeWait::Mailbox {
+                    peer: *peer,
+                    due: self.tick.saturating_add(*ticks as u64),
+                })
+            }
+            _ => Err(ReplyValue::Failure(
+                HostFailureKind::InputOutput,
+                "Invalid mailbox wait".into(),
+            )),
+        }
+    }
+}
+
 struct Actor {
     machine: ComputerMachine,
     tick: u64,
@@ -810,7 +947,7 @@ struct Actor {
     pending: HashSet<(u32, u64)>,
     inspecting: HashSet<(u32, u64)>,
     scopes: Vec<u64>,
-    native_pending: HashSet<(u32, u64)>,
+    native_pending: BTreeMap<(u32, u64), NativeWait>,
     request_scopes: HashMap<(u32, u64), u64>,
     inspected: HashMap<(u32, u64), u32>,
     timers: HashMap<(u32, u64), ScheduledTimer>,
@@ -881,7 +1018,7 @@ impl Actor {
             pending: HashSet::new(),
             inspecting: HashSet::new(),
             scopes,
-            native_pending: HashSet::new(),
+            native_pending: BTreeMap::new(),
             request_scopes: HashMap::new(),
             inspected: HashMap::new(),
             timers: HashMap::new(),
@@ -2577,6 +2714,29 @@ fn run_worker(
                         }
                         actor.parked = false;
                     }
+                    if !actor.stopped
+                        && actor.native_pending.values().any(
+                            |wait| matches!(wait, NativeWait::Mailbox { due, .. } if *due <= tick),
+                        )
+                    {
+                        match actor.wake_mailboxes(machine, &network) {
+                            Ok(true) => actor.parked = false,
+                            Ok(false) => {}
+                            Err(error) => {
+                                actor.stopped = true;
+                                if !publish(
+                                    &events,
+                                    &stopped,
+                                    FleetEvent::Error {
+                                        machine,
+                                        message: format!("mailbox deadline: {error:?}"),
+                                    },
+                                ) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     if !actor.parked {
                         ready(machine, actor, &mut queue);
                     }
@@ -2603,7 +2763,7 @@ fn run_worker(
                     let Some(actor) = actors.get_mut(&machine) else {
                         continue;
                     };
-                    if native != actor.native_pending.contains(&(task, request))
+                    if native != actor.native_pending.contains_key(&(task, request))
                         || actor.timers.contains_key(&(task, request))
                         || !actor.pending.remove(&(task, request))
                     {
@@ -3304,25 +3464,7 @@ fn run_worker(
                     actor.pending.insert(key);
                     actor.request_scopes.insert(key, request.scope);
                     discovered = true;
-                    let native = if request.namespace.as_ref() == "compukters"
-                        && request.name.as_ref() == "network"
-                        && (request.abi_major, request.abi_minor) == (3, 0)
-                    {
-                        let mut net = network.lock().unwrap_or_else(|e| e.into_inner());
-                        net.handles(id).then(|| {
-                            if actor.native_pending.len() >= 4 {
-                                Some(ReplyValue::Failure(
-                                    HostFailureKind::Unavailable,
-                                    "Frame requests pending".into(),
-                                ))
-                            } else {
-                                net.request(id, &request)
-                            }
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(reply) = native {
+                    if let Some(reply) = actor.native_request(id, &request, policy, &network) {
                         if let Some(value) = reply {
                             actor.pending.remove(&key);
                             actor.request_scopes.remove(&key);
@@ -3343,8 +3485,6 @@ fn run_worker(
                                     return;
                                 }
                             }
-                        } else {
-                            actor.native_pending.insert(key);
                         }
                     } else if request.namespace.as_ref() == "compukter"
                         && request.name.as_ref() == "timer"
@@ -3500,7 +3640,7 @@ fn run_worker(
                         actor.inspecting.remove(&key);
                         actor.inspected.remove(&key);
                         actor.pending.remove(&key);
-                        if actor.native_pending.remove(&key) {
+                        if actor.native_pending.remove(&key).is_some() {
                             network
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -3550,6 +3690,28 @@ fn run_worker(
                     },
                 ) {
                     return;
+                }
+            }
+        }
+        if !actor.stopped && !actor.native_pending.is_empty() {
+            match actor.wake_mailboxes(id, &network) {
+                Ok(true) => {
+                    actor.parked = false;
+                    ready(id, actor, &mut queue);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    actor.stopped = true;
+                    if !publish(
+                        &events,
+                        &stopped,
+                        FleetEvent::Error {
+                            machine: id,
+                            message: format!("mailbox completion: {error:?}"),
+                        },
+                    ) {
+                        return;
+                    }
                 }
             }
         }
