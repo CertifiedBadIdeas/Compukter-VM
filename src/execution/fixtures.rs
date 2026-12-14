@@ -9130,7 +9130,7 @@ pub(super) fn jit_large_region_artifact(wide: bool) -> VerifiedArtifact {
 }
 
 #[cfg(all(test, feature = "baseline-jit"))]
-pub(super) fn jit_leaf_loop_artifact(divide: bool) -> VerifiedArtifact {
+pub(super) fn jit_leaf_loop_artifact(divide: bool, split_call: bool) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         let int = primitive(1);
         let module = &mut artifact.modules[0];
@@ -9140,83 +9140,87 @@ pub(super) fn jit_leaf_loop_artifact(divide: bool) -> VerifiedArtifact {
         ];
         module.declared_types = 2;
         module.constants = vec![Constant::I32(13), Constant::I32(31)];
+        let caller_blocks = 2 + u32::from(split_call);
         module.functions = vec![
             function(0, 0, vec![int, int], 0),
-            function(1, 1, vec![int, int, int], 2),
+            function(1, 1, vec![int, int, int], caller_blocks),
         ];
         module.declared_functions = 2;
-        module.functions[0].block_count = 2;
-        install_owned_blocks(
-            artifact,
-            vec![
-                (
-                    FunctionId(0),
-                    vec![
-                        Instruction::Const {
-                            dst: 0,
-                            constant: 0,
-                        },
-                        Instruction::Const {
-                            dst: 1,
-                            constant: 1,
-                        },
-                        Instruction::Jump { target: 1 },
-                    ],
-                ),
-                (
-                    FunctionId(0),
-                    vec![
-                        Instruction::Add {
+        module.functions[0].block_count = caller_blocks;
+        let mut blocks = vec![
+            (
+                FunctionId(0),
+                vec![
+                    Instruction::Const {
+                        dst: 0,
+                        constant: 0,
+                    },
+                    Instruction::Const {
+                        dst: 1,
+                        constant: 1,
+                    },
+                    Instruction::Jump { target: 1 },
+                ],
+            ),
+            (
+                FunctionId(0),
+                vec![
+                    Instruction::Add {
+                        form: 1,
+                        dst: 0,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Instruction::CallDirect {
+                        dst: 0,
+                        function_ref: 1,
+                        args: Box::new([0]),
+                    },
+                    Instruction::Const {
+                        dst: 1,
+                        constant: 1,
+                    },
+                    Instruction::Add {
+                        form: 1,
+                        dst: 0,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Instruction::Jump { target: 1 },
+                ],
+            ),
+            (
+                FunctionId(1),
+                vec![
+                    Instruction::Const {
+                        dst: 1,
+                        constant: 1,
+                    },
+                    if divide {
+                        Instruction::Div {
                             form: 1,
-                            dst: 0,
+                            dst: 2,
                             lhs: 0,
                             rhs: 1,
-                        },
-                        Instruction::CallDirect {
-                            dst: 0,
-                            function_ref: 1,
-                            args: Box::new([0]),
-                        },
-                        Instruction::Const {
-                            dst: 1,
-                            constant: 1,
-                        },
+                        }
+                    } else {
                         Instruction::Add {
                             form: 1,
-                            dst: 0,
+                            dst: 2,
                             lhs: 0,
                             rhs: 1,
-                        },
-                        Instruction::Jump { target: 1 },
-                    ],
-                ),
-                (
-                    FunctionId(1),
-                    vec![
-                        Instruction::Const {
-                            dst: 1,
-                            constant: 1,
-                        },
-                        if divide {
-                            Instruction::Div {
-                                form: 1,
-                                dst: 2,
-                                lhs: 0,
-                                rhs: 1,
-                            }
-                        } else {
-                            Instruction::Add {
-                                form: 1,
-                                dst: 2,
-                                lhs: 0,
-                                rhs: 1,
-                            }
-                        },
-                        Instruction::Return { value: 2 },
-                    ],
-                ),
-            ],
-        );
+                        }
+                    },
+                    Instruction::Return { value: 2 },
+                ],
+            ),
+        ];
+        if split_call {
+            let suffix = blocks[1].1.split_off(1);
+            blocks[1].1.push(Instruction::Jump { target: 2 });
+            blocks.insert(2, (FunctionId(0), suffix));
+        }
+        install_owned_blocks(artifact, blocks);
         artifact.modules[0].blocks[1].flags = 1;
         configure_stack(artifact, 3, 2);
     })

@@ -527,8 +527,12 @@ when this guard is needed.
 
 A region can inline up to twelve call sites and four nested levels.
 Several calls can share a paid outer block, including adjacent calls.
-An outer call follows a supported prefix so a failed guard can resume
-inside that block. Each expansion reserves space for the callee and the
+A direct call can open a successor block. The region checks the retirement
+limit before paying that block and enters the child frame before checking
+its quota. This keeps PC zero available for unpaid entries. Guarded dispatch
+and the initial region entry still require a supported prefix so that
+fallback resumes inside a paid block.
+Each expansion reserves space for the callee and the
 following prefix before committing to the plan. A callee can have up to 16 blocks and a 96-byte frame, with
 at most eight scalar or reference arguments and a numeric, reference or Unit result.
 A reference return copies the managed value using the verified single-component

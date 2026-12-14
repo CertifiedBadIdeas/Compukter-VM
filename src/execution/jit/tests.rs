@@ -640,80 +640,96 @@ fn collision_uses_a_bounded_alternate_without_stealing_an_entry() {
 #[test]
 fn inline_leaf_and_post_call_backedge_preserve_every_cut_and_restore() {
     for divide in [false, true] {
-        let image = ExecutionImage::admit(
-            fixtures::jit_leaf_loop_artifact(divide),
-            fixtures::profile(),
-        )
-        .unwrap();
-        let owner = image
-            .code()
-            .jit
-            .get_or_init(|| Arc::new(JitState::default()));
-        for instruction in [0, 2] {
-            let plan = lower::Plan::region_from(&image, 1, instruction);
-            let native = lower::compile(plan.unwrap(), Reservation::acquire().unwrap()).unwrap();
-            assert!(native.spare_bytes > 8);
-            let key = image.block(1).unwrap().code_start + instruction;
-            owner.slots[owner.claim(key).unwrap()]
-                .native
-                .set(Arc::new(native))
-                .unwrap();
-        }
+        check_leaf_loop(divide, false);
+    }
+}
 
-        for limit in 0..=19 {
-            for budget in image.minimum_slice_cost()..=image.minimum_slice_cost() + 13 {
-                let mut a = Machine::new_untraced(image.clone()).unwrap();
-                let mut b = Machine::new_untraced(image.clone()).unwrap();
-                a.start(&[]).unwrap();
-                b.start(&[]).unwrap();
-                b.jit_enabled = true;
-                for cut in [11, limit, 1, 16, limit, 24] {
-                    let expected = a.run_slice_with_retirement_limit(budget, 8, cut);
-                    let actual = b.run_slice_with_retirement_limit(budget, 8, cut);
-                    assert_eq!(format!("{expected:?}"), format!("{actual:?}"));
-                    assert_eq!(
-                        checkpoint(&a),
-                        checkpoint(&b),
-                        "limit={limit} budget={budget} cut={cut}"
-                    );
-                    let state = checkpoint(&b);
-                    let mut reader =
-                        Reader::new(&state, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
-                    b.restore_checkpoint_state(&mut reader).unwrap();
-                    reader.finish().unwrap();
-                }
+#[test]
+fn direct_call_at_successor_entry_preserves_every_cut_and_restore() {
+    for divide in [false, true] {
+        check_leaf_loop(divide, true);
+    }
+}
+
+fn check_leaf_loop(divide: bool, split_call: bool) {
+    let cycle = 8 + u32::from(split_call);
+    let call_block = if split_call { 2 } else { 1 };
+    let resume = if split_call { 1 } else { 2 };
+    let image = ExecutionImage::admit(
+        fixtures::jit_leaf_loop_artifact(divide, split_call),
+        fixtures::profile(),
+    )
+    .unwrap();
+    let owner = image
+        .code()
+        .jit
+        .get_or_init(|| Arc::new(JitState::default()));
+    if split_call {
+        assert!(lower::Plan::region_from(&image, 2, 0).is_none());
+    }
+    for (block, instruction) in [(1, 0), (call_block, resume)] {
+        let plan = lower::Plan::region_from(&image, block, instruction);
+        let native = lower::compile(plan.unwrap(), Reservation::acquire().unwrap()).unwrap();
+        assert!(native.spare_bytes > 8);
+        let key = image.block(block).unwrap().code_start + instruction;
+        owner.slots[owner.claim(key).unwrap()]
+            .native
+            .set(Arc::new(native))
+            .unwrap();
+    }
+
+    for limit in 0..=19 {
+        for budget in image.minimum_slice_cost()..=image.minimum_slice_cost() + 13 {
+            let mut a = Machine::new_untraced(image.clone()).unwrap();
+            let mut b = Machine::new_untraced(image.clone()).unwrap();
+            a.start(&[]).unwrap();
+            b.start(&[]).unwrap();
+            b.jit_enabled = true;
+            for cut in [cycle + 3, limit, 1, 16, limit, 24] {
+                let expected = a.run_slice_with_retirement_limit(budget, 8, cut);
+                let actual = b.run_slice_with_retirement_limit(budget, 8, cut);
+                assert_eq!(format!("{expected:?}"), format!("{actual:?}"));
+                assert_eq!(
+                    checkpoint(&a),
+                    checkpoint(&b),
+                    "limit={limit} budget={budget} cut={cut}"
+                );
+                let state = checkpoint(&b);
+                let mut reader = Reader::new(&state, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+                b.restore_checkpoint_state(&mut reader).unwrap();
+                reader.finish().unwrap();
             }
         }
-        // With a full quota the first call establishes stack depth. The
-        // next complete loop must run in a single native invocation.
-        let mut machine = Machine::new_untraced(image.clone()).unwrap();
-        machine.jit_enabled = true;
-        machine.start(&[]).unwrap();
-        let quota = image.minimum_slice_cost() * 4;
-        machine
-            .run_slice_with_retirement_limit(quota, 8, 11)
-            .unwrap();
-        let before = statistics(image.code());
-        machine
-            .run_slice_with_retirement_limit(quota, 8, 8)
-            .unwrap();
-        let after = statistics(image.code());
-        assert_eq!(after.hits - before.hits, 1);
-        assert_eq!(after.attempts - before.attempts, 8);
-
-        // A cut just after the return lands at PC 2. Run its three
-        // remaining ops, then one *full* block including the call.
-        machine
-            .run_slice_with_retirement_limit(quota, 8, 5)
-            .unwrap();
-        let before = statistics(image.code());
-        machine
-            .run_slice_with_retirement_limit(quota, 8, 11)
-            .unwrap();
-        let after = statistics(image.code());
-        assert_eq!(after.hits - before.hits, 1);
-        assert_eq!(after.attempts - before.attempts, 11);
     }
+    // With a full quota the first call establishes stack depth. The
+    // next complete loop must run in a single native invocation.
+    let mut machine = Machine::new_untraced(image.clone()).unwrap();
+    machine.jit_enabled = true;
+    machine.start(&[]).unwrap();
+    let quota = image.minimum_slice_cost() * 4;
+    machine
+        .run_slice_with_retirement_limit(quota, 8, cycle + 3)
+        .unwrap();
+    let before = statistics(image.code());
+    machine
+        .run_slice_with_retirement_limit(quota, 8, cycle)
+        .unwrap();
+    let after = statistics(image.code());
+    assert_eq!(after.hits - before.hits, 1);
+    assert_eq!(after.attempts - before.attempts, u64::from(cycle));
+
+    // A cut just after the return lands at the resume PC. Run its three
+    // remaining ops, then one full cycle including the call.
+    machine
+        .run_slice_with_retirement_limit(quota, 8, cycle - 3)
+        .unwrap();
+    let before = statistics(image.code());
+    machine
+        .run_slice_with_retirement_limit(quota, 8, cycle + 3)
+        .unwrap();
+    let after = statistics(image.code());
+    assert_eq!(after.hits - before.hits, 1);
+    assert_eq!(after.attempts - before.attempts, u64::from(cycle + 3));
 }
 
 #[test]

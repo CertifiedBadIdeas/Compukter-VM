@@ -7,7 +7,7 @@
 mod batch;
 mod shortcut;
 use super::*;
-use crate::execution::image::ExecutionImage;
+use crate::execution::image::{ExecutionImage, ResolvedInstruction};
 use cranelift_codegen::ir::Block;
 use inline::SideExits;
 
@@ -131,7 +131,7 @@ impl Plan {
             if block.function != function {
                 continue;
             }
-            let Some(mut prefix) = Self::prefix(
+            let mut prefix = match Self::prefix(
                 image.code(),
                 block.code_start + first_instruction,
                 block
@@ -139,8 +139,22 @@ impl Plan {
                     .checked_sub(first_instruction)?
                     .min(MAX_OPS - result.ops.len())
                     .min(inline::MAX_EXPANDED_OPS - limits.ops),
-            ) else {
-                continue;
+            ) {
+                Some(prefix) => prefix,
+                // Only successors have an unpaid header. A guarded dispatch
+                // could still miss at PC zero after the block was charged.
+                None if !result.region.is_empty()
+                    && matches!(
+                        image.instruction(id, 0),
+                        Some(ResolvedInstruction::PreparedCall {
+                            resume_block: usize::MAX,
+                            ..
+                        })
+                    ) =>
+                {
+                    Self::default()
+                }
+                None => continue,
             };
             if limits.copies + prefix.copies.len() > MAX_OPS {
                 continue;
@@ -162,6 +176,11 @@ impl Plan {
                 result.calls.push(call);
             }
 
+            if prefix.ops.is_empty() {
+                // extend_call commits its expansion only on success.
+                limits.blocks -= 1;
+                continue;
+            }
             for op in &mut prefix.ops {
                 if op.opcode == COPIES {
                     op.dst += result.copies.len() as u32;
@@ -820,9 +839,11 @@ fn emit_graph(
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, exit.counts[0], limit);
         exit.check(b, stopped, 5);
-        // Deopt before paying a short callee block. The ordinary executor
-        // will enter it once and can stop at any instruction within it.
-        if site != 0 && block_budget {
+        // PC zero denotes an unpaid block. Check short callees and call-first
+        // successors before payment so fallback can safely re-enter them.
+        let call_first =
+            region.first_instruction == 0 && plan.calls.iter().any(|call| call.pc == region.start);
+        if (site != 0 || call_first) && block_budget {
             let left = b.ins().isub(safe_limit, exit.counts[0]);
             let short = b.ins().icmp_imm_s(
                 IntCC::UnsignedLessThan,
@@ -850,7 +871,7 @@ fn emit_graph(
         b.switch_to_block(body);
         exit.counts = std::array::from_fn(|i| b.block_params(body)[i]);
         exit.instruction = region.first_instruction;
-        if block_budget && site == 0 {
+        if block_budget && site == 0 && !call_first {
             // attempts never exceeds either bound: entry starts at zero and
             // each preceding block proved its complete segment fits.
             let left = b.ins().isub(safe_limit, exit.counts[0]);

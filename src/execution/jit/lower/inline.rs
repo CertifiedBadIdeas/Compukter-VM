@@ -67,8 +67,8 @@ pub(super) struct Expansion {
 }
 
 impl Plan {
-    /// Extend a nonempty prefix so fallback before the call always has a
-    /// nonzero PC in an already paid block. Planning is transactional.
+    /// Extend a supported prefix or start an unpaid successor with a direct
+    /// call. Commit expansion costs only once the suffix is supported.
     pub(super) fn extend_call(
         &mut self,
         image: &ExecutionImage,
@@ -441,9 +441,11 @@ impl Call {
         })
     }
 
-    // Retain the single aggregate guard for pure scalar leaves.
+    // A failed aggregate guard resumes at the call instruction. At PC zero
+    // enter the real child frame instead, preserving the paid caller block.
     pub fn fast(&self) -> bool {
-        self.body.region.len() == 1
+        self.frame.caller_instruction > 1
+            && self.body.region.len() == 1
             && self.body.calls.is_empty()
             && self.body.ops.iter().all(|op| pure_scalar(op.opcode))
     }
