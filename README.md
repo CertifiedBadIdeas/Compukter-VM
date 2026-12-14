@@ -427,7 +427,11 @@ and a signed constant upper bound. Wrapping Int multiplication by selected
 constants next to powers of two can use shifts and additions or subtractions.
 
 On little-endian x86-64 and AArch64, a separate guarded path handles
-sequential IntArray reductions. It reuses the ordinary load site's validated
+sequential IntArray reductions. A loop can compare the next index with
+the array length or with a stable signed Int bound. Every group must fit
+both the physical array and the logical bound. Short tails and out-of-bounds
+accesses follow the scalar path at the original instruction.
+The JIT reuses the ordinary load site's validated
 span and checks the receiver and all eight indices before reading data.
 A miss or partial window takes the original path. Addition, subtraction and
 bitwise reductions can use 128-bit vectors. Recurrences with multiplication

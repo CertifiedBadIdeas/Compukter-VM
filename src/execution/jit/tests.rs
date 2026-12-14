@@ -983,6 +983,17 @@ fn batched_loops_restore_at_every_retirement_and_credit_cut() {
 }
 
 #[test]
+fn invariant_reduction_limits_preserve_short_tails_and_oversize_faults() {
+    for limit in [i32::MIN, 0, 7, 9, 16, 17, 19, 20, i32::MAX] {
+        let artifact = fixtures::jit_bounded_reduction_artifact(true, limit == 16, Some(limit));
+        check_batched_restoration(
+            ExecutionImage::admit(artifact, fixtures::profile()).unwrap(),
+            2..4,
+        );
+    }
+}
+
+#[test]
 fn checked_index_resumes_inside_nested_calls_and_across_cached_reads() {
     for diamond in [false, true] {
         check_batched_restoration(
@@ -1026,7 +1037,7 @@ fn check_batched_restoration(image: ExecutionImage, entries: std::ops::Range<usi
             let mut reference = fresh(false);
             let mut candidate = fresh(true);
             let mut finished = false;
-            for (step, (limit, credit)) in [(limit, credit), (3, 4096), (4096, 4096)]
+            for (step, (limit, credit)) in [(limit, credit), (3, 4096), (4096, 4096), (4096, 4096)]
                 .into_iter()
                 .enumerate()
             {
@@ -1050,7 +1061,7 @@ fn check_batched_restoration(image: ExecutionImage, entries: std::ops::Range<usi
                 candidate.restore_checkpoint_state(&mut reader).unwrap();
                 reader.finish().unwrap();
             }
-            assert!(finished);
+            assert!(finished, "cut {cut}, limit {limit}, credit {credit}");
         }
     }
     assert!(statistics(image.code()).hits > 0);

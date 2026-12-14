@@ -1898,6 +1898,76 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn invariant_limit_checks_logical_and_physical_windows_separately() {
+        use crate::execution::heap::AllocationRequest;
+        let image = ExecutionImage::admit(
+            fixtures::jit_bounded_reduction_artifact(true, false, Some(17)),
+            fixtures::profile(),
+        )
+        .unwrap();
+        let mut heap = Heap::new(&image.storage_plan()).unwrap();
+        let reservation = heap
+            .reserve(AllocationRequest {
+                block_bytes: 128,
+                type_id: 1,
+            })
+            .unwrap()
+            .unwrap();
+        let array = heap.commit(reservation).unwrap();
+        heap.write_payload(array, 0, &19_i32.to_le_bytes()).unwrap();
+        for i in 0..19 {
+            heap.write_payload(array, 8 + 4 * i, &1_i32.to_le_bytes())
+                .unwrap();
+        }
+        let mut plan = Plan::region(&image, 3).unwrap();
+        let body = &plan.region[0];
+        let test = plan.region.iter().find(|r| r.id == 2).unwrap();
+        let index = plan.ops[test.start].lhs;
+        let limit = plan.ops[test.start + 1].lhs;
+        let receiver = plan.ops[body.start + 1].lhs;
+        let acc = plan.ops[body.start + 2].lhs;
+        // A limit derived from the running accumulator cannot guard a group.
+        let bound_copy = test.start + 1;
+        plan.ops[bound_copy].lhs = acc;
+        assert!(batch::Cycle::find(&plan, body).is_none());
+        plan.ops[bound_copy].lhs = limit;
+        let compiled = compile(plan, Reservation::acquire().unwrap()).unwrap();
+        for n in [i32::MIN, 1, 8, 9, 10, 16, 17, 19, 20, i32::MAX] {
+            let mut arena = backed_arena(128);
+            let mut frame = arena
+                .prepared_frame(FrameReservation {
+                    base: 0,
+                    byte_len: 128,
+                })
+                .unwrap();
+            frame.jit_bytes().fill(0);
+            frame
+                .write(receiver, array.to_bits().to_le_bytes())
+                .unwrap();
+            frame.write(limit, n.to_le_bytes()).unwrap();
+            let result = compiled.execute_region(
+                &mut frame,
+                HeapAccess {
+                    image: &image,
+                    heap: &mut heap,
+                },
+                RunState::new(4096, 4096, 4096, 0, 0),
+            );
+            // Enter the body directly. One paid lap executes even for a negative limit.
+            let count = n.clamp(1, 19);
+            assert_eq!(result.run.failure.is_some(), n > 19);
+            assert_eq!(result.run.state.batched, ((count - 1) / 8 * 8) as u64);
+            for (slot, expected) in [(index, count), (acc, count), (limit, n)] {
+                assert_eq!(frame.read::<4>(slot).unwrap(), expected.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn fallible_arithmetic_stays_on_precise_path() {
         let image = ExecutionImage::admit(
             fixtures::jit_connected_loop_artifact(true),

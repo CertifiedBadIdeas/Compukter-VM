@@ -11,6 +11,7 @@ pub(super) struct Fold {
     pub(super) pc: usize,
     index: u32,
     acc: u32,
+    limit: Option<u32>,
     pub(super) receiver: u32,
     writes: Vec<(u32, Output)>,
     opcode: u32,
@@ -23,7 +24,7 @@ enum Output {
     Acc,
     Next,
     Index,
-    Length,
+    Bound,
     Condition,
     Element,
     Constant(u32),
@@ -67,13 +68,16 @@ impl Fold {
         let Input(receiver) = f.nodes[array] else {
             return None;
         };
-        if length != Some(bound)
-            || !matches!(f.nodes[bound],Read(ARRAY_LENGTH,a,_) if a==array)
-            || f.nodes[subscript] != Input(index)
-            || f.slots[&receiver] != array
-        {
+        if f.nodes[subscript] != Input(index) || f.slots[&receiver] != array {
             return None;
         }
+        // A logical limit may be smaller than the backing array. Accept only
+        // a loop-invariant input or this array's length, never another load.
+        let limit = match (length, f.nodes[bound]) {
+            (Some(id), Read(ARRAY_LENGTH, owner, _)) if id == bound && owner == array => None,
+            (None, Input(slot)) if f.slots.get(&slot) == Some(&bound) => Some(slot),
+            _ => return None,
+        };
         let (acc, sum, opcode, factor) = f.slots.iter().find_map(|(dst, &id)| {
             let Binary(code, a, b) = f.nodes[id] else {
                 return None;
@@ -107,7 +111,7 @@ impl Fold {
             } else if id == f.slots[&branch.dst] {
                 Output::Condition
             } else if id == bound {
-                Output::Length
+                Output::Bound
             } else if id == element {
                 Output::Element
             } else {
@@ -124,6 +128,7 @@ impl Fold {
             pc,
             index,
             acc,
+            limit,
             receiver,
             writes,
             opcode,
@@ -154,6 +159,19 @@ impl Fold {
         let base = emitter.base;
         let index = load(b, base, types::I32, self.index);
         let (addr, next, length) = span.window(b, index, BATCH, slow);
+        // The physical span guard above proves 0 <= next <= i32::MAX.
+        // Check the signed loop limit before reading any element or storing
+        // any result. An oversized limit still traps at the exact scalar PC.
+        let bound = if let Some(slot) = self.limit {
+            let bound = load(b, base, types::I32, slot);
+            let fits = b.ins().icmp(IntCC::SignedLessThanOrEqual, next, bound);
+            let hit = b.create_block();
+            b.ins().brif(fits, hit, &[], slow, &[]);
+            b.switch_to_block(hit);
+            bound
+        } else {
+            length
+        };
         let acc = load(b, base, types::I32, self.acc);
         let value = if let Some(factor) = self.factor {
             // Multiplication between loads makes the order observable.
@@ -186,13 +204,13 @@ impl Fold {
                 self.merge(b, acc, sum)
             }
         };
-        let repeat = b.ins().icmp(IntCC::SignedLessThan, next, length);
+        let repeat = b.ins().icmp(IntCC::SignedLessThan, next, bound);
         let flag = b.ins().uextend(types::I32, repeat);
         for &(dst, ref out) in &self.writes {
             let bits = match out {
                 Output::Acc => value,
                 Output::Next => next,
-                Output::Length => length,
+                Output::Bound => bound,
                 Output::Condition => flag,
                 Output::Constant(k) => b.ins().iconst(types::I32, i64::from(*k)),
                 Output::Index => b.ins().iadd_imm_s(next, -1),

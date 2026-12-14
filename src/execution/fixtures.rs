@@ -9224,6 +9224,15 @@ pub(super) fn jit_leaf_loop_artifact(divide: bool) -> VerifiedArtifact {
 
 #[cfg(feature = "baseline-jit")]
 pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> VerifiedArtifact {
+    jit_bounded_reduction_artifact(array, weighted, None)
+}
+
+#[cfg(all(test, feature = "baseline-jit"))]
+pub(super) fn jit_bounded_reduction_artifact(
+    array: bool,
+    weighted: bool,
+    limit: Option<i32>,
+) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         use Instruction::*;
         let int = primitive(1);
@@ -9243,14 +9252,20 @@ pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> Ver
             },
         ];
         m.declared_types = 2;
-        m.constants = [0, 1, 8, 16, 19, 31, i32::MAX]
-            .into_iter()
-            .map(Constant::I32)
-            .collect();
+        let constants = [0, 1, 8, 16, 19, 31, i32::MAX, limit.unwrap_or(19)];
+        m.constants = constants.into_iter().map(Constant::I32).collect();
+        m.constants.sort_by_key(crate::test_encode::encode_constant);
+        m.constants.dedup();
+        let indices = constants.map(|n| {
+            m.constants
+                .iter()
+                .position(|c| *c == Constant::I32(n))
+                .unwrap() as u32
+        });
         m.functions = vec![function(
             0,
             0,
-            vec![reference, int, int, int, int, primitive(5)],
+            vec![reference, int, int, int, int, primitive(5), int],
             0,
         )];
         m.declared_functions = 1;
@@ -9262,10 +9277,10 @@ pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> Ver
             },
             Const {
                 dst: 2,
-                constant: 6,
+                constant: indices[6],
             },
         ];
-        for constant in 0..4 {
+        for &constant in &indices[..4] {
             init.extend([
                 Const { dst: 1, constant },
                 ArrayStore {
@@ -9278,18 +9293,29 @@ pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> Ver
         init.extend([
             Const {
                 dst: 1,
-                constant: 0,
+                constant: indices[0],
             },
             Jump { target: 2 },
         ]);
+        if limit.is_some() {
+            init.insert(
+                1,
+                Const {
+                    dst: 6,
+                    constant: indices[7],
+                },
+            );
+        }
         let test = vec![
             Move { dst: 3, src: 1 },
-            if array {
+            if limit.is_some() {
+                Move { dst: 4, src: 6 }
+            } else if array {
                 ArrayLength { dst: 4, array: 0 }
             } else {
                 Const {
                     dst: 4,
-                    constant: 4,
+                    constant: indices[4],
                 }
             },
             Less {
@@ -9308,7 +9334,7 @@ pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> Ver
             vec![
                 Const {
                     dst: 3,
-                    constant: 5,
+                    constant: indices[5],
                 },
                 Mul {
                     form: 1,
@@ -9349,7 +9375,7 @@ pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> Ver
             vec![
                 Const {
                     dst: 3,
-                    constant: 5,
+                    constant: indices[5],
                 },
                 Mul {
                     form: 1,
@@ -9368,7 +9394,7 @@ pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> Ver
         body.extend([
             Const {
                 dst: 3,
-                constant: 1,
+                constant: indices[1],
             },
             Add {
                 form: 1,
@@ -9385,7 +9411,7 @@ pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> Ver
                 vec![
                     Const {
                         dst: 1,
-                        constant: 4,
+                        constant: indices[4],
                     },
                     Jump { target: 1 },
                 ],
@@ -9396,7 +9422,7 @@ pub(super) fn jit_integer_reduction_artifact(array: bool, weighted: bool) -> Ver
             ],
         );
         artifact.modules[0].blocks[2].flags = 1;
-        configure_stack(artifact, 6, 1);
+        configure_stack(artifact, 7, 1);
     })
 }
 
