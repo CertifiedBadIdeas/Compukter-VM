@@ -8,6 +8,24 @@
 use super::*;
 use std::collections::BTreeMap;
 
+// The two outgoing predicates of a branch partition its input. Matching
+// SSA indices proves both the condition and the enclosing path agree.
+fn partition(f: &Flow, a: Id, b: Id) -> Option<Id> {
+    let (Expr::Select(x, l, r), Expr::Select(y, s, t)) = (f.nodes[a], f.nodes[b]) else {
+        return None;
+    };
+    if x != y || l != t || r != s {
+        return None;
+    }
+    if f.range(l).constant() == Some(0) {
+        Some(r)
+    } else if f.range(r).constant() == Some(0) {
+        Some(l)
+    } else {
+        None
+    }
+}
+
 struct Edge {
     taken: Id,
     slots: BTreeMap<u32, Id>,
@@ -23,8 +41,10 @@ impl Edge {
             *id = f.select(taken, other, *id);
             true
         });
-        let one = f.constant(1);
-        self.taken = f.select(taken, one, self.taken);
+        self.taken = partition(f, self.taken, taken).unwrap_or_else(|| {
+            let one = f.constant(1);
+            f.select(taken, one, self.taken)
+        });
     }
 }
 
@@ -55,6 +75,32 @@ fn order<'a>(
 }
 
 impl Arm {
+    pub(super) fn account_path(&mut self, mut path: Id, cost: Cost) {
+        // Equal charges on complementary paths are paid once on their
+        // parent. This also removes the predicate at an unconditional join.
+        while self.flow.range(path).constant() != Some(1) {
+            let pair = self
+                .conditional
+                .iter()
+                .enumerate()
+                .find_map(|(i, (other, charge))| {
+                    if charge != &cost {
+                        return None;
+                    }
+                    partition(&self.flow, path, *other).map(|parent| (i, parent))
+                });
+            let Some((i, parent)) = pair else {
+                self.conditional.push((path, cost));
+                return;
+            };
+            self.conditional.swap_remove(i);
+            self.cost.attempts -= cost.attempts;
+            self.cost.fixed -= cost.fixed;
+            self.cost.blocks -= cost.blocks;
+            path = parent;
+        }
+    }
+
     pub(super) fn graph(
         &mut self,
         call: &inline::Call,
@@ -116,5 +162,52 @@ impl Arm {
             }
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_charges_fold_across_nested_partitions_only() {
+        let mut arm = Arm {
+            fork: None,
+            flow: Flow::default(),
+            cost: Cost::default(),
+            conditional: Vec::new(),
+            guards: Vec::new(),
+            result: None,
+        };
+        let f = &mut arm.flow;
+        let x = f.operand(0).unwrap();
+        let y = f.operand(4).unwrap();
+        let one = f.constant(1);
+        let zero = f.constant(0);
+        let a = f.select(x, one, zero);
+        let b = f.select(x, zero, one);
+        let c = f.select(y, b, zero);
+        let d = f.select(y, zero, b);
+        assert_eq!(partition(f, a, d), None);
+        let pay = |arm: &mut Arm, path, fixed| {
+            arm.cost.fixed += fixed;
+            arm.cost.blocks += 1;
+            arm.account_path(
+                path,
+                Cost {
+                    fixed,
+                    blocks: 1,
+                    attempts: 0,
+                },
+            );
+        };
+        for path in [a, c, d] {
+            pay(&mut arm, path, 4);
+        }
+        assert!(arm.conditional.is_empty());
+        assert_eq!((arm.cost.fixed, arm.cost.blocks), (4, 1));
+        pay(&mut arm, a, 1);
+        pay(&mut arm, b, 2);
+        assert_eq!(arm.conditional.len(), 2);
     }
 }

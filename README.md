@@ -601,7 +601,8 @@ Calls over supported 32-bit values can share a single SSA expression
 graph across an acyclic control flow graph. Only pure, non-trapping
 operations qualify. Branch predicates select values at joins and early
 returns. Every incoming path must supply each value read after a join.
-The guard reserves enough budget for all blocks. The published counts
+Equal costs on complementary branches count once in the budget guard.
+The guard covers the upper bound on work. The published counts
 include only the selected path, even for nested calls returning Unit.
 Loops, omitted edges and unsupported operations use normal inline execution.
 Nested receiver checks must trace back to caller inputs.

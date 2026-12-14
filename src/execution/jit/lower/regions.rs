@@ -13,7 +13,7 @@ use crate::execution::image::{ExecutionImage, ResolvedInstruction};
 use cranelift_codegen::ir::Block;
 use inline::SideExits;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Cost {
     attempts: i64,
     fixed: i64,

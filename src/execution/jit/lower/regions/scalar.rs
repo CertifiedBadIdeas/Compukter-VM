@@ -124,7 +124,7 @@ impl Arm {
             if self.flow.range(path).constant() != Some(1) {
                 let mut cost = Cost::default();
                 cost.add(block);
-                self.conditional.push((path, cost));
+                self.account_path(path, cost);
             }
         }
         for pc in block.start..block.end - 1 {
@@ -227,7 +227,7 @@ impl Arm {
             };
             values.push(value);
         }
-        // The guard admitted the sum of all blocks. Only the executed
+        // The guard admitted an upper bound on the cost. Only the executed
         // path may be visible to the caller, including for a Unit return.
         for (predicate, cost) in &self.conditional {
             for (counter, delta) in
