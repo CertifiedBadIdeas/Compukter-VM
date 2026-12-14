@@ -205,6 +205,21 @@ impl Flow {
     }
 }
 
+pub(super) fn emit_binary(b: &mut FunctionBuilder<'_>, code: u32, a: Value, c: Value) -> Value {
+    match code {
+        1 => b.ins().iadd(a, c),
+        5 => b.ins().isub(a, c),
+        9 => b.ins().imul(a, c),
+        121 => b.ins().band(a, c),
+        125 => b.ins().bor(a, c),
+        129 => b.ins().bxor(a, c),
+        _ => {
+            let flag = b.ins().icmp(integer_condition(code), a, c);
+            b.ins().uextend(types::I32, flag)
+        }
+    }
+}
+
 fn binary(code: u32) -> bool {
     matches!(
         code,

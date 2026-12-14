@@ -554,18 +554,27 @@ Admission selects a guarded target for eligible virtual and interface calls.
 It tries the declared receiver class, then a sole concrete receiver in the
 dispatch table. The interpreter checks the actual class before reusing the
 argument transfers. A mismatch uses the original registers and dynamic
-lookup, including overrides. Native code checks the live managed receiver
-before charging the call or writing its frame. On a miss it resumes at the
-original call inside the paid block. Calls at PC zero retain normal dispatch
-when this guard is needed.
+lookup, including overrides.
 
-A region can inline up to twelve call sites and four nested levels.
+The JIT keeps 64 receiver samples per shared image, each containing a
+code offset and a runtime type ID. Interpreted dispatch can supply a
+monomorphic candidate even when the declared class has overrides or an
+interface has multiple implementations. A type change invalidates that
+sample for future compilation. Colliding sites get no sample. Hints contain
+no object handles, never enter checkpoints and cannot authorize a call.
+The compiler resolves the target and argument layout from the image.
+Native code checks the live managed receiver
+before charging the call or writing its frame. Inside a paid block a miss
+resumes at the call instruction. If a dispatch opens a successor or an
+inlined child block, the guard runs before block payment. A miss there
+resumes at PC zero with all active frames intact. The initial native
+entry still needs a supported prefix before the first call.
+
+A region can inline up to twelve call sites. The first four levels allow
+control flow. Levels five through eight require single-block callees.
 Several calls can share a paid outer block, including adjacent calls.
-A direct call can open a successor block. The region checks the retirement
-limit before paying that block and enters the child frame before checking
-its quota. This keeps PC zero available for unpaid entries. Guarded dispatch
-and the initial region entry still require a supported prefix so that
-fallback resumes inside a paid block.
+For call-first successors, the region checks the retirement limit before
+paying the block and enters the child frame before checking its quota.
 Each expansion reserves space for the callee and the
 following prefix before committing to the plan. A callee can have up to 16 blocks and a 96-byte frame, with
 at most eight scalar or reference arguments and a numeric, reference or Unit result.
@@ -580,10 +589,15 @@ stack, before its first charge or effect. Local exception handlers and
 callee initialization keep the ordinary call path.
 
 Inline execution requires already observed stack depth, available frame
-records and backed free storage disjoint from the caller. The generated
-code writes the same frame and free-list bytes as ordinary push and pop.
-Straight-line non-trapping scalar leaves can use a single guard before the
-call. Other callees check block entry and recheck the caller's remaining
+records and backed free storage disjoint from the caller. A chain of
+straight-line calls over supported 32-bit values can share a single SSA
+expression graph. Nested receiver checks must trace back to caller inputs.
+All required type checks and aggregate cost checks precede the only
+observable write, the outer result. A miss or short quota resumes at the
+original call. For a call-first successor the aggregate guard also covers
+block entry so a failed guard leaves the successor unpaid. No intermediate frame needs to be
+written on success. A non-trapping scalar leaf can also use an aggregate
+budget check. Other callees check block entry and recheck the caller's remaining
 budget on return. A short callee block exits before payment. Each native
 exit identifies the active call chain using immutable module metadata.
 The executor publishes those frames and the exact PC before handling a

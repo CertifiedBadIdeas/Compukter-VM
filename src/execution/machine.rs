@@ -1828,6 +1828,17 @@ impl Machine {
                                         Ok(actual) => actual,
                                         Err(fault) => return Ok(self.fault(fault)),
                                     };
+                                    #[cfg(feature = "baseline-jit")]
+                                    if self.jit_enabled {
+                                        if let Some(owner) = self.image.code().jit.get() {
+                                            if let Some(ty) = self.image.type_id(actual) {
+                                                owner.observe_receiver(
+                                                    code_start + instruction_index,
+                                                    ty,
+                                                );
+                                            }
+                                        }
+                                    }
                                     let (target, arguments) = match instruction {
                                         ResolvedInstruction::PreparedDispatch {
                                             expected,

@@ -11,7 +11,9 @@ use crate::execution::{
     machine::Frame,
 };
 
-const MAX_DEPTH: usize = 4;
+const MAX_GRAPH_DEPTH: usize = 4;
+// Permit deeper straight-line wrappers under the same global expansion limits.
+const MAX_DEPTH: usize = 8;
 const MAX_CALLS: usize = 12;
 const MAX_FRAME: u32 = 96;
 const MAX_BODY: usize = 64;
@@ -95,6 +97,8 @@ impl Plan {
                 Some(
                     ResolvedInstruction::PreparedCall { .. }
                         | ResolvedInstruction::PreparedDispatch { .. }
+                        | ResolvedInstruction::CallVirtual { .. }
+                        | ResolvedInstruction::CallInterface { .. }
                 )
             ) {
             Self::default()
@@ -170,6 +174,40 @@ impl Plan {
     }
 }
 
+fn dispatch_transfers(
+    caller: &crate::execution::image::ResolvedFunction,
+    callee: &crate::execution::image::ResolvedFunction,
+    args: &[u16],
+) -> Option<Vec<ArgumentTransfer>> {
+    if callee.parameter_count != args.len() {
+        return None;
+    }
+    let mut transfers = Vec::with_capacity(args.len());
+    for (i, &src) in args.iter().enumerate() {
+        let src = src as usize;
+        let kind = caller.registers.get(src)?.kind;
+        if !(1..=7).contains(&kind) || callee.registers.get(i)?.kind != kind {
+            return None;
+        }
+        let [from] = caller.frame_layout.values.get(src)?.components.as_ref() else {
+            return None;
+        };
+        let [to] = callee.frame_layout.values.get(i)?.components.as_ref() else {
+            return None;
+        };
+        if from.atom != to.atom {
+            return None;
+        }
+        transfers.push(ArgumentTransfer {
+            src: from.offset,
+            dst: to.offset,
+            kind,
+            width: from.atom.byte_size() as u8,
+        });
+    }
+    Some(transfers)
+}
+
 impl Call {
     fn read(
         image: &ExecutionImage,
@@ -182,47 +220,73 @@ impl Call {
         if depth >= MAX_DEPTH || limits.calls >= MAX_CALLS {
             return None;
         }
-        let (dst, target, transfers_start, transfers_count, receiver_type) =
-            match *image.instruction(id, instruction)? {
-                ResolvedInstruction::PreparedCall {
-                    dst,
-                    target,
-                    transfers_start,
-                    transfers_count,
-                    resume_block: usize::MAX,
-                } => (dst, target, transfers_start, transfers_count, None),
-                // A miss must resume inside the paid block. PC zero would
-                // charge the same block again when the interpreter resumes.
-                ResolvedInstruction::PreparedDispatch {
-                    dst,
-                    target,
-                    transfers_start,
-                    transfers_count,
-                    expected,
-                    ..
-                } if instruction != 0 => (
-                    dst,
-                    target,
-                    transfers_start,
-                    transfers_count,
-                    Some(image.type_id(expected)?),
-                ),
-                _ => return None,
-            };
-        let caller = image.function(image.block(id)?.function)?;
+        let block = image.block(id)?;
+        let caller = image.function(block.function)?;
+        let op = image.instruction(id, instruction)?;
+        let (dst, target, args, receiver_type) = match *op {
+            ResolvedInstruction::PreparedCall {
+                dst,
+                target,
+                transfers_start,
+                transfers_count,
+                resume_block: usize::MAX,
+            } if transfers_count <= 8 => (
+                dst,
+                target,
+                image
+                    .code()
+                    .transfers(transfers_start, transfers_count)?
+                    .to_vec(),
+                None,
+            ),
+            ResolvedInstruction::PreparedDispatch {
+                dst,
+                declaration,
+                ref args,
+                ..
+            }
+            | ResolvedInstruction::CallVirtual {
+                dst,
+                declaration,
+                ref args,
+            }
+            | ResolvedInstruction::CallInterface {
+                dst,
+                declaration,
+                ref args,
+            } if args.len() <= 8 => {
+                let hint = image
+                    .code()
+                    .jit
+                    .get()
+                    .and_then(|owner| owner.receiver_hint(block.code_start + instruction));
+                let ty = match (hint, op) {
+                    (Some(actual), _) => actual,
+                    (None, ResolvedInstruction::PreparedDispatch { expected, .. }) => {
+                        image.type_id(*expected)?
+                    }
+                    _ => return None,
+                };
+                // A hint only selects a candidate. Resolve the actual method
+                // again and derive transfers from its own frame layout.
+                let target = image.dispatch_target(image.type_key(ty as usize)?, declaration)?;
+                let transfers = dispatch_transfers(caller, image.function(target)?, args)?;
+                (dst, target, transfers, Some(ty))
+            }
+            _ => return None,
+        };
         let callee = image.function(target)?;
-        if callee.static_owner.is_some()
+        if (depth >= MAX_GRAPH_DEPTH && callee.block_count != 1)
+            || callee.static_owner.is_some()
             || !callee.handlers.is_empty()
             || callee.block_count > Visited::BITS as usize
             || !matches!(callee.result.kind, 0..=4 | 7)
-            || transfers_count > 8
             || !(1..=MAX_FRAME).contains(&callee.frame_layout.byte_len)
             || (dst == u16::MAX) != (callee.result.kind == 0)
         {
             return None;
         }
         limits.calls += 1;
-        let args = image.code().transfers(transfers_start, transfers_count)?;
         let fits = |offset: u32, width: u32, limit: u32| {
             offset
                 .checked_add(width)
@@ -289,6 +353,8 @@ impl Call {
                                     resume_block: usize::MAX,
                                     ..
                                 } | ResolvedInstruction::PreparedDispatch { .. }
+                                    | ResolvedInstruction::CallVirtual { .. }
+                                    | ResolvedInstruction::CallInterface { .. }
                                     | ResolvedInstruction::PreparedReturn { .. }
                                     | ResolvedInstruction::Return { value: u16::MAX }
                             )
@@ -317,6 +383,8 @@ impl Call {
                     match *image.instruction(block_id, pc)? {
                         ResolvedInstruction::PreparedCall { .. }
                         | ResolvedInstruction::PreparedDispatch { .. }
+                        | ResolvedInstruction::CallVirtual { .. }
+                        | ResolvedInstruction::CallInterface { .. }
                             if !last =>
                         {
                             let prior = exits.len();
@@ -434,7 +502,7 @@ impl Call {
         Some(Self {
             pc: 0,
             frame,
-            args: args.to_vec(),
+            args,
             receiver_type,
             body,
             returns,

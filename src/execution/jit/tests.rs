@@ -1166,3 +1166,115 @@ fn two_calls_in_one_block_restore_writes_and_exit_before_allocation() {
     .unwrap();
     check_batched_restoration(image, 2..3);
 }
+
+#[test]
+fn nested_dispatch_at_entry_preserves_paid_callers_and_override_fallback() {
+    use fixtures::DispatchProbe::*;
+    for probe in [Interface, Virtual, Override] {
+        for (wrappers, split) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (4, true),
+            (1, false),
+            (4, false),
+        ] {
+            let image = ExecutionImage::admit(
+                fixtures::dispatch_chain(probe, wrappers, split),
+                fixtures::profile(),
+            )
+            .unwrap();
+            let owner = image
+                .code()
+                .jit
+                .get_or_init(|| Arc::new(JitState::default()));
+            for slot in &owner.slots {
+                slot.progress.store(FINISHED, Ordering::Relaxed);
+            }
+            // Keep the short override case cold to force a miss. For the deep
+            // case learn the real subclass before building the native region.
+            let trained = wrappers == 4 && probe == Override;
+            if trained {
+                let mut warm = Machine::new_untraced(image.clone()).unwrap();
+                warm.jit_enabled = true;
+                warm.start(&[]).unwrap();
+                assert!(matches!(
+                    warm.run_slice_with_retirement_limit(1024, 8, 128).unwrap(),
+                    Outcome::Halted(_)
+                ));
+                let pc = image.block(6 + usize::from(split)).unwrap().code_start;
+                assert_eq!(owner.receiver_hint(pc), Some(6));
+            }
+            let plan = lower::Plan::region_from(&image, 2, 1).expect("inline nested dispatch");
+            let compiled = lower::compile(plan, Reservation::acquire().unwrap()).unwrap();
+            assert_eq!(compiled.depth, wrappers as usize + 1);
+            let key = image.block(2).unwrap().code_start + 1;
+            owner.slots[owner.claim(key).unwrap()]
+                .native
+                .set(Arc::new(compiled))
+                .unwrap();
+            for limit in 0..=32 {
+                for budget in [
+                    image.minimum_slice_cost(),
+                    image.minimum_slice_cost() + 4,
+                    1024,
+                ] {
+                    let mut a = Machine::new_untraced(image.clone()).unwrap();
+                    let mut b = Machine::new_untraced(image.clone()).unwrap();
+                    a.use_reference_execution();
+                    b.jit_enabled = true;
+                    a.start(&[]).unwrap();
+                    b.start(&[]).unwrap();
+                    let before = statistics(image.code());
+                    let mut done = false;
+                    for (quota, cut) in [(budget, limit), (1024, 1), (1024, 128), (1024, 128)] {
+                        let x = a.run_slice_with_retirement_limit(quota, 8, cut).unwrap();
+                        let y = b.run_slice_with_retirement_limit(quota, 8, cut).unwrap();
+                        assert_eq!(x, y);
+                        let bytes = checkpoint(&b);
+                        assert!(
+                            checkpoint(&a) == bytes,
+                            "{probe:?} {wrappers} {limit} {budget}"
+                        );
+                        if x.is_terminal() {
+                            assert!(matches!(x, Outcome::Halted(_)));
+                            done = true;
+                            break;
+                        }
+                        let mut reader =
+                            Reader::new(&bytes, 8 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+                        b.restore_checkpoint_state(&mut reader).unwrap();
+                        reader.finish().unwrap();
+                    }
+                    assert!(done);
+                    if limit == 32 && budget == 1024 {
+                        let after = statistics(image.code());
+                        assert_eq!(after.hits - before.hits, 1);
+                        if probe != Override || trained {
+                            assert_eq!(
+                                after.attempts - before.attempts,
+                                5 + u64::from(split)
+                                    + 2 * u64::from(wrappers)
+                                    + u64::from(wrappers == 2)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn receiver_profile_drops_mixed_sites_and_never_aliases_collisions() {
+    let owner = JitState::default();
+    let other = 2 + owner.receivers.len();
+    owner.observe_receiver(2, 0);
+    owner.observe_receiver(2, 0);
+    owner.observe_receiver(other, 7);
+    assert_eq!(owner.receiver_hint(2), Some(0));
+    assert_eq!(owner.receiver_hint(other), None);
+    owner.observe_receiver(2, 9);
+    owner.observe_receiver(2, 0);
+    assert_eq!(owner.receiver_hint(2), None);
+}

@@ -8,20 +8,6 @@
 use super::*;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Default)]
-struct Cost {
-    attempts: i64,
-    fixed: i64,
-    blocks: i64,
-}
-impl Cost {
-    fn add(&mut self, block: &RegionBlock) {
-        self.attempts += (block.end - block.start) as i64;
-        self.fixed += i64::from(block.cost);
-        self.blocks += 1;
-    }
-}
-
 // Evaluate a void Boolean callee on a constant input. Only paths made of
 // copies, Boolean operations, branches and a normal return can be elided.
 fn empty_return(call: &inline::Call, input: u32) -> Option<Cost> {
@@ -204,19 +190,7 @@ impl Path<'_> {
             } else {
                 match state.flow.nodes[id] {
                     flow::Expr::Binary(code, l, r) => {
-                        let (a, c) = (state.values[l], state.values[r]);
-                        match code {
-                            1 => b.ins().iadd(a, c),
-                            5 => b.ins().isub(a, c),
-                            9 => b.ins().imul(a, c),
-                            121 => b.ins().band(a, c),
-                            125 => b.ins().bor(a, c),
-                            129 => b.ins().bxor(a, c),
-                            _ => {
-                                let flag = b.ins().icmp(integer_condition(code), a, c);
-                                b.ins().uextend(types::I32, flag)
-                            }
-                        }
+                        flow::emit_binary(b, code, state.values[l], state.values[r])
                     }
                     flow::Expr::Read(code, receiver, key) => {
                         let &(_, site) = child.span_sites.iter().find(|&&(site, _)| site == pc)?;

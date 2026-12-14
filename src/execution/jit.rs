@@ -63,6 +63,7 @@ pub(super) use calls::record_call;
 
 #[derive(Debug)]
 pub(super) struct JitState {
+    receivers: [AtomicU64; 64],
     slots: Box<[Slot]>,
     budget: Arc<ProgramBudget>,
     // One Full event suppresses other entries of this program until queue progress.
@@ -82,6 +83,7 @@ pub(super) struct JitState {
 impl Default for JitState {
     fn default() -> Self {
         Self {
+            receivers: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             slots: (0..SLOTS)
                 .map(|_| Slot {
                     key: AtomicUsize::new(EMPTY),
@@ -108,6 +110,35 @@ impl Default for JitState {
 }
 
 impl JitState {
+    // A type hint is local to this immutable image. Pack site and type into
+    // one atomic so a compiler never sees a key from a different sample.
+    // Collisions cost coverage only. No steady-state writes or heap handles.
+    pub(super) fn observe_receiver(&self, pc: usize, ty: u32) {
+        let Ok(site) = u32::try_from(pc) else { return };
+        if site == u32::MAX || ty == u32::MAX {
+            return;
+        }
+        let slot = &self.receivers[pc % self.receivers.len()];
+        let sample = (u64::from(site) << 32) | u64::from(ty);
+        let mut seen = slot.load(Ordering::Relaxed);
+        if seen == u64::MAX {
+            seen = slot
+                .compare_exchange(seen, sample, Ordering::Relaxed, Ordering::Relaxed)
+                .unwrap_or_else(|winner| winner);
+            if seen == u64::MAX {
+                return;
+            }
+        }
+        if seen >> 32 == u64::from(site) && seen as u32 != ty && seen as u32 != u32::MAX {
+            slot.store(seen | u64::from(u32::MAX), Ordering::Relaxed);
+        }
+    }
+
+    fn receiver_hint(&self, pc: usize) -> Option<u32> {
+        let sample = self.receivers[pc % self.receivers.len()].load(Ordering::Relaxed);
+        (sample >> 32 == pc as u64 && sample as u32 != u32::MAX).then_some(sample as u32)
+    }
+
     // Keys are permanent. A racing producer either finds its own key or
     // observes the winner before trying the same bounded alternate slot.
     #[inline]

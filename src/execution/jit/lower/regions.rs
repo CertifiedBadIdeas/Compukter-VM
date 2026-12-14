@@ -5,11 +5,26 @@
  */
 //! Same-function CFG plans and invocation-local deterministic accounting.
 mod batch;
+mod scalar;
 mod shortcut;
 use super::*;
 use crate::execution::image::{ExecutionImage, ResolvedInstruction};
 use cranelift_codegen::ir::Block;
 use inline::SideExits;
+
+#[derive(Clone, Default)]
+struct Cost {
+    attempts: i64,
+    fixed: i64,
+    blocks: i64,
+}
+impl Cost {
+    fn add(&mut self, block: &RegionBlock) {
+        self.attempts += (block.end - block.start) as i64;
+        self.fixed += i64::from(block.cost);
+        self.blocks += 1;
+    }
+}
 
 const MAX_REGION_BLOCKS: usize = 16;
 
@@ -164,15 +179,18 @@ impl Plan {
                     .min(inline::MAX_EXPANDED_OPS - limits.ops),
             ) {
                 Some(prefix) => prefix,
-                // Only successors have an unpaid header. A guarded dispatch
-                // could still miss at PC zero after the block was charged.
+                // Only successors have an unpaid header for guards at PC zero.
                 None if !result.region.is_empty()
                     && matches!(
                         image.instruction(id, 0),
-                        Some(ResolvedInstruction::PreparedCall {
-                            resume_block: usize::MAX,
-                            ..
-                        })
+                        Some(
+                            ResolvedInstruction::PreparedCall {
+                                resume_block: usize::MAX,
+                                ..
+                            } | ResolvedInstruction::PreparedDispatch { .. }
+                                | ResolvedInstruction::CallVirtual { .. }
+                                | ResolvedInstruction::CallInterface { .. }
+                        )
                     ) =>
                 {
                     Self::default()
@@ -526,22 +544,22 @@ impl Exit {
         let status = b.ins().iconst(types::I64, 0);
         self.return_status(b, status);
     }
-    fn charge_leaf(
+    fn charge_scalar(
         &mut self,
         b: &mut FunctionBuilder<'_>,
-        leaf: &inline::Call,
+        total: Cost,
         safe_limit: Value,
         remaining: i64,
         block_budget: bool,
     ) {
         // Leave before the call if either quota would split the
         // callee. The ordinary executor can then suspend inside it.
-        let extra = leaf.body.ops.len() as i64;
+        let extra = total.attempts;
         let needed = extra + if block_budget { remaining } else { 1 };
         let left = b.ins().isub(safe_limit, self.counts[0]);
         let short = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, left, needed);
         self.check(b, short, 0);
-        let cost = i64::from(leaf.body.region[0].cost);
+        let cost = total.fixed;
         let short = b
             .ins()
             .icmp_imm_s(IntCC::UnsignedLessThan, self.counts[1], cost);
@@ -550,12 +568,16 @@ impl Exit {
             .ins()
             .icmp_imm_s(IntCC::UnsignedGreaterThan, self.counts[2], -1 - cost);
         self.check(b, overflow, 0);
-        let overflow = b.ins().icmp_imm_s(IntCC::Equal, self.counts[3], -1);
+        let overflow = b.ins().icmp_imm_s(
+            IntCC::UnsignedGreaterThan,
+            self.counts[3],
+            -1 - total.blocks,
+        );
         self.check(b, overflow, 0);
         self.counts[0] = b.ins().iadd_imm_s(self.counts[0], extra);
         self.counts[1] = b.ins().iadd_imm_s(self.counts[1], -cost);
         self.counts[2] = b.ins().iadd_imm_s(self.counts[2], cost);
-        self.counts[3] = b.ins().iadd_imm_s(self.counts[3], 1);
+        self.counts[3] = b.ins().iadd_imm_s(self.counts[3], total.blocks);
     }
     fn check(self, b: &mut FunctionBuilder<'_>, bad: Value, reason: u64) {
         guard(b, bad, reason, 0, Some(self));
@@ -666,6 +688,31 @@ struct Continuation<'a> {
     resume: Block,
 }
 
+fn guard_receiver(
+    b: &mut FunctionBuilder<'_>,
+    emitter: &mut Emitter<'_>,
+    exit: Exit,
+    src: u32,
+    expected: u32,
+) {
+    let guard_function = emitter
+        .module
+        .declare_func_in_func(emitter.helpers[&RECEIVER_GUARD], b.func);
+    let receiver = load(b, emitter.base, types::I32, src);
+    let proof = reads::TypeGuard::probe(b, emitter.opaque, emitter.next_slot, receiver, None);
+    let expected = b.ins().iconst(types::I32, i64::from(expected));
+    let zero = b.ins().iconst(types::I32, 0);
+    let check = b.ins().call(
+        guard_function,
+        &[emitter.opaque, receiver, expected, zero, zero, zero],
+    );
+    let miss = b.inst_results(check)[0];
+    exit.check(b, miss, 0);
+    if let Some(proof) = proof {
+        proof.accept(b, emitter.opaque);
+    }
+}
+
 fn emit_call(
     b: &mut FunctionBuilder<'_>,
     emitter: &mut Emitter<'_>,
@@ -675,22 +722,9 @@ fn emit_call(
     remaining: usize,
 ) {
     let caller = emitter.base;
-    if let Some(expected) = call.receiver_type {
-        let guard_function = emitter
-            .module
-            .declare_func_in_func(emitter.helpers[&RECEIVER_GUARD], b.func);
-        let receiver = load(b, caller, types::I32, call.args[0].src);
-        let proof = reads::TypeGuard::probe(b, emitter.opaque, emitter.next_slot, receiver, None);
-        let expected = b.ins().iconst(types::I32, i64::from(expected));
-        let zero = b.ins().iconst(types::I32, 0);
-        let check = b.ins().call(
-            guard_function,
-            &[emitter.opaque, receiver, expected, zero, zero, zero],
-        );
-        let miss = b.inst_results(check)[0];
-        exit.check(b, miss, 0);
-        if let Some(proof) = proof {
-            proof.accept(b, emitter.opaque);
+    if exit.instruction != 0 {
+        if let Some(expected) = call.receiver_type {
+            guard_receiver(b, emitter, *exit, call.args[0].src, expected);
         }
     }
     for arg in &call.args {
@@ -703,11 +737,19 @@ fn emit_call(
             failed.check(b, invalid, 2);
         }
     }
+    if exit.site == 0 && exit.instruction != 0 {
+        if let Some(chain) = scalar::Chain::find(call) {
+            chain.emit(b, emitter, exit, control, remaining);
+            return;
+        }
+    }
     let fast = exit.site == 0 && call.fast();
     if fast {
-        exit.charge_leaf(
+        let mut total = Cost::default();
+        total.add(&call.body.region[0]);
+        exit.charge_scalar(
             b,
-            call,
+            total,
             control.safe_limit,
             remaining as i64,
             control.block_budget,
@@ -866,32 +908,53 @@ fn emit_graph(
         exit.check(b, stopped, 5);
         // PC zero denotes an unpaid block. Check short callees and call-first
         // successors before payment so fallback can safely re-enter them.
-        let call_first =
-            region.first_instruction == 0 && plan.calls.iter().any(|call| call.pc == region.start);
-        if (site != 0 || call_first) && block_budget {
-            let left = b.ins().isub(safe_limit, exit.counts[0]);
-            let short = b.ins().icmp_imm_s(
-                IntCC::UnsignedLessThan,
-                left,
-                (region.end - region.start) as i64,
-            );
-            exit.check(b, short, 0);
+        let first = plan
+            .calls
+            .iter()
+            .find(|call| call.pc == region.start && region.first_instruction == 0);
+        let call_first = first.is_some();
+        if let Some(call) = first {
+            if let Some(expected) = call.receiver_type {
+                // A miss must resume at PC zero with this block still unpaid.
+                // Only successors and child frames enter here, never a paid root.
+                debug_assert!(site != 0 || region.start != 0);
+                guard_receiver(b, emitter, exit, call.args[0].src, expected);
+            }
         }
-        let insufficient =
-            b.ins()
-                .icmp_imm_s(IntCC::UnsignedLessThan, exit.counts[1], region.cost as i64);
-        exit.check(b, insufficient, 5);
-        let overflow = b.ins().icmp_imm_s(
-            IntCC::UnsignedGreaterThan,
-            exit.counts[2],
-            (u64::MAX - region.cost as u64) as i64,
-        );
-        exit.check(b, overflow, 6);
-        let overflow = b.ins().icmp_imm_s(IntCC::Equal, exit.counts[3], -1);
-        exit.check(b, overflow, 6);
-        exit.counts[1] = b.ins().iadd_imm_s(exit.counts[1], -(region.cost as i64));
-        exit.counts[2] = b.ins().iadd_imm_s(exit.counts[2], region.cost as i64);
-        exit.counts[3] = b.ins().iadd_imm_s(exit.counts[3], 1);
+        let entry_chain = first
+            .filter(|_| site == 0 && region.start != 0 && block_budget)
+            .and_then(scalar::Chain::find);
+        let mut start = region.start;
+        if let Some(mut chain) = entry_chain {
+            chain.include_entry(region);
+            chain.emit(b, emitter, &mut exit, control, region.end - start);
+            start += 1;
+        } else {
+            if (site != 0 || call_first) && block_budget {
+                let left = b.ins().isub(safe_limit, exit.counts[0]);
+                let short = b.ins().icmp_imm_s(
+                    IntCC::UnsignedLessThan,
+                    left,
+                    (region.end - region.start) as i64,
+                );
+                exit.check(b, short, 0);
+            }
+            let insufficient =
+                b.ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThan, exit.counts[1], region.cost as i64);
+            exit.check(b, insufficient, 5);
+            let overflow = b.ins().icmp_imm_s(
+                IntCC::UnsignedGreaterThan,
+                exit.counts[2],
+                (u64::MAX - region.cost as u64) as i64,
+            );
+            exit.check(b, overflow, 6);
+            let overflow = b.ins().icmp_imm_s(IntCC::Equal, exit.counts[3], -1);
+            exit.check(b, overflow, 6);
+            exit.counts[1] = b.ins().iadd_imm_s(exit.counts[1], -(region.cost as i64));
+            exit.counts[2] = b.ins().iadd_imm_s(exit.counts[2], region.cost as i64);
+            exit.counts[3] = b.ins().iadd_imm_s(exit.counts[3], 1);
+        }
         b.ins().jump(body, &arguments(exit.counts));
         b.switch_to_block(body);
         exit.counts = std::array::from_fn(|i| b.block_params(body)[i]);
@@ -905,7 +968,7 @@ fn emit_graph(
             exit.check(b, short, 7);
         }
         let mut terminated = false;
-        for pc in region.start..region.end {
+        for pc in start..region.end {
             exit.instruction = region.first_instruction + pc - region.start;
             if !block_budget {
                 let stopped =

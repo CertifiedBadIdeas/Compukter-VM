@@ -135,6 +135,10 @@ pub(super) enum DispatchProbe {
 }
 
 pub(super) fn dispatch_fixture(probe: DispatchProbe) -> VerifiedArtifact {
+    dispatch_chain(probe, 0, false)
+}
+
+pub(super) fn dispatch_chain(probe: DispatchProbe, wrappers: u32, split: bool) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         let i32_type = primitive(1);
         let reference = |ty| ValueType {
@@ -317,6 +321,69 @@ pub(super) fn dispatch_fixture(probe: DispatchProbe) -> VerifiedArtifact {
             }
             programs[2].1.insert(1, Instruction::Nop);
         }
+        if wrappers != 0 {
+            // Call twice so the first invocation establishes the stack high-water mark.
+            let (src, signature, receiver) = match probe {
+                DispatchProbe::Interface => (1, 4, reference(8)),
+                DispatchProbe::Virtual => (0, 2, reference(6)),
+                DispatchProbe::Override => (0, 1, reference(5)),
+                _ => unreachable!(),
+            };
+            let mut target = std::mem::replace(&mut programs[2].1[2], Instruction::Nop);
+            if let Instruction::CallInterface { dst, args, .. }
+            | Instruction::CallVirtual { dst, args, .. } = &mut target
+            {
+                *dst = 1;
+                args[0] = 0;
+            } else {
+                unreachable!()
+            }
+            for n in 0..wrappers {
+                let mut registers = vec![receiver, i32_type];
+                let mut body = vec![target];
+                if wrappers == 2 && n == 1 {
+                    // A wide value forces the ordinary materialized-frame
+                    // path, including a dispatch miss in the child block.
+                    registers.push(primitive(2));
+                    artifact.modules[0].constants.push(Constant::I64(19));
+                    body.push(Instruction::Const {
+                        dst: 2,
+                        constant: 3,
+                    });
+                }
+                body.push(Instruction::Return { value: 1 });
+                artifact.modules[0]
+                    .functions
+                    .push(function(signature, 1, registers, 6 + n));
+                programs.push((5 + n, body));
+                target = Instruction::CallDirect {
+                    dst: 1,
+                    function_ref: 5 + n,
+                    args: Box::new([0]),
+                };
+            }
+            artifact.modules[0].declared_functions += wrappers;
+            for (pc, dst) in [(0, 2), (2, 3)] {
+                programs[2].1[pc] = Instruction::CallDirect {
+                    dst,
+                    function_ref: 4 + wrappers,
+                    args: Box::new([src]),
+                };
+            }
+        }
+        if split {
+            // The second call now starts an unpaid successor. When it wraps
+            // another dispatch, a miss must also publish the active child.
+            let tail = programs[2].1.split_off(2);
+            programs[2].1.push(Instruction::Jump { target: 3 });
+            programs.insert(3, (0, tail));
+            artifact.modules[0].functions[0].block_count += 1;
+            for function in &mut artifact.modules[0].functions[1..] {
+                if function.block_count != 0 {
+                    function.first_block.0 += 1;
+                }
+            }
+        }
         install_owned_blocks(
             artifact,
             programs
@@ -324,7 +391,7 @@ pub(super) fn dispatch_fixture(probe: DispatchProbe) -> VerifiedArtifact {
                 .map(|(owner, code)| (FunctionId(owner), code))
                 .collect(),
         );
-        configure_stack(artifact, 5, 2);
+        configure_stack(artifact, 5, 2 + wrappers);
     })
 }
 
