@@ -140,11 +140,22 @@ impl Plan {
             .count()
     }
 
-    // Promotion across helpers needs a loop to amortize initial loads
-    // and exit stores. At the expansion limit a loop may repeatedly leave
-    // and re-enter a truncated graph, paying both costs on each pass.
+    // A promoted outer value stays live across every inlined target.
+    // Count their blocks as well when estimating pressure at side exits.
+    fn expanded_blocks(&self) -> usize {
+        self.region.len()
+            + self
+                .calls
+                .iter()
+                .flat_map(inline::Call::targets)
+                .map(|target| target.body.expanded_blocks())
+                .sum::<usize>()
+    }
+
+    // Promotion needs a loop to amortize initial loads and exit stores.
+    // A truncated graph may repeatedly pay both costs on each pass.
     pub(super) fn promote_across_helpers(&self) -> bool {
-        self.region.len() < MAX_REGION_BLOCKS && Self::cycle_coverage(&self.successors()) != 0
+        self.expanded_blocks() < MAX_REGION_BLOCKS && Self::cycle_coverage(&self.successors()) != 0
     }
 
     fn build_region(
@@ -1798,6 +1809,23 @@ mod tests {
         assert_eq!(plan.calls[0].body.calls.len(), 6);
         assert!(!plan.calls[0].returns.is_empty());
         assert!(plan.calls[1].body.calls.is_empty());
+    }
+
+    #[test]
+    fn promotion_budget_includes_inlined_control_flow() {
+        for calls in [7, 8] {
+            let image = ExecutionImage::admit(
+                fixtures::jit_validation_artifact(calls, 0),
+                fixtures::profile(),
+            )
+            .unwrap();
+            let plan = Plan::region(&image, 1).unwrap();
+            assert_eq!(plan.region.len(), 1);
+            assert_eq!(Plan::cycle_coverage(&plan.successors()), 1);
+            assert_eq!(plan.calls.len(), calls);
+            assert!(plan.calls.iter().all(|c| c.body.region.len() == 2));
+            assert_eq!(plan.promote_across_helpers(), calls == 7);
+        }
     }
 
     #[test]

@@ -683,7 +683,8 @@ change a snapshot when compiled execution elides that call frame.
 
 Native regions can promote up to 64 exact ranges of the outer Guest frame
 to typed SSA variables. Regions with heap operations or inlined calls use
-promotion when a loop is present and the graph is below the block limit.
+promotion when a loop is present and the graph, including all inlined
+targets, fits below the single-region block limit.
 Prefixes, partially overlapping ranges and copy-only temporaries stay in
 memory. Equal-width aliases share a variable through lossless bitcasts.
 
