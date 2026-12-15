@@ -88,8 +88,12 @@ fn heap_kind(opcode: u32) -> Option<u32> {
 // preserve the heap for the lifetime of a cached result. Fail closed when
 // adding opcodes. Host calls, allocation and GC end the native invocation.
 fn read_only(helpers: &std::collections::BTreeMap<u32, cranelift_module::FuncId>) -> bool {
-    helpers.keys().all(|&op| matches!(op, 201..=207 | 217..=223 | ARRAY_LENGTH | IS_TYPE | CAST | CAST_NONNULL | RECEIVER_GUARD)
-        || (217..=223).contains(&(op ^ NON_NULL)))
+    helpers.keys().all(|&op| read_helper(op))
+}
+
+fn read_helper(op: u32) -> bool {
+    matches!(op, 201..=207 | 217..=223 | ARRAY_LENGTH | IS_TYPE | CAST | CAST_NONNULL | RECEIVER_GUARD)
+        || (217..=223).contains(&(op ^ NON_NULL))
 }
 
 impl Plan {
@@ -838,7 +842,18 @@ impl Emitter<'_> {
                 .iter()
                 .find(|&&(at, _)| at == pc)
                 .map(|&(_, id)| id);
-            let miss = memo.and_then(|m| m.probe(b, base, op));
+            // A loop preheader reserves its own span for every PC. A
+            // cross-site hit here would leave that span permanently cold.
+            let miss = if reserved.is_none() {
+                memo.and_then(|m| m.probe(b, base, opaque, op, **next_slot))
+            } else {
+                None
+            };
+            let field_site = miss.as_ref().and_then(|m| m.site);
+            if let Some(id) = field_site {
+                **next_slot += 1;
+                span_sites.push((pc, id));
+            }
             let proof = if miss.is_none()
                 && !plan.region.is_empty()
                 && matches!(op.opcode, CAST | CAST_NONNULL)
@@ -862,9 +877,12 @@ impl Emitter<'_> {
                     reserved,
                 )
             };
-            let site = b
-                .ins()
-                .iconst(types::I32, direct.map_or(-1, |(id, _)| id as i64));
+            let site = b.ins().iconst(
+                types::I32,
+                field_site
+                    .or_else(|| direct.map(|(id, _)| id))
+                    .map_or(-1, |id| id as i64),
+            );
             let helper = module.declare_func_in_func(helpers[&op.opcode], b.func);
             let operands =
                 [op.dst, op.lhs, op.rhs].map(|value| b.ins().iconst(types::I32, value as i64));
@@ -879,7 +897,7 @@ impl Emitter<'_> {
                 proof.accept(b, opaque);
             }
             if let Some(miss) = miss {
-                miss.fill(b, base, op.dst);
+                miss.fill(b, base, opaque, op.dst);
             }
             if let Some((id, done)) = direct {
                 if reserved.is_none() {

@@ -461,8 +461,16 @@ Read-only regions can reuse successful field reads, type tests and non-null
 cast checks within a single native invocation. A bounded stack table compares
 the full receiver and separates field IDs, cast targets and type tests. Both
 positive and negative test results can be reused. A negative test never
-authorizes a cast. A collision costs a miss. A store anywhere in the expanded
-call graph disables this table.
+authorizes a cast. A collision costs a miss.
+
+When the expanded call graph contains field stores, the same bounded table
+can retain type proofs and validated field offsets. It never keeps mutable
+field contents. Numeric reads and writes of the same kind share a layout
+proof. A hit reloads the current arena base and performs the access in
+Guest order. Reference loads recheck null and reference stores still use
+the checked helper for assignability. Loop preheaders keep their dedicated
+span slots. All entries expire on return from native code, before any
+allocation, relocation or restore.
 
 For supported 32-bit operations the compiler gives each computed value an
 identity that survives copies. It tracks signed intervals and drops bounds

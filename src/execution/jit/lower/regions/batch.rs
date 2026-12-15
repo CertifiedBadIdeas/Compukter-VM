@@ -116,7 +116,8 @@ impl<'a> Cycle<'a> {
             .as_ref()
             .map_or(usize::from(self.fold.is_some()), memory::Memory::len);
         if *emitter.next_slot + slots > reads::SLOTS
-            || (self.memory.is_some() && (emitter.memo.is_some() || emitter.values.is_some()))
+            || (self.memory.is_some()
+                && (emitter.memo.is_some_and(|m| m.caches_values()) || emitter.values.is_some()))
         {
             return;
         }

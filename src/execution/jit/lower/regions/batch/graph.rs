@@ -70,7 +70,8 @@ impl<'a> Graph<'a> {
         outside: &mut Vec<(Block, Exit)>,
     ) {
         if *emitter.next_slot + self.memory.len() > reads::SLOTS
-            || (self.memory.len() != 0 && (emitter.memo.is_some() || emitter.values.is_some()))
+            || (self.memory.len() != 0
+                && (emitter.memo.is_some_and(|m| m.caches_values()) || emitter.values.is_some()))
         {
             return;
         }

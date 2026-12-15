@@ -1309,7 +1309,7 @@ mod tests {
     }
 
     #[test]
-    fn memo_requires_non_null_identity_and_a_read_only_invocation() {
+    fn memo_requires_non_null_identity_and_respects_stores() {
         use crate::execution::{heap::AllocationRequest, prepared::tests::simple_code};
         let image = ExecutionImage::admit(
             fixtures::primitive_field_roundtrip_cases().remove(0),
@@ -1405,13 +1405,9 @@ mod tests {
                     if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
                         assert_eq!(
                             super::super::HEAP_CALLS.get(),
-                            // A write forwards the stored value. Straight-line
-                            // reads retain both first casts and the first load.
-                            match (write, repeats) {
-                                (true, _) => 4,
-                                (false, false) => 3,
-                                (false, true) => 2,
-                            }
+                            // Repeated sites share cast proofs and numeric field
+                            // locations. Straight-line code checks both casts.
+                            if repeats { 2 } else { 3 }
                         );
                     }
                 }

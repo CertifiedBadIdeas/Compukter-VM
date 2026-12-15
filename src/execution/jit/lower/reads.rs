@@ -79,17 +79,21 @@ pub(super) struct Access {
 }
 
 fn payload(b: &mut FunctionBuilder<'_>, opaque: Value, slot: u32) -> Value {
-    let base = load(
-        b,
-        opaque,
-        types::I64,
-        offset_of!(HeapContext<'_, '_>, arena) as u32,
-    );
     let offset = load(
         b,
         opaque,
         types::I32,
         slot + offset_of!(SpanSlot, offset) as u32,
+    );
+    payload_at(b, opaque, offset)
+}
+
+pub(super) fn payload_at(b: &mut FunctionBuilder<'_>, opaque: Value, offset: Value) -> Value {
+    let base = load(
+        b,
+        opaque,
+        types::I64,
+        offset_of!(HeapContext<'_, '_>, arena) as u32,
     );
     let offset = b.ins().uextend(types::I64, offset);
     b.ins().iadd(base, offset)
