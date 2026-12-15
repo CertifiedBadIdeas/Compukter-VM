@@ -217,7 +217,7 @@ impl Arm {
         let mut values = Vec::new();
         for &node in &self.flow.nodes {
             let value = match node {
-                Expr::Input(src) => load(b, emitter.base, types::I32, src),
+                Expr::Input(src) => emitter.operands().read(b, types::I32, src),
                 Expr::Const(bits) => b.ins().iconst(types::I32, i64::from(bits)),
                 Expr::Binary(code, l, r) => flow::emit_binary(b, code, values[l], values[r]),
                 Expr::Select(cond, yes, no) => {
@@ -240,7 +240,7 @@ impl Arm {
             }
         }
         if let Some((dst, result)) = self.result {
-            store(b, emitter.base, dst, values[result]);
+            emitter.operands().write(b, dst, values[result]);
         }
     }
 }

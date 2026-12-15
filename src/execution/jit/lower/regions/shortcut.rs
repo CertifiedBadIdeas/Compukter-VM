@@ -98,7 +98,7 @@ struct State {
 
 pub(super) struct Path<'a> {
     pub call: &'a inline::Call,
-    pub caller: Value,
+    pub caller: slots::Operands<'a>,
     pub control: Control,
     pub counts: [Value; 4],
     pub fallback: Block,
@@ -123,7 +123,7 @@ impl Path<'_> {
                 let flow::Expr::Input(src) = *arg else {
                     unreachable!()
                 };
-                load(b, self.caller, types::I32, src)
+                self.caller.read(b, types::I32, src)
             })
             .collect();
         let state = State {
@@ -270,7 +270,7 @@ impl Path<'_> {
             let bad = b.ins().icmp_imm_s(cc, x, n);
             self.reject(b, bad);
         }
-        store(b, self.caller, dst, value);
+        self.caller.write(b, dst, value);
         let totals = [
             b.ins().iadd_imm_s(attempts, cost.attempts),
             b.ins().iadd_imm_s(remaining, -cost.fixed),

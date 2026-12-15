@@ -14,7 +14,7 @@ pub(super) fn select(
     src: u32,
     types: &[u32],
 ) -> Value {
-    let receiver = load(b, emitter.base, types::I32, src);
+    let receiver = emitter.operands().read(b, types::I32, src);
     let selected = b.create_block();
     b.append_block_param(selected, types::I32);
     let zero = b.ins().iconst(types::I32, 0);

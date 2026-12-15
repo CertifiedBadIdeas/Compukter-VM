@@ -116,8 +116,7 @@ impl<'a> Cycle<'a> {
             .as_ref()
             .map_or(usize::from(self.fold.is_some()), memory::Memory::len);
         if *emitter.next_slot + slots > reads::SLOTS
-            || (self.memory.is_some()
-                && (emitter.memo.is_some_and(|m| m.caches_values()) || emitter.values.is_some()))
+            || (self.memory.is_some() && emitter.memo.is_some_and(|m| m.caches_values()))
         {
             return;
         }
@@ -149,7 +148,7 @@ impl<'a> Cycle<'a> {
                 valid
             } else {
                 let fold = self.fold.as_ref().unwrap();
-                let receiver = load(b, emitter.base, types::I32, fold.receiver);
+                let receiver = emitter.operands().read(b, types::I32, fold.receiver);
                 spans.push(reads::Span::prepare(b, emitter, fold.pc, receiver));
                 spans[0].valid
             };
@@ -184,7 +183,7 @@ impl<'a> Cycle<'a> {
         );
         let [attempts, remaining, fixed, entered] = exit.counts;
         if let Some(memory) = &self.memory {
-            memory.guard(b, emitter.base, &spans, slow);
+            memory.guard(b, emitter.operands(), &spans, slow);
         }
         let (repeat, done, stride) = if let Some(fold) = &self.fold {
             fold.emit(b, emitter, &spans[0], slow);
@@ -228,7 +227,7 @@ impl<'a> Cycle<'a> {
                         if heap_kind(op.opcode).is_some() {
                             self.memory.as_ref().unwrap().emit(
                                 b,
-                                emitter.base,
+                                emitter.operands(),
                                 pc,
                                 op,
                                 &spans,

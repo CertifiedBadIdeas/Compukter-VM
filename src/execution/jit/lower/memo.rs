@@ -250,7 +250,7 @@ impl Memo {
     pub(super) fn probe(
         &self,
         b: &mut FunctionBuilder<'_>,
-        base: Value,
+        frame: slots::Operands<'_>,
         opaque: Value,
         op: Operation,
         probe: Probe<'_>,
@@ -269,7 +269,7 @@ impl Memo {
             // Zero signals that the earlier checked helper could not publish
             // a complete span. Fall back at this operation's own PC.
             let (miss, done) = paths(b, offset);
-            emit_field(b, base, opaque, op, offset, layout, miss);
+            emit_field(b, frame, opaque, op, offset, layout, miss);
             b.ins().jump(done, &[]);
             b.switch_to_block(miss);
             return Some(Miss {
@@ -287,7 +287,7 @@ impl Memo {
         } else {
             None
         };
-        let receiver = load(b, base, types::I32, op.lhs);
+        let receiver = frame.read(b, types::I32, op.lhs);
         let bank = b
             .ins()
             .iadd_imm_s(self.base, (bank * ENTRIES * STRIDE) as i64);
@@ -307,7 +307,7 @@ impl Memo {
         let mut forwarded = None;
         if site.is_some() {
             let offset = load(b, address, types::I32, 4);
-            emit_field(b, base, opaque, op, offset, layout, miss);
+            emit_field(b, frame, opaque, op, offset, layout, miss);
             if export && layout.is_some() {
                 b.append_block_param(done, types::I32);
                 forwarded = Some(offset);
@@ -318,7 +318,7 @@ impl Memo {
             } else {
                 load(b, address, types::I32, 4)
             };
-            store(b, base, op.dst, value);
+            frame.write(b, op.dst, value);
         }
         if let Some(offset) = forwarded {
             b.ins().jump(done, &[offset.into()]);
@@ -346,7 +346,7 @@ fn paths(b: &mut FunctionBuilder<'_>, matched: Value) -> (Block, Block) {
 
 fn emit_field(
     b: &mut FunctionBuilder<'_>,
-    base: Value,
+    frame: slots::Operands<'_>,
     opaque: Value,
     op: Operation,
     offset: Value,
@@ -361,7 +361,7 @@ fn emit_field(
     let displacement = layout.map_or(0, |f| f.offset);
     let field = reads::payload_at(b, opaque, offset);
     if op.opcode > FIELD_SET {
-        let value = load(b, base, ty, op.dst);
+        let value = frame.read(b, ty, op.dst);
         store(b, field, displacement, value);
     } else {
         let value = load(b, field, ty, displacement);
@@ -371,7 +371,7 @@ fn emit_field(
             b.ins().brif(value, present, &[], miss, &[]);
             b.switch_to_block(present);
         }
-        store(b, base, op.dst, value);
+        frame.write(b, op.dst, value);
     }
 }
 
@@ -503,7 +503,7 @@ impl Assignments {
     pub(super) fn probe(
         self,
         b: &mut FunctionBuilder<'_>,
-        base: Value,
+        frame: slots::Operands<'_>,
         op: Operation,
         site: usize,
     ) -> Option<Assignment> {
@@ -512,10 +512,10 @@ impl Assignments {
         }
         let (bank, target) = match op.opcode {
             215 => (self.fields?, b.ins().iconst(types::I32, site as i64 + 1)),
-            231 => (self.arrays?, load(b, base, types::I32, op.lhs)),
+            231 => (self.arrays?, frame.read(b, types::I32, op.lhs)),
             _ => return None,
         };
-        let value = load(b, base, types::I32, op.dst);
+        let value = frame.read(b, types::I32, op.dst);
         let address = entry(b, bank, value);
         let known = load(b, address, types::I32, 0);
         let accepted = load(b, address, types::I32, 4);

@@ -70,8 +70,7 @@ impl<'a> Graph<'a> {
         outside: &mut Vec<(Block, Exit)>,
     ) {
         if *emitter.next_slot + self.memory.len() > reads::SLOTS
-            || (self.memory.len() != 0
-                && (emitter.memo.is_some_and(|m| m.caches_values()) || emitter.values.is_some()))
+            || (self.memory.len() != 0 && emitter.memo.is_some_and(|m| m.caches_values()))
         {
             return;
         }
@@ -97,7 +96,7 @@ impl<'a> Graph<'a> {
             self.order.iter().copied(),
             slow,
         );
-        self.memory.guard(b, emitter.base, &spans, slow);
+        self.memory.guard(b, emitter.operands(), &spans, slow);
         let blocks: Vec<_> = self.order.iter().map(|_| counter_block(b)).collect();
         let head = blocks[0];
         let latch = counter_block(b);
@@ -128,11 +127,11 @@ impl<'a> Graph<'a> {
                         .and_then(|(key, reuse)| variables.get(key).map(|&v| (v, *reuse)));
                     if let Some((var, true)) = binding {
                         let value = b.use_var(var);
-                        store(b, emitter.base, op.dst, value);
+                        emitter.operands().write(b, op.dst, value);
                     } else {
-                        let value = self
-                            .memory
-                            .emit(b, emitter.base, pc, op, &spans, &invariants);
+                        let value =
+                            self.memory
+                                .emit(b, emitter.operands(), pc, op, &spans, &invariants);
                         if let Some((var, false)) = binding {
                             b.def_var(var, value);
                         }

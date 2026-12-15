@@ -627,7 +627,7 @@ impl Call {
     pub fn enter(
         &self,
         b: &mut FunctionBuilder<'_>,
-        caller: Value,
+        caller: slots::Operands<'_>,
         spare: Value,
     ) -> (Value, Value) {
         let frame = b.ins().iadd_imm_s(spare, i64::from(self.frame.base));
@@ -641,7 +641,7 @@ impl Call {
         }
         for a in &self.args {
             let ty = if a.width == 4 { types::I32 } else { types::I64 };
-            let v = load(b, caller, ty, a.src);
+            let v = caller.read(b, ty, a.src);
             store(b, frame, a.dst, v);
         }
         (frame, header)
@@ -651,7 +651,7 @@ impl Call {
 pub(super) fn leave(
     b: &mut FunctionBuilder<'_>,
     frame: Value,
-    caller: Value,
+    caller: slots::Operands<'_>,
     header: Value,
     result: Option<&Copy>,
 ) {
@@ -662,7 +662,7 @@ pub(super) fn leave(
             types::I64
         };
         let v = load(b, frame, ty, copy.src);
-        store(b, caller, copy.dst, v);
+        caller.write(b, copy.dst, v);
     }
     store(b, frame, 0, header);
 }

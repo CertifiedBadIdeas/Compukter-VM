@@ -156,14 +156,14 @@ impl Fold {
         const {
             assert!(BATCH == 8);
         }
-        let base = emitter.base;
-        let index = load(b, base, types::I32, self.index);
+        let frame = emitter.operands();
+        let index = frame.read(b, types::I32, self.index);
         let (addr, next, length) = span.window(b, index, BATCH, slow);
         // The physical span guard above proves 0 <= next <= i32::MAX.
         // Check the signed loop limit before reading any element or storing
         // any result. An oversized limit still traps at the exact scalar PC.
         let bound = if let Some(slot) = self.limit {
-            let bound = load(b, base, types::I32, slot);
+            let bound = frame.read(b, types::I32, slot);
             let fits = b.ins().icmp(IntCC::SignedLessThanOrEqual, next, bound);
             let hit = b.create_block();
             b.ins().brif(fits, hit, &[], slow, &[]);
@@ -172,7 +172,7 @@ impl Fold {
         } else {
             length
         };
-        let acc = load(b, base, types::I32, self.acc);
+        let acc = frame.read(b, types::I32, self.acc);
         let value = if let Some(factor) = self.factor {
             // Multiplication between loads makes the order observable.
             let mut value = acc;
@@ -216,7 +216,7 @@ impl Fold {
                 Output::Index => b.ins().iadd_imm_s(next, -1),
                 Output::Element => load(b, addr, types::I32, 4 * (BATCH as u32 - 1)),
             };
-            store(b, base, dst, bits);
+            frame.write(b, dst, bits);
         }
     }
 }

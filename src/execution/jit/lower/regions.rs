@@ -140,6 +140,13 @@ impl Plan {
             .count()
     }
 
+    // Promotion across helpers needs a loop to amortize initial loads
+    // and exit stores. At the expansion limit a loop may repeatedly leave
+    // and re-enter a truncated graph, paying both costs on each pass.
+    pub(super) fn promote_across_helpers(&self) -> bool {
+        self.region.len() < MAX_REGION_BLOCKS && Self::cycle_coverage(&self.successors()) != 0
+    }
+
     fn build_region(
         image: &ExecutionImage,
         entry: usize,
@@ -703,7 +710,7 @@ struct Control {
 
 struct Continuation<'a> {
     call: &'a inline::Call,
-    caller: Value,
+    caller: slots::Operands<'a>,
     header: Value,
     resume: Block,
 }
@@ -718,7 +725,7 @@ fn guard_receiver(
     let guard_function = emitter
         .module
         .declare_func_in_func(emitter.helpers[&RECEIVER_GUARD], b.func);
-    let receiver = load(b, emitter.base, types::I32, src);
+    let receiver = emitter.operands().read(b, types::I32, src);
     let proof = reads::TypeGuard::probe(b, emitter.opaque, emitter.next_slot, receiver, None);
     let expected = b.ins().iconst(types::I32, i64::from(expected));
     let zero = b.ins().iconst(types::I32, 0);
@@ -741,10 +748,13 @@ fn emit_call(
     call: &inline::Call,
     remaining: usize,
 ) {
-    let caller = emitter.base;
+    let caller = slots::Operands {
+        base: emitter.base,
+        cache: emitter.values.as_ref(),
+    };
     for arg in &call.args {
         if matches!(arg.kind, 5 | 6) {
-            let bits = load(b, caller, types::I32, arg.src);
+            let bits = caller.read(b, types::I32, arg.src);
             let max = if arg.kind == 5 { 1 } else { 65535 };
             let invalid = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, bits, max);
             let mut failed = *exit;

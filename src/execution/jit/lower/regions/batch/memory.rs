@@ -236,7 +236,7 @@ impl Memory {
         let mut spans = Vec::new();
         let mut valid = b.ins().iconst(types::I8, 1);
         for site in &self.0 {
-            let receiver = load(b, emitter.base, types::I32, site.receiver);
+            let receiver = emitter.operands().read(b, types::I32, site.receiver);
             let span = reads::Span::prepare(b, emitter, site.pc, receiver);
             valid = b.ins().band(valid, span.valid);
             if let Some(Index::Bounded { max, .. }) = site.index {
@@ -280,7 +280,7 @@ impl Memory {
     pub(super) fn guard(
         &self,
         b: &mut FunctionBuilder<'_>,
-        base: Value,
+        frame: slots::Operands<'_>,
         spans: &[reads::Span],
         slow: Block,
     ) {
@@ -290,7 +290,7 @@ impl Memory {
             };
             // All intermediate subscripts lie between the endpoints. Widen
             // first so wrapping arithmetic cannot make a bad window fit.
-            let i = load(b, base, types::I32, slot);
+            let i = frame.read(b, types::I32, slot);
             let wide = b.ins().sextend(types::I64, i);
             let delta = step * (BATCH - 1);
             let lo = b.ins().iadd_imm_s(wide, offset + delta.min(0));
@@ -308,7 +308,7 @@ impl Memory {
     pub(super) fn emit(
         &self,
         b: &mut FunctionBuilder<'_>,
-        base: Value,
+        frame: slots::Operands<'_>,
         pc: usize,
         op: Operation,
         spans: &[reads::Span],
@@ -318,26 +318,26 @@ impl Memory {
         let site = &self.0[n];
         let span = &spans[n];
         if op.opcode == ARRAY_LENGTH {
-            store(b, base, op.dst, span.length);
+            frame.write(b, op.dst, span.length);
             span.length
         } else if let Some(value) = invariants[n] {
-            store(b, base, op.dst, value);
+            frame.write(b, op.dst, value);
             value
         } else {
             let mut addr = span.data;
             if site.index.is_some() {
-                let i = load(b, base, types::I32, op.rhs);
+                let i = frame.read(b, types::I32, op.rhs);
                 let wide = b.ins().uextend(types::I64, i);
                 let offset = b.ins().imul_imm_s(wide, i64::from(site.ty.bytes()));
                 addr = b.ins().iadd(addr, offset);
             }
             if site.store {
-                let value = load(b, base, site.ty, op.dst);
+                let value = frame.read(b, site.ty, op.dst);
                 store(b, addr, 0, value);
                 value
             } else {
                 let value = load(b, addr, site.ty, 0);
-                store(b, base, op.dst, value);
+                frame.write(b, op.dst, value);
                 value
             }
         }

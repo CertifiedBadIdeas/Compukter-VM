@@ -28,7 +28,7 @@ pub(super) struct Checks<'a> {
 /// slot counter is shared by the whole graph, including nested inline calls.
 pub(super) fn emit(
     b: &mut FunctionBuilder<'_>,
-    base: Value,
+    frame: slots::Operands<'_>,
     opaque: Value,
     op: Operation,
     next: &mut usize,
@@ -55,9 +55,9 @@ pub(super) fn emit(
         *next += 1;
         id
     });
-    let receiver = load(b, base, types::I32, op.lhs);
+    let receiver = frame.read(b, types::I32, op.lhs);
     let index =
-        (opcode > ARRAY_LOAD && opcode < ARRAY_LENGTH).then(|| load(b, base, types::I32, op.rhs));
+        (opcode > ARRAY_LOAD && opcode < ARRAY_LENGTH).then(|| frame.read(b, types::I32, op.rhs));
     let miss = b.create_block();
     let done = b.create_block();
     let access = Access {
@@ -68,7 +68,7 @@ pub(super) fn emit(
     };
     if write {
         let address = access.locate(b, opaque, receiver, index, miss);
-        let value = load(b, base, ty, op.dst);
+        let value = frame.read(b, ty, op.dst);
         if let Some(check) = checks.assignment {
             let ready = b.create_block();
             b.ins().brif(check.hit, ready, &[], miss, &[]);
@@ -77,7 +77,7 @@ pub(super) fn emit(
         store(b, address, 0, value);
     } else {
         let value = access.hit(b, opaque, receiver, index, miss);
-        store(b, base, op.dst, value);
+        frame.write(b, op.dst, value);
     }
     b.ins().jump(done, &[]);
     b.switch_to_block(miss);
@@ -295,7 +295,7 @@ impl TypeGuard {
         opaque: Value,
         next: &mut usize,
         receiver: Value,
-        dest: Option<(Value, u32)>,
+        dest: Option<(slots::Operands<'_>, u32)>,
     ) -> Option<Self> {
         let offset = Self::reserve(next)?;
         let known = load(b, opaque, types::I32, offset);
@@ -307,8 +307,8 @@ impl TypeGuard {
         let done = b.create_block();
         b.ins().brif(hit, cached, &[], miss, &[]);
         b.switch_to_block(cached);
-        if let Some((base, dst)) = dest {
-            store(b, base, dst, receiver);
+        if let Some((frame, dst)) = dest {
+            frame.write(b, dst, receiver);
         }
         b.ins().jump(done, &[]);
         b.switch_to_block(miss);

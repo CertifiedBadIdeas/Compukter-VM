@@ -681,11 +681,17 @@ regions keep their allocation headers. Checkpoint serialization writes
 zeroes for their unused payloads so scratch from an earlier call cannot
 change a snapshot when compiled execution elides that call frame.
 
-Heap-free numeric regions without inlined calls promote at most 64 exact typed frame ranges to SSA
-for the current invocation. Arithmetic and checked values are selected; copy-only
-temporaries remain memory-backed to limit exit register pressure. Partially
-overlapping ranges remain in memory; exact-width aliases use bitcasts. Every
-exit materializes all promoted written bytes, including dead values and writes
-before a fault. Prefixes and heap regions keep direct frame access. There is no
-retained per-session cache. The benchmark-only `jit-no-ssa-untraced` mode disables
+Native regions can promote up to 64 exact ranges of the outer Guest frame
+to typed SSA variables. Regions with heap operations or inlined calls use
+promotion when a loop is present and the graph is below the block limit.
+Prefixes, partially overlapping ranges and copy-only temporaries stay in
+memory. Equal-width aliases share a variable through lossless bitcasts.
+
+Guarded field and array accesses, batched loops, dispatch and inlined
+argument and result transfers use the same bindings. A checked Rust helper
+receives its current inputs in the frame. Only success replaces the result
+binding. Callee frames remain memory-backed for suspension inside a call.
+Every exit materializes written outer variables, including dead values
+and writes before a fault. No SSA state survives the native invocation.
+The benchmark-only `jit-no-ssa-untraced` mode disables
 this cold compilation choice in the same executable for controlled comparisons.

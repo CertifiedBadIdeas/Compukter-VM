@@ -816,6 +816,13 @@ struct Emitter<'a> {
     values: Option<slots::Cache>,
 }
 impl Emitter<'_> {
+    fn operands(&self) -> slots::Operands<'_> {
+        slots::Operands {
+            base: self.base,
+            cache: self.values.as_ref(),
+        }
+    }
+
     fn operation(
         &mut self,
         b: &mut FunctionBuilder<'_>,
@@ -846,6 +853,10 @@ impl Emitter<'_> {
             return false;
         }
         if heap_kind(op.opcode).is_some() {
+            let frame = slots::Operands {
+                base,
+                cache: values.as_ref(),
+            };
             let reserved = span_sites
                 .iter()
                 .find(|&&(at, _)| at == pc)
@@ -854,7 +865,7 @@ impl Emitter<'_> {
                 None
             } else {
                 self.assignments
-                    .probe(b, base, op, reserved.unwrap_or(**next_slot))
+                    .probe(b, frame, op, reserved.unwrap_or(**next_slot))
             };
             // A loop preheader reserves its own span for every PC. A
             // cross-site hit here would leave that span permanently cold.
@@ -863,7 +874,7 @@ impl Emitter<'_> {
                     let origin = exit.and_then(|_| plan.field_sources.get(&pc));
                     m.probe(
                         b,
-                        base,
+                        frame,
                         opaque,
                         op,
                         memo::Probe {
@@ -888,8 +899,8 @@ impl Emitter<'_> {
                 && matches!(op.opcode, CAST | CAST_NONNULL)
                 && !read_only(helpers)
             {
-                let receiver = load(b, base, types::I32, op.lhs);
-                reads::TypeGuard::probe(b, opaque, next_slot, receiver, Some((base, op.dst)))
+                let receiver = frame.read(b, types::I32, op.lhs);
+                reads::TypeGuard::probe(b, opaque, next_slot, receiver, Some((frame, op.dst)))
             } else {
                 None
             };
@@ -898,7 +909,7 @@ impl Emitter<'_> {
             } else {
                 reads::emit(
                     b,
-                    base,
+                    frame,
                     opaque,
                     op,
                     next_slot,
@@ -915,6 +926,7 @@ impl Emitter<'_> {
                     .or_else(|| direct.map(|(id, _)| id))
                     .map_or(-1, |id| id as i64),
             );
+            frame.spill_inputs(b, op);
             let helper = module.declare_func_in_func(helpers[&op.opcode], b.func);
             let operands =
                 [op.dst, op.lhs, op.rhs].map(|value| b.ins().iconst(types::I32, value as i64));
@@ -925,6 +937,7 @@ impl Emitter<'_> {
             );
             let failed = b.inst_results(call)[0];
             guard(b, failed, 4, pc, exit);
+            frame.reload_result(b, op);
             if let Some(check) = assignment {
                 check.accept(b);
             }

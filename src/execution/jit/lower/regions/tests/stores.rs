@@ -618,3 +618,82 @@ fn mutable_field_proofs_leave_loop_preheader_slots_warm() {
     );
     assert!(result.state.batched >= 8);
 }
+
+#[test]
+fn heap_result_aliasing_its_index_preserves_the_frame_at_quota_and_trap_exits() {
+    let (artifact, _) = fixtures::primitive_array_roundtrip_cases().remove(0);
+    let image = ExecutionImage::admit(artifact, fixtures::profile()).unwrap();
+    let ty = (0..image.type_count())
+        .find(|&id| {
+            matches!(
+                image.type_layout(image.type_key(id).unwrap()),
+                Some(RuntimeTypeLayout::Array { .. })
+            )
+        })
+        .unwrap() as u32;
+    let ops = [
+        op(CAST_NONNULL, 4, 0, ty),
+        op(1, 12, 8, 16),
+        // The helper must see the current index. Only a successful load
+        // replaces it with the element, on both cold and direct paths.
+        op(ARRAY_LOAD + 1, 12, 4, 12),
+        op(1, 20, 20, 12),
+        op(1, 8, 8, 24),
+        op(JUMP, 0, 0, 0),
+    ];
+    let compiled = linear(&simple_code(&ops), ops.len());
+    let mut heap = Heap::new(&image.storage_plan()).unwrap();
+    let reserved = heap
+        .reserve(AllocationRequest {
+            block_bytes: 64,
+            type_id: ty,
+        })
+        .unwrap()
+        .unwrap();
+    let array = heap.commit(reserved).unwrap();
+    for (offset, value) in [(0, 2i32), (8, 23), (12, 7)] {
+        heap.write_payload(array, offset, &value.to_le_bytes())
+            .unwrap();
+    }
+    for (limit, index, result, sum) in [(6, 1i32, 23i32, 23i32), (12, 2, 7, 30), (60, 2, 2, 30)] {
+        let mut arena = backed_arena(32);
+        let mut frame = arena
+            .prepared_frame(FrameReservation {
+                base: 0,
+                byte_len: 32,
+            })
+            .unwrap();
+        frame.jit_bytes().fill(0);
+        frame.write(0, array.to_bits().to_le_bytes()).unwrap();
+        frame.write(24, 1i32.to_le_bytes()).unwrap();
+        HEAP_CALLS.set(0);
+        let run = compiled
+            .execute_region(
+                &mut frame,
+                HeapAccess {
+                    image: &image,
+                    heap: &mut heap,
+                },
+                RunState::new(limit, limit, 100, 0, 0),
+            )
+            .run;
+        assert_eq!(frame.read::<4>(4).unwrap(), array.to_bits().to_le_bytes());
+        assert_eq!(frame.read::<4>(8).unwrap(), index.to_le_bytes());
+        assert_eq!(frame.read::<4>(12).unwrap(), result.to_le_bytes());
+        assert_eq!(frame.read::<4>(20).unwrap(), sum.to_le_bytes());
+        if limit == 60 {
+            assert_eq!(run.state.attempts, 15);
+            assert_eq!(run.state.instruction, 2);
+            assert!(matches!(
+                run.failure,
+                Some(InstructionFailure::Trap(GuestTrap::IndexOutOfBounds))
+            ));
+        } else {
+            assert_eq!(run.state.attempts, limit);
+            assert!(run.failure.is_none());
+        }
+        if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+            assert_eq!(HEAP_CALLS.get(), if limit == 60 { 3 } else { 2 });
+        }
+    }
+}
