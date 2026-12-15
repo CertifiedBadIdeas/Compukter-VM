@@ -463,14 +463,19 @@ the full receiver and separates field IDs, cast targets and type tests. Both
 positive and negative test results can be reused. A negative test never
 authorizes a cast. A collision costs a miss.
 
-When the expanded call graph contains field stores, the same bounded table
-can retain type proofs and validated field offsets. It never keeps mutable
-field contents. Numeric reads and writes of the same kind share a layout
-proof. A hit reloads the current arena base and performs the access in
-Guest order. Reference loads recheck null. Reference stores require a
-separate proof that the value is assignable to the destination. Loop
-preheaders keep their dedicated span slots. All entries expire on return from native code, before any
-allocation, relocation or restore.
+When a region and its inlined calls use multiple full-width fields of one
+declaring type, they can share one table bank for that type. Preparation
+records the verified field kinds and offsets. A checked access supplies
+the payload start only if the actual allocation covers the declaring
+type's entire layout. A hit requires the same nonzero receiver and adds
+the current field's displacement to the payload start. The generated code
+reloads the arena base and performs the access in Guest order.
+
+Regions with stores never cache mutable field contents. Reference loads
+recheck null. Reference stores require a separate proof that the value is
+assignable to the destination. Loop preheaders keep their dedicated span
+slots. All entries expire on return from native code, before any allocation,
+relocation or restore.
 
 For supported 32-bit operations the compiler gives each computed value an
 identity that survives copies. It tracks signed intervals and drops bounds

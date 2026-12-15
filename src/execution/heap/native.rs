@@ -25,6 +25,7 @@ use crate::execution::{
 #[repr(C)]
 pub(in crate::execution) struct SpanSlot {
     pub(in crate::execution) receiver: u32,
+    // Element count for arrays, validated object payload bytes for fields.
     pub(in crate::execution) length: u32,
     pub(in crate::execution) offset: u32,
 }
@@ -200,45 +201,29 @@ impl<'a> NativeHeap<'a> {
         if store && kind == 7 {
             let value = self.checked_reference(frame, op.dst, field.value_type)?;
             self.heap.backing_mut()[range].copy_from_slice(&value.to_le_bytes());
-            if let Some(slot) = slot {
-                *slot = SpanSlot {
-                    receiver: receiver.to_bits(),
-                    length: 1,
-                    offset: start as u32,
-                };
-            }
-            return Some(());
-        }
-        if store {
+        } else if store {
             let bytes = &mut self.heap.backing_mut()[range];
             if width == 4 {
                 bytes.copy_from_slice(&frame.read::<4>(op.dst).ok()?);
             } else {
                 bytes.copy_from_slice(&frame.read::<8>(op.dst).ok()?);
             }
-            if let Some(slot) = slot {
-                *slot = SpanSlot {
-                    receiver: receiver.to_bits(),
-                    length: 1,
-                    offset: start as u32,
-                };
-            }
-            return Some(());
-        }
-        let bytes = &self.heap.backing()[range];
-        if width == 4 {
-            let value: [u8; 4] = bytes.try_into().ok()?;
-            if kind == 7 && !field.value_type.nullable && value == [0; 4] {
-                return None;
-            }
-            frame.write(op.dst, value).ok()?;
         } else {
-            frame.write::<8>(op.dst, bytes.try_into().ok()?).ok()?;
+            let bytes = &self.heap.backing()[range];
+            if width == 4 {
+                let value: [u8; 4] = bytes.try_into().ok()?;
+                if kind == 7 && !field.value_type.nullable && value == [0; 4] {
+                    return None;
+                }
+                frame.write(op.dst, value).ok()?;
+            } else {
+                frame.write::<8>(op.dst, bytes.try_into().ok()?).ok()?;
+            }
         }
         if let Some(slot) = slot {
             *slot = SpanSlot {
                 receiver: receiver.to_bits(),
-                length: 1,
+                length: object.capacity,
                 offset: start as u32,
             };
         }

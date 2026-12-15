@@ -6302,6 +6302,40 @@ pub(super) fn primitive_field_roundtrip_cases() -> Vec<VerifiedArtifact> {
     .collect()
 }
 
+#[cfg(feature = "baseline-jit")]
+pub(super) fn two_fields_artifact(references: bool) -> VerifiedArtifact {
+    let (base, owner, block) = if references {
+        (reference_field_roundtrip_artifact(), 1, 2)
+    } else {
+        (field_roundtrip_artifact(), 2, 1)
+    };
+    let mut artifact = crate::decode::records::decode_artifact(
+        base.decoded().bytes.clone(),
+        &ArtifactLimits::default(),
+    )
+    .unwrap();
+    let module = &mut artifact.modules[0];
+    if let NominalType::Class { field_count, .. } = &mut module.types[owner] {
+        *field_count = 2;
+    }
+    if let Some(NominalType::Class { field_start, .. }) = module.types.get_mut(owner + 1) {
+        *field_start = 2;
+    }
+    module.fields.push(Field {
+        name: 1,
+        owner: TypeId(owner as u32),
+        value_type: module.fields[0].value_type,
+        flags: 1,
+    });
+    for instruction in &mut module.code[block].instructions {
+        if let Instruction::FieldGet { field_ref, .. } = instruction {
+            *field_ref = 1;
+        }
+    }
+    let bytes = crate::test_encode::encode_artifact_rehashed(artifact).unwrap();
+    crate::verify::verify_execution_fixture(Arc::from(bytes), ArtifactLimits::default()).unwrap()
+}
+
 fn primitive_field_roundtrip_artifact(kind: u8, constant: Constant) -> VerifiedArtifact {
     verified_mutated(|artifact| {
         let subclass = ValueType {

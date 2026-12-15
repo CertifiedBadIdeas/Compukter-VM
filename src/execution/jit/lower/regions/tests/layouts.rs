@@ -1,0 +1,166 @@
+/*
+ * The Compukters Developers
+ * Copyright 2026 Vsevolod Petrov (lazyhat)
+ * Licensed under the Apache License, Version 2.0.
+ */
+use super::super::super::HEAP_CALLS;
+use super::*;
+use crate::execution::{heap::AllocationRequest, prepared::tests::simple_code, value::Ref32};
+
+fn op(opcode: u32, dst: u32, lhs: u32, rhs: u32) -> Operation {
+    Operation {
+        opcode,
+        dst,
+        lhs,
+        rhs,
+    }
+}
+
+fn allocate(heap: &mut Heap, type_id: u32) -> Ref32 {
+    let reserved = heap
+        .reserve(AllocationRequest {
+            type_id,
+            block_bytes: 64,
+        })
+        .unwrap()
+        .unwrap();
+    heap.commit(reserved).unwrap()
+}
+
+fn fields(image: &ExecutionImage, ops: &[Operation]) -> CompiledRun {
+    let mut plan = Plan::prefix(&simple_code(ops), 0, ops.len()).unwrap();
+    plan.region.push(RegionBlock {
+        id: 0,
+        first_instruction: 0,
+        start: 0,
+        end: ops.len(),
+        cost: 1,
+    });
+    plan.note_layouts(image);
+    assert_eq!(plan.layouts.len(), 2);
+    compile(plan, Reservation::acquire().unwrap()).unwrap()
+}
+
+#[test]
+fn shared_layout_reloads_aliases_and_checks_each_receiver() {
+    let image =
+        ExecutionImage::admit(fixtures::two_fields_artifact(false), fixtures::profile()).unwrap();
+    let ty = image.type_id(image.code().fields[0].owner).unwrap();
+    let ops = [
+        op(FIELD_SET + 1, 16, 0, 1),
+        op(FIELD_GET + 1, 20, 4, 0),
+        op(FIELD_SET + 1, 24, 4, 0),
+        op(FIELD_GET + 1, 28, 0, 0),
+        op(FIELD_GET + 1, 32, 8, 1),
+        op(FIELD_GET + 1, 36, 12, 0),
+        op(JUMP, 1, 0, 0),
+    ];
+    let compiled = fields(&image, &ops);
+    let mut heap = Heap::new(&image.storage_plan()).unwrap();
+    let a = allocate(&mut heap, ty + 1);
+    let b = allocate(&mut heap, ty);
+    heap.write_payload(a, 0, &7u32.to_le_bytes()).unwrap();
+    heap.write_payload(b, 4, &99u32.to_le_bytes()).unwrap();
+    let mut arena = backed_arena(40);
+    let mut frame = arena
+        .prepared_frame(FrameReservation {
+            base: 0,
+            byte_len: 40,
+        })
+        .unwrap();
+    frame.jit_bytes().fill(0);
+    for (offset, bits) in [
+        (0, a.to_bits()),
+        (4, a.to_bits()),
+        (8, b.to_bits()),
+        (16, 123),
+        (24, 456),
+    ] {
+        frame.write(offset, bits.to_le_bytes()).unwrap();
+    }
+    HEAP_CALLS.set(0);
+    let run = compiled
+        .execute_region(
+            &mut frame,
+            HeapAccess {
+                image: &image,
+                heap: &mut heap,
+            },
+            RunState::new(20, 20, 100, 0, 0),
+        )
+        .run;
+    assert_eq!(run.state.instruction, 5);
+    assert!(matches!(
+        run.failure,
+        Some(InstructionFailure::Trap(GuestTrap::NullReference))
+    ));
+    for (offset, bits) in [(20, 7u32), (28, 456), (32, 99)] {
+        assert_eq!(frame.read::<4>(offset).unwrap(), bits.to_le_bytes());
+    }
+    assert_eq!(
+        &heap.read_payload(a, 4, 4).unwrap()[..4],
+        &123u32.to_le_bytes()
+    );
+    if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+        assert_eq!(HEAP_CALLS.get(), 3);
+    }
+}
+
+#[test]
+fn shared_reference_layout_does_not_authorize_null_reads_or_writes() {
+    let image =
+        ExecutionImage::admit(fixtures::two_fields_artifact(true), fixtures::profile()).unwrap();
+    let ty = image.type_id(image.code().fields[0].owner).unwrap();
+    for access in [FIELD_GET + 7, FIELD_SET + 7] {
+        let compiled = fields(
+            &image,
+            &[
+                op(FIELD_SET + 7, 4, 0, 0),
+                op(access, 8, 0, 1),
+                op(JUMP, 1, 0, 0),
+            ],
+        );
+        let mut heap = Heap::new(&image.storage_plan()).unwrap();
+        let receiver = allocate(&mut heap, ty);
+        heap.write_payload(receiver, 4, &[0; 4]).unwrap();
+        let mut arena = backed_arena(16);
+        let mut frame = arena
+            .prepared_frame(FrameReservation {
+                base: 0,
+                byte_len: 16,
+            })
+            .unwrap();
+        frame.jit_bytes().fill(0);
+        for off in [0, 4] {
+            frame.write(off, receiver.to_bits().to_le_bytes()).unwrap();
+        }
+        HEAP_CALLS.set(0);
+        let run = compiled
+            .execute_region(
+                &mut frame,
+                HeapAccess {
+                    image: &image,
+                    heap: &mut heap,
+                },
+                RunState::new(20, 20, 100, 0, 0),
+            )
+            .run;
+        assert_eq!(run.state.instruction, 1);
+        if access == FIELD_GET + 7 {
+            assert!(matches!(
+                run.failure,
+                Some(InstructionFailure::Trap(GuestTrap::NullReference))
+            ));
+        } else {
+            assert!(matches!(
+                run.failure,
+                Some(InstructionFailure::Fault(VmFault::InvalidReference))
+            ));
+        }
+        assert_eq!(HEAP_CALLS.get(), 2);
+        assert_eq!(
+            &heap.read_payload(receiver, 0, 4).unwrap()[..4],
+            &receiver.to_bits().to_le_bytes()
+        );
+    }
+}

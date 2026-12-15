@@ -5,7 +5,9 @@
  */
 //! Bounded reuse of type checks, values and field locations within a native invocation.
 use super::*;
+use crate::execution::{image::ExecutionImage, layout::RuntimeTypeLayout};
 use cranelift_codegen::ir::{Block, StackSlotData, StackSlotKind};
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::mem::{offset_of, size_of};
 // Up to 3.5 KiB for Memo and 512 bytes per assignment kind, shared by
 // all inlined callees and cleared on entry to the native invocation.
@@ -13,7 +15,81 @@ use std::mem::{offset_of, size_of};
 const BANKS: usize = 7;
 const ENTRIES: usize = 64;
 const STRIDE: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    owner: u32,
+    get: u32,
+    offset: u32,
+    bytes: u32,
+}
+
+pub(super) type Layouts = BTreeMap<u32, Layout>;
+
+// A checked full-width load and store require the same field layout.
+// A reference store additionally checks the assigned value.
+fn field_get(op: Operation) -> Option<u32> {
+    match op.opcode {
+        201..=204 | 207 => Some(op.opcode),
+        209..=212 | 215 => Some(op.opcode - FIELD_SET + FIELD_GET),
+        _ => None,
+    }
+}
+
+impl Layout {
+    fn resolve(image: &ExecutionImage, op: Operation) -> Option<Self> {
+        let get = field_get(op)?;
+        let field = image.code().fields.get(op.rhs as usize)?;
+        let RuntimeTypeLayout::Object(layout) = image.type_layout(field.owner)? else {
+            return None;
+        };
+        let offset = field.offset?;
+        // Cranelift load/store displacements are signed 32-bit values.
+        if get != FIELD_GET + u32::from(field.value_type.kind)
+            || offset > i32::MAX as u32
+            || offset.checked_add(reads::read_type(get)?.bytes())? > layout.payload_bytes
+        {
+            return None;
+        }
+        Some(Self {
+            owner: image.type_id(field.owner)?,
+            get,
+            offset,
+            bytes: layout.payload_bytes,
+        })
+    }
+}
+
+impl Plan {
+    // Capture only verified descriptors, never a borrow of the image in a
+    // queued job. All inlined bodies use the same prepared field IDs.
+    pub(super) fn note_layouts(&mut self, image: &ExecutionImage) {
+        let mut fields = Layouts::new();
+        self.collect_layouts(image, &mut fields);
+        let mut counts = BTreeMap::new();
+        for field in fields.values() {
+            *counts.entry(field.owner).or_insert(0) += 1;
+        }
+        fields.retain(|_, field| counts[&field.owner] > 1);
+        self.layouts = fields;
+    }
+
+    fn collect_layouts(&self, image: &ExecutionImage, fields: &mut Layouts) {
+        for &op in self.ops.iter().filter(|&&op| field_get(op).is_some()) {
+            if let Entry::Vacant(slot) = fields.entry(op.rhs) {
+                if let Some(layout) = Layout::resolve(image, op) {
+                    slot.insert(layout);
+                }
+            }
+        }
+        for call in self.calls.iter().flat_map(inline::Call::targets) {
+            call.body.collect_layouts(image, fields);
+        }
+    }
+}
+
 pub(super) struct Memo {
+    layouts: Layouts,
     base: Value,
     keys: Vec<Key>,
     mutable: bool,
@@ -23,6 +99,7 @@ pub(super) struct Miss {
     address: Value,
     done: Block,
     pub site: Option<usize>,
+    layout: Option<Layout>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,38 +108,43 @@ enum Key {
     Test(u32),
     Value(u32, u32),
     Field(u32, u32),
+    Object(u32),
 }
 
 impl Key {
-    fn for_op(op: Operation, mutable: bool) -> Option<Self> {
+    fn for_op(op: Operation, mutable: bool, layouts: &Layouts) -> Option<Self> {
+        if let Some(get) = field_get(op) {
+            if let Some(layout) = layouts.get(&op.rhs).filter(|f| f.get == get) {
+                return Some(Self::Object(layout.owner));
+            }
+            if mutable {
+                return Some(Self::Field(get, op.rhs));
+            }
+        }
         Some(match op.opcode {
             // Null never hits. Successful casts of non-null references agree.
             CAST | CAST_NONNULL => Self::Cast(op.rhs),
             // Negative tests must not supply a proof for a cast.
             IS_TYPE => Self::Test(op.rhs),
-            // A checked full-width numeric load and store require the same
-            // layout. A reference store additionally checks the assigned value.
-            201..=204 | 207 if mutable => Self::Field(op.opcode, op.rhs),
-            209..=212 | 215 if mutable => Self::Field(op.opcode - FIELD_SET + FIELD_GET, op.rhs),
             201 | 203 | 207 if !mutable => Self::Value(op.opcode, op.rhs),
             _ => return None,
         })
     }
 }
 
-fn collect(plan: &Plan, keys: &mut Vec<Key>, mutable: bool, stores_only: bool) {
+fn collect(plan: &Plan, layouts: &Layouts, keys: &mut Vec<Key>, mutable: bool, stores_only: bool) {
     for &op in &plan.ops {
         if stores_only && op.opcode != FIELD_SET + 7 {
             continue;
         }
-        if let Some(k) = Key::for_op(op, mutable) {
+        if let Some(k) = Key::for_op(op, mutable, layouts) {
             if keys.len() < BANKS && !keys.contains(&k) {
                 keys.push(k);
             }
         }
     }
     for call in plan.calls.iter().flat_map(inline::Call::targets) {
-        collect(&call.body, keys, mutable, stores_only);
+        collect(&call.body, layouts, keys, mutable, stores_only);
     }
 }
 
@@ -73,7 +155,7 @@ impl Memo {
     }
 
     pub(super) fn new(
-        plan: &Plan,
+        plan: &mut Plan,
         b: &mut FunctionBuilder<'_>,
         module: &JITModule,
         helpers: &std::collections::BTreeMap<u32, cranelift_module::FuncId>,
@@ -96,10 +178,11 @@ impl Memo {
         if plan.region.is_empty()
             || (plan.region.len() == 1 && !matches!(plan.ops.last()?.opcode, BRANCH | JUMP))
             || !cfg!(all(target_endian = "little", target_pointer_width = "64"))
-            || !(helpers.contains_key(&CAST_NONNULL)
-                || helpers.contains_key(&IS_TYPE)
-                || helpers.contains_key(&(FIELD_SET + 7))
-                || helpers.contains_key(&(ARRAY_STORE + 7)))
+            || (plan.layouts.is_empty()
+                && !(helpers.contains_key(&CAST_NONNULL)
+                    || helpers.contains_key(&IS_TYPE)
+                    || helpers.contains_key(&(FIELD_SET + 7))
+                    || helpers.contains_key(&(ARRAY_STORE + 7))))
         {
             return None;
         }
@@ -107,9 +190,9 @@ impl Memo {
         // An assignment proof requires a location hit as well. Reserve
         // layouts of reference stores before filling the remaining banks.
         if helpers.contains_key(&(FIELD_SET + 7)) {
-            collect(plan, &mut keys, mutable, true);
+            collect(plan, &plan.layouts, &mut keys, mutable, true);
         }
-        collect(plan, &mut keys, mutable, false);
+        collect(plan, &plan.layouts, &mut keys, mutable, false);
         if keys.is_empty() {
             return None;
         }
@@ -118,6 +201,7 @@ impl Memo {
         Some(Self {
             base,
             keys,
+            layouts: std::mem::take(&mut plan.layouts),
             mutable,
         })
     }
@@ -131,9 +215,10 @@ impl Memo {
         available: usize,
         assignment: Option<&Assignment>,
     ) -> Option<Miss> {
-        let k = Key::for_op(op, self.mutable)?;
+        let k = Key::for_op(op, self.mutable, &self.layouts)?;
+        let layout = matches!(k, Key::Object(_)).then(|| self.layouts[&op.rhs]);
         let bank = self.keys.iter().position(|&x| x == k)?;
-        let site = if matches!(k, Key::Field(..)) {
+        let site = if matches!(k, Key::Field(..) | Key::Object(_)) {
             if available >= reads::SLOTS {
                 return None;
             }
@@ -158,17 +243,20 @@ impl Memo {
         let done = b.create_block();
         b.ins().brif(matched, hit, &[], miss, &[]);
         b.switch_to_block(hit);
-        if let Key::Field(get, _) = k {
-            let ty = reads::read_type(get).expect("full-width field");
+        if site.is_some() {
+            let ty = field_get(op)
+                .and_then(reads::read_type)
+                .expect("full-width field");
             // Reload the current arena base. Never carry a raw pointer or
             // mutable payload across a helper, even on an exact tag hit.
             let offset = load(b, address, types::I32, 4);
+            let displacement = layout.map_or(0, |f| f.offset);
             let field = reads::payload_at(b, opaque, offset);
             if op.opcode > FIELD_SET {
                 let value = load(b, base, ty, op.dst);
-                store(b, field, 0, value);
+                store(b, field, displacement, value);
             } else {
-                let value = load(b, field, ty, 0);
+                let value = load(b, field, ty, displacement);
                 if op.opcode == FIELD_GET + 7 {
                     // An alias may have stored null since validation.
                     let present = b.create_block();
@@ -192,6 +280,7 @@ impl Memo {
             address,
             done,
             site,
+            layout,
         })
     }
 }
@@ -201,20 +290,39 @@ impl Miss {
             // Both words must come from the same successfully checked span.
             // A fallback that published no layout must never create a proof.
             let slot = (offset_of!(HeapContext<'_, '_>, spans) + id * size_of::<SpanSlot>()) as u32;
-            (
-                load(
+            let tag = load(
+                b,
+                opaque,
+                types::I32,
+                slot + offset_of!(SpanSlot, receiver) as u32,
+            );
+            let start = load(
+                b,
+                opaque,
+                types::I32,
+                slot + offset_of!(SpanSlot, offset) as u32,
+            );
+            if let Some(layout) = self.layout {
+                // A proof for one field covers its siblings only if the
+                // actual object spans the entire declared owner layout.
+                let bytes = load(
                     b,
                     opaque,
                     types::I32,
-                    slot + offset_of!(SpanSlot, receiver) as u32,
-                ),
-                load(
-                    b,
-                    opaque,
-                    types::I32,
-                    slot + offset_of!(SpanSlot, offset) as u32,
-                ),
-            )
+                    slot + offset_of!(SpanSlot, length) as u32,
+                );
+                let fits = b.ins().icmp_imm_s(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    bytes,
+                    i64::from(layout.bytes),
+                );
+                let zero = b.ins().iconst(types::I32, 0);
+                let tag = b.ins().select(fits, tag, zero);
+                let object = b.ins().iadd_imm_s(start, -i64::from(layout.offset));
+                (tag, object)
+            } else {
+                (tag, start)
+            }
         } else {
             (self.receiver, load(b, base, types::I32, dst))
         };
@@ -327,4 +435,49 @@ fn entry(b: &mut FunctionBuilder<'_>, bank: Value, receiver: Value) -> Value {
     let offset = b.ins().uextend(types::I64, offset);
 
     b.ins().iadd(bank, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::fixtures;
+
+    #[test]
+    fn only_the_verified_field_kind_can_use_an_owner_bank() {
+        let image =
+            ExecutionImage::admit(fixtures::two_fields_artifact(false), fixtures::profile())
+                .unwrap();
+        let read = Operation {
+            opcode: FIELD_GET + 1,
+            dst: 4,
+            lhs: 0,
+            rhs: 0,
+        };
+        let layout = Layout::resolve(&image, read).unwrap();
+        let layouts = Layouts::from([(0, layout)]);
+        assert!(matches!(
+            Key::for_op(read, false, &layouts),
+            Some(Key::Object(_))
+        ));
+        for op in [
+            Operation {
+                opcode: FIELD_GET + 2,
+                ..read
+            },
+            Operation {
+                opcode: FIELD_SET + 7,
+                ..read
+            },
+            Operation {
+                rhs: u32::MAX,
+                ..read
+            },
+        ] {
+            assert!(Layout::resolve(&image, op).is_none());
+            assert!(!matches!(
+                Key::for_op(op, true, &layouts),
+                Some(Key::Object(_))
+            ));
+        }
+    }
 }

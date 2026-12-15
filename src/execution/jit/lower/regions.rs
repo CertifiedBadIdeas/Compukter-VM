@@ -92,6 +92,12 @@ impl Plan {
         entry: usize,
         instruction: usize,
     ) -> Option<Self> {
+        let mut plan = Self::select_region(image, entry, instruction)?;
+        plan.note_layouts(image);
+        Some(plan)
+    }
+
+    fn select_region(image: &ExecutionImage, entry: usize, instruction: usize) -> Option<Self> {
         let mut exits = Vec::new();
         let plan = Self::build_region(image, entry, instruction, SideExits::Discover(&mut exits))?;
         if exits.is_empty() {
@@ -1075,6 +1081,7 @@ fn emit_graph(
 
 #[cfg(test)]
 mod tests {
+    mod layouts;
     mod reference_stores;
     mod stores;
     use super::*;

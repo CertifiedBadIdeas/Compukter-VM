@@ -44,6 +44,7 @@ pub(super) struct Plan {
     required_bytes: u32,
     has_heap: bool,
     packed_arrays: Vec<u32>,
+    layouts: memo::Layouts,
     checked_indices: Vec<usize>,
     #[cfg(test)]
     writes: Vec<Vec<(u32, u32)>>,
@@ -707,7 +708,7 @@ pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<Co
         let state = b.block_params(block)[2];
         let spare = b.block_params(block)[3];
         let values = slots::Cache::new(&plan, &mut b, base);
-        let memo = memo::Memo::new(&plan, &mut b, module, &helpers);
+        let memo = memo::Memo::new(&mut plan, &mut b, module, &helpers);
         let mut emitter = Emitter {
             memo: memo.as_ref(),
             assignments: memo::Assignments::new(&plan, &mut b, module, &helpers),
