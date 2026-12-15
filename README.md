@@ -467,9 +467,9 @@ When the expanded call graph contains field stores, the same bounded table
 can retain type proofs and validated field offsets. It never keeps mutable
 field contents. Numeric reads and writes of the same kind share a layout
 proof. A hit reloads the current arena base and performs the access in
-Guest order. Reference loads recheck null and reference stores still use
-the checked helper for assignability. Loop preheaders keep their dedicated
-span slots. All entries expire on return from native code, before any
+Guest order. Reference loads recheck null. Reference stores require a
+separate proof that the value is assignable to the destination. Loop
+preheaders keep their dedicated span slots. All entries expire on return from native code, before any
 allocation, relocation or restore.
 
 For supported 32-bit operations the compiler gives each computed value an
@@ -574,9 +574,20 @@ The arena base is refreshed after each Rust helper, so no borrowed payload
 address is reused across a helper call. The same receiver can also reuse
 a successful cast or a guarded dispatch decision at the same site.
 
-Only full-width Int, Long, Float and Double stores use the direct path.
-Packed elements, reference stores and cache misses still use checked
-helpers. Reference loads retain their null checks. All proofs expire on
+The direct path supports full-width Int, Long, Float and Double stores
+and guarded reference stores. For references the helper first checks
+assignability, including nullability, and performs the store. Only a
+successful write can admit that reference into the assignment table.
+The generated code compares the full value bits and a nonzero field site
+or the exact array receiver. A field site fixes the declared type even
+across different owners. Array stores still check the receiver and bounds.
+An empty entry cannot admit a null assignment. A lookup never replaces
+the separate layout proof for the destination.
+
+Each native region that uses reference stores reserves one 512-byte
+stack table per destination kind (fields and arrays), shared by inlined
+calls. Collisions and unavailable span slots fall back to checked helpers.
+Packed elements use their existing checked paths. All proofs expire on
 native exit, before allocation or GC can reuse an address.
 Shared code contains no instance addresses or heap packing. A failed callout exits at its exact PC
 with earlier frame and heap writes retained. Allocation, initialization, host

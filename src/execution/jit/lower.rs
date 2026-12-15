@@ -710,6 +710,7 @@ pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<Co
         let memo = memo::Memo::new(&plan, &mut b, module, &helpers);
         let mut emitter = Emitter {
             memo: memo.as_ref(),
+            assignments: memo::Assignments::new(&plan, &mut b, module, &helpers),
             span_sites: Vec::new(),
             base,
             opaque,
@@ -801,6 +802,7 @@ struct Emitter<'a> {
     window: u32,
     plan: &'a Plan,
     memo: Option<&'a memo::Memo>,
+    assignments: memo::Assignments,
     span_sites: Vec<(usize, usize)>,
     next_slot: &'a mut usize,
     module: &'a mut JITModule,
@@ -842,10 +844,16 @@ impl Emitter<'_> {
                 .iter()
                 .find(|&&(at, _)| at == pc)
                 .map(|&(_, id)| id);
+            let assignment = if plan.region.is_empty() {
+                None
+            } else {
+                self.assignments
+                    .probe(b, base, op, reserved.unwrap_or(**next_slot))
+            };
             // A loop preheader reserves its own span for every PC. A
             // cross-site hit here would leave that span permanently cold.
             let miss = if reserved.is_none() {
-                memo.and_then(|m| m.probe(b, base, opaque, op, **next_slot))
+                memo.and_then(|m| m.probe(b, base, opaque, op, **next_slot, assignment.as_ref()))
             } else {
                 None
             };
@@ -873,7 +881,10 @@ impl Emitter<'_> {
                     opaque,
                     op,
                     next_slot,
-                    plan.checked_indices.contains(&pc),
+                    reads::Checks {
+                        checked_index: plan.checked_indices.contains(&pc),
+                        assignment: assignment.as_ref(),
+                    },
                     reserved,
                 )
             };
@@ -893,6 +904,9 @@ impl Emitter<'_> {
             );
             let failed = b.inst_results(call)[0];
             guard(b, failed, 4, pc, exit);
+            if let Some(check) = assignment {
+                check.accept(b);
+            }
             if let Some(proof) = proof {
                 proof.accept(b, opaque);
             }

@@ -7,11 +7,14 @@
 use super::Heap;
 use crate::execution::{
     frame::PreparedFrame,
-    image::ExecutionImage,
+    image::{ExecutionImage, ResolvedValueType},
     layout::{RuntimeTypeLayout, ValueWidth},
-    machine::{prepared_execution::execute_heap_opcode, InstructionFailure},
+    machine::{
+        prepared_execution::{execute_heap_opcode, runtime_value_matches},
+        InstructionFailure,
+    },
     prepared::{Operation, ARRAY_LENGTH, ARRAY_LOAD, ARRAY_STORE, FIELD_GET, FIELD_SET, NON_NULL},
-    value::Ref32,
+    value::{Ref32, RuntimeValue},
     TypeKey,
 };
 
@@ -32,7 +35,7 @@ struct Array {
     start: u32,
     length: u32,
     element: ValueWidth,
-    store_kind: u8,
+    store_type: ResolvedValueType,
 }
 
 #[derive(Clone, Copy)]
@@ -98,7 +101,7 @@ impl<'a> NativeHeap<'a> {
             start: span.start as u32,
             length,
             element,
-            store_kind: image.array_element_type(key)?.kind,
+            store_type: image.array_element_type(key)?,
         };
         self.arrays[1] = self.arrays[0];
         self.arrays[0] = Some(entry);
@@ -113,7 +116,7 @@ impl<'a> NativeHeap<'a> {
         slot: Option<&mut SpanSlot>,
     ) -> Result<(), InstructionFailure> {
         // Decline before any mutation. The general helper preserves the exact
-        // error order, reference assignability checks and packed encodings.
+        // error order when a span, type or value cannot be validated here.
         let done = if OP < ARRAY_LOAD {
             self.try_field::<OP>(op, frame, slot)
         } else if OP & 0xffff <= ARRAY_LENGTH {
@@ -157,6 +160,18 @@ impl<'a> NativeHeap<'a> {
         Some(entry)
     }
 
+    #[inline]
+    fn checked_reference(
+        &self,
+        frame: &PreparedFrame<'_>,
+        src: u32,
+        expected: ResolvedValueType,
+    ) -> Option<u32> {
+        let bits = u32::from_le_bytes(frame.read(src).ok()?);
+        let value = Ref32::from_bits(bits).map_or(RuntimeValue::Null, RuntimeValue::Reference);
+        runtime_value_matches(self.image, self.heap, value, expected).then_some(bits)
+    }
+
     #[inline(always)]
     fn try_field<const OP: u32>(
         &mut self,
@@ -166,7 +181,7 @@ impl<'a> NativeHeap<'a> {
     ) -> Option<()> {
         let store = OP > FIELD_SET;
         let kind = OP - if store { FIELD_SET } else { FIELD_GET };
-        if !matches!(kind, 1..=4 | 7) || (store && kind == 7) {
+        if !matches!(kind, 1..=4 | 7) {
             return None;
         }
         let field = *self.image.code().fields.get(op.rhs as usize)?;
@@ -182,6 +197,18 @@ impl<'a> NativeHeap<'a> {
         }
         let start = (object.start + offset) as usize;
         let range = start..start + width as usize;
+        if store && kind == 7 {
+            let value = self.checked_reference(frame, op.dst, field.value_type)?;
+            self.heap.backing_mut()[range].copy_from_slice(&value.to_le_bytes());
+            if let Some(slot) = slot {
+                *slot = SpanSlot {
+                    receiver: receiver.to_bits(),
+                    length: 1,
+                    offset: start as u32,
+                };
+            }
+            return Some(());
+        }
         if store {
             let bytes = &mut self.heap.backing_mut()[range];
             if width == 4 {
@@ -226,10 +253,6 @@ impl<'a> NativeHeap<'a> {
         slot: Option<&mut SpanSlot>,
     ) -> Option<()> {
         let opcode = OP & 0xffff;
-        // Stores of references require the full runtime assignability check.
-        if opcode == ARRAY_STORE + 7 {
-            return None;
-        }
         let bits = u32::from_le_bytes(frame.read(op.lhs).ok()?);
         let array = self.array(Ref32::from_bits(bits)?)?;
         if opcode == ARRAY_LENGTH {
@@ -253,10 +276,25 @@ impl<'a> NativeHeap<'a> {
         let start = (array.start + index * width) as usize;
         let range = start..start + width as usize;
         use ValueWidth::*;
+        if opcode == ARRAY_STORE + 7 {
+            if array.element != Ref {
+                return None;
+            }
+            let value = self.checked_reference(frame, op.dst, array.store_type)?;
+            self.heap.backing_mut()[range].copy_from_slice(&value.to_le_bytes());
+            if let Some(slot) = slot {
+                *slot = SpanSlot {
+                    receiver: bits,
+                    length: array.length,
+                    offset: array.start,
+                };
+            }
+            return Some(());
+        }
         if opcode > ARRAY_STORE {
             let bytes = &mut self.heap.backing_mut()[range];
             let kind = opcode - ARRAY_STORE;
-            if kind != u32::from(array.store_kind) {
+            if kind != u32::from(array.store_type.kind) {
                 return None;
             }
             match (kind, array.element) {

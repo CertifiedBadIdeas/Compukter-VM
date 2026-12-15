@@ -18,6 +18,11 @@ pub(super) fn read_type(opcode: u32) -> Option<Type> {
     })
 }
 
+pub(super) struct Checks<'a> {
+    pub checked_index: bool,
+    pub assignment: Option<&'a memo::Assignment>,
+}
+
 /// Emit a fast branch to `done`, leaving the builder in the checked slow path.
 /// Each site has one immutable opcode, width and (for fields) field ID. The
 /// slot counter is shared by the whole graph, including nested inline calls.
@@ -27,7 +32,7 @@ pub(super) fn emit(
     opaque: Value,
     op: Operation,
     next: &mut usize,
-    checked_index: bool,
+    checks: Checks<'_>,
     reserved: Option<usize>,
 ) -> Option<(usize, Block)> {
     if (reserved.is_none() && *next >= SLOTS)
@@ -36,9 +41,12 @@ pub(super) fn emit(
         return None;
     }
     let opcode = op.opcode & 0xffff;
-    let write = matches!(opcode, 209..=212 | 225..=228);
+    if matches!(opcode, 215 | 231) && checks.assignment.is_none() {
+        return None;
+    }
+    let write = matches!(opcode, 209..=212 | 215 | 225..=228 | 231);
     let ty = match opcode {
-        209 | 211 | 225 | 227 => types::I32,
+        209 | 211 | 215 | 225 | 227 | 231 => types::I32,
         210 | 212 | 226 | 228 => types::I64,
         _ => read_type(opcode)?,
     };
@@ -56,11 +64,16 @@ pub(super) fn emit(
         id,
         op,
         ty,
-        checked_index,
+        checked_index: checks.checked_index,
     };
     if write {
         let address = access.locate(b, opaque, receiver, index, miss);
         let value = load(b, base, ty, op.dst);
+        if let Some(check) = checks.assignment {
+            let ready = b.create_block();
+            b.ins().brif(check.hit, ready, &[], miss, &[]);
+            b.switch_to_block(ready);
+        }
         store(b, address, 0, value);
     } else {
         let value = access.hit(b, opaque, receiver, index, miss);

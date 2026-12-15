@@ -233,7 +233,7 @@ pub(super) fn reference_type(
     }
 }
 
-pub(super) fn runtime_value_matches(
+pub(in crate::execution) fn runtime_value_matches(
     image: &ExecutionImage,
     heap: &Heap,
     value: RuntimeValue,

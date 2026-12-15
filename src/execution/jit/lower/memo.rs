@@ -7,7 +7,8 @@
 use super::*;
 use cranelift_codegen::ir::{Block, StackSlotData, StackSlotKind};
 use std::mem::{offset_of, size_of};
-// At most 3.5 KiB per invocation, shared by all inlined callees.
+// Up to 3.5 KiB for Memo and 512 bytes per assignment kind, shared by
+// all inlined callees and cleared on entry to the native invocation.
 // A collision evicts an entry. Only the full tag can authorize reuse.
 const BANKS: usize = 7;
 const ENTRIES: usize = 64;
@@ -42,15 +43,18 @@ impl Key {
             // A checked full-width numeric load and store require the same
             // layout. A reference store additionally checks the assigned value.
             201..=204 | 207 if mutable => Self::Field(op.opcode, op.rhs),
-            209..=212 if mutable => Self::Field(op.opcode - FIELD_SET + FIELD_GET, op.rhs),
+            209..=212 | 215 if mutable => Self::Field(op.opcode - FIELD_SET + FIELD_GET, op.rhs),
             201 | 203 | 207 if !mutable => Self::Value(op.opcode, op.rhs),
             _ => return None,
         })
     }
 }
 
-fn collect(plan: &Plan, keys: &mut Vec<Key>, mutable: bool) {
+fn collect(plan: &Plan, keys: &mut Vec<Key>, mutable: bool, stores_only: bool) {
     for &op in &plan.ops {
+        if stores_only && op.opcode != FIELD_SET + 7 {
+            continue;
+        }
         if let Some(k) = Key::for_op(op, mutable) {
             if keys.len() < BANKS && !keys.contains(&k) {
                 keys.push(k);
@@ -58,7 +62,7 @@ fn collect(plan: &Plan, keys: &mut Vec<Key>, mutable: bool) {
         }
     }
     for call in plan.calls.iter().flat_map(inline::Call::targets) {
-        collect(&call.body, keys, mutable);
+        collect(&call.body, keys, mutable, stores_only);
     }
 }
 
@@ -80,7 +84,7 @@ impl Memo {
         // Numeric array loops already have a checked preheader and do not
         // benefit from clearing a field table on every invocation.
         if mutable
-            && (!helpers.keys().any(|&op| matches!(op, 209..=215))
+            && (!helpers.keys().any(|&op| matches!(op, 209..=215 | 231))
                 || !helpers
                     .keys()
                     .all(|&op| read_helper(op) || matches!(op, 209..=215 | 225..=231)))
@@ -92,22 +96,25 @@ impl Memo {
         if plan.region.is_empty()
             || (plan.region.len() == 1 && !matches!(plan.ops.last()?.opcode, BRANCH | JUMP))
             || !cfg!(all(target_endian = "little", target_pointer_width = "64"))
-            || !(helpers.contains_key(&CAST_NONNULL) || helpers.contains_key(&IS_TYPE))
+            || !(helpers.contains_key(&CAST_NONNULL)
+                || helpers.contains_key(&IS_TYPE)
+                || helpers.contains_key(&(FIELD_SET + 7))
+                || helpers.contains_key(&(ARRAY_STORE + 7)))
         {
             return None;
         }
         let mut keys = Vec::new();
-        collect(plan, &mut keys, mutable);
+        // An assignment proof requires a location hit as well. Reserve
+        // layouts of reference stores before filling the remaining banks.
+        if helpers.contains_key(&(FIELD_SET + 7)) {
+            collect(plan, &mut keys, mutable, true);
+        }
+        collect(plan, &mut keys, mutable, false);
+        if keys.is_empty() {
+            return None;
+        }
         let size = keys.len() * ENTRIES * STRIDE;
-        let slot = b.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            size as u32,
-            3,
-        ));
-        let base = b.ins().stack_addr(types::I64, slot, 0);
-        let count = b.ins().iconst(types::I64, size as i64);
-        let zero = b.ins().iconst(types::I8, 0);
-        b.call_memset(module.target_config(), base, zero, count);
+        let base = table(b, module, size);
         Some(Self {
             base,
             keys,
@@ -122,6 +129,7 @@ impl Memo {
         opaque: Value,
         op: Operation,
         available: usize,
+        assignment: Option<&Assignment>,
     ) -> Option<Miss> {
         let k = Key::for_op(op, self.mutable)?;
         let bank = self.keys.iter().position(|&x| x == k)?;
@@ -134,20 +142,17 @@ impl Memo {
             None
         };
         let receiver = load(b, base, types::I32, op.lhs);
-        let low = b.ins().ushr_imm_s(receiver, 4);
-        let high = b.ins().ushr_imm_s(low, ENTRIES.ilog2() as i64);
-        let mixed = b.ins().bxor(low, high);
-        let index = b.ins().band_imm_s(mixed, (ENTRIES - 1) as i64);
-        let offset = b.ins().imul_imm_s(index, STRIDE as i64);
-        let offset = b.ins().uextend(types::I64, offset);
         let bank = b
             .ins()
             .iadd_imm_s(self.base, (bank * ENTRIES * STRIDE) as i64);
-        let address = b.ins().iadd(bank, offset);
+        let address = entry(b, bank, receiver);
         let known = load(b, address, types::I32, 0);
         let same = b.ins().icmp(IntCC::Equal, receiver, known);
         let valid = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);
-        let matched = b.ins().band(same, valid);
+        let mut matched = b.ins().band(same, valid);
+        if op.opcode == FIELD_SET + 7 {
+            matched = b.ins().band(matched, assignment?.hit);
+        }
         let hit = b.create_block();
         let miss = b.create_block();
         let done = b.create_block();
@@ -218,4 +223,108 @@ impl Miss {
         b.ins().jump(self.done, &[]);
         b.switch_to_block(self.done);
     }
+}
+
+fn table(b: &mut FunctionBuilder<'_>, module: &JITModule, size: usize) -> Value {
+    let slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        size as u32,
+        3,
+    ));
+    let base = b.ins().stack_addr(types::I64, slot, 0);
+    let count = b.ins().iconst(types::I64, size as i64);
+    let zero = b.ins().iconst(types::I8, 0);
+    b.call_memset(module.target_config(), base, zero, count);
+
+    base
+}
+
+/// Each key contains the full assigned bits, including zero. The other
+/// word is the fixed field site or the actual array reference. Separate
+/// banks keep these two identity domains disjoint.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Assignments {
+    fields: Option<Value>,
+    arrays: Option<Value>,
+}
+
+pub(super) struct Assignment {
+    address: Value,
+    target: Value,
+    value: Value,
+    pub(super) hit: Value,
+}
+
+impl Assignments {
+    pub(super) fn new(
+        plan: &Plan,
+        b: &mut FunctionBuilder<'_>,
+        module: &JITModule,
+        helpers: &std::collections::BTreeMap<u32, cranelift_module::FuncId>,
+    ) -> Self {
+        if plan.region.is_empty()
+            || !cfg!(all(target_endian = "little", target_pointer_width = "64"))
+        {
+            return Self::default();
+        }
+        let mut bank = |op| {
+            helpers
+                .contains_key(&op)
+                .then(|| table(b, module, ENTRIES * STRIDE))
+        };
+        Self {
+            fields: bank(FIELD_SET + 7),
+            arrays: bank(ARRAY_STORE + 7),
+        }
+    }
+
+    pub(super) fn probe(
+        self,
+        b: &mut FunctionBuilder<'_>,
+        base: Value,
+        op: Operation,
+        site: usize,
+    ) -> Option<Assignment> {
+        if site >= reads::SLOTS {
+            return None;
+        }
+        let (bank, target) = match op.opcode {
+            215 => (self.fields?, b.ins().iconst(types::I32, site as i64 + 1)),
+            231 => (self.arrays?, load(b, base, types::I32, op.lhs)),
+            _ => return None,
+        };
+        let value = load(b, base, types::I32, op.dst);
+        let address = entry(b, bank, value);
+        let known = load(b, address, types::I32, 0);
+        let accepted = load(b, address, types::I32, 4);
+        let same_target = b.ins().icmp(IntCC::Equal, target, known);
+        let same_value = b.ins().icmp(IntCC::Equal, value, accepted);
+        let hit = b.ins().band(same_target, same_value);
+        // Zero cannot be a field site. Array stores still check the nonzero
+        // receiver and the index before computing a payload address.
+        Some(Assignment {
+            address,
+            target,
+            value,
+            hit,
+        })
+    }
+}
+
+impl Assignment {
+    pub(super) fn accept(self, b: &mut FunctionBuilder<'_>) {
+        store(b, self.address, 0, self.target);
+        store(b, self.address, 4, self.value);
+    }
+}
+
+fn entry(b: &mut FunctionBuilder<'_>, bank: Value, receiver: Value) -> Value {
+    let low = b.ins().ushr_imm_s(receiver, 4);
+    let high = b.ins().ushr_imm_s(low, ENTRIES.ilog2() as i64);
+    let mixed = b.ins().bxor(low, high);
+    let index = b.ins().band_imm_s(mixed, (ENTRIES - 1) as i64);
+    let offset = b.ins().imul_imm_s(index, STRIDE as i64);
+    let offset = b.ins().uextend(types::I64, offset);
+
+    b.ins().iadd(bank, offset)
 }

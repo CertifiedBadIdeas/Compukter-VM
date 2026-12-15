@@ -6549,6 +6549,10 @@ fn primitive_array_storage_roundtrip_artifact(
 }
 
 pub(super) fn reference_array_roundtrip_artifact() -> VerifiedArtifact {
+    reference_array_artifact(false)
+}
+
+pub(super) fn reference_array_artifact(extra_store_targets: bool) -> VerifiedArtifact {
     let base = ValueType {
         kind: 7,
         flags: 0,
@@ -6581,7 +6585,17 @@ pub(super) fn reference_array_roundtrip_artifact() -> VerifiedArtifact {
                 element: base,
             },
         ]);
-        artifact.modules[0].declared_types = 4;
+        if extra_store_targets {
+            for element in [ValueType { flags: 1, ..base }, subclass] {
+                artifact.modules[0].types.push(NominalType::Array {
+                    storage: 0,
+                    name: 0,
+                    super_type: None,
+                    element,
+                });
+            }
+        }
+        artifact.modules[0].declared_types = artifact.modules[0].types.len() as u32;
         artifact.modules[0].constants = vec![Constant::I32(0), Constant::I32(1)];
         let function = &mut artifact.modules[0].functions[0];
         function.register_count = 5;

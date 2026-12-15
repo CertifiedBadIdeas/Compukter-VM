@@ -779,6 +779,7 @@ fn emit_call(
         window: call.frame.base + 1,
         plan: &call.body,
         memo: emitter.memo,
+        assignments: emitter.assignments,
         span_sites: Vec::new(),
         next_slot: emitter.next_slot,
         module: emitter.module,
@@ -1074,6 +1075,7 @@ fn emit_graph(
 
 #[cfg(test)]
 mod tests {
+    mod reference_stores;
     mod stores;
     use super::*;
     use crate::execution::{
