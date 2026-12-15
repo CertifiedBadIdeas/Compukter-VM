@@ -472,10 +472,10 @@ the current field's displacement to the payload start. The generated code
 reloads the arena base and performs the access in Guest order.
 
 Regions with stores never cache mutable field contents. Reference loads
-recheck null. Reference stores require a separate proof that the value is
-assignable to the destination. Loop preheaders keep their dedicated span
-slots. All entries expire on return from native code, before any allocation,
-relocation or restore.
+recheck null unless the verified field allows it. Reference stores require
+a separate proof that the value is assignable to the destination. Loop
+preheaders keep their dedicated span slots. All entries expire on return
+from native code, before any allocation, relocation or restore.
 
 For supported 32-bit operations the compiler gives each computed value an
 identity that survives copies. It tracks signed intervals and drops bounds

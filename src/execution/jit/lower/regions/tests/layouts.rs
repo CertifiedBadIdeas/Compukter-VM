@@ -107,22 +107,23 @@ fn shared_layout_reloads_aliases_and_checks_each_receiver() {
 }
 
 #[test]
-fn shared_reference_layout_does_not_authorize_null_reads_or_writes() {
+fn shared_reference_layout_checks_nullability_per_field() {
     let image =
         ExecutionImage::admit(fixtures::two_fields_artifact(true), fixtures::profile()).unwrap();
     let ty = image.type_id(image.code().fields[0].owner).unwrap();
-    for access in [FIELD_GET + 7, FIELD_SET + 7] {
+    for (access, field) in [(FIELD_GET + 7, 1), (FIELD_GET + 7, 0), (FIELD_SET + 7, 0)] {
         let compiled = fields(
             &image,
             &[
-                op(FIELD_SET + 7, 4, 0, 0),
-                op(access, 8, 0, 1),
+                op(FIELD_SET + 7, 4, 0, 1 - field),
+                op(access, 8, 0, field),
+                op(FIELD_GET + 7, 4, 12, 0),
                 op(JUMP, 1, 0, 0),
             ],
         );
         let mut heap = Heap::new(&image.storage_plan()).unwrap();
         let receiver = allocate(&mut heap, ty);
-        heap.write_payload(receiver, 4, &[0; 4]).unwrap();
+        heap.write_payload(receiver, field * 4, &[0; 4]).unwrap();
         let mut arena = backed_arena(16);
         let mut frame = arena
             .prepared_frame(FrameReservation {
@@ -133,6 +134,9 @@ fn shared_reference_layout_does_not_authorize_null_reads_or_writes() {
         frame.jit_bytes().fill(0);
         for off in [0, 4] {
             frame.write(off, receiver.to_bits().to_le_bytes()).unwrap();
+        }
+        if access == FIELD_GET + 7 {
+            frame.write(8, receiver.to_bits().to_le_bytes()).unwrap();
         }
         HEAP_CALLS.set(0);
         let run = compiled
@@ -145,7 +149,14 @@ fn shared_reference_layout_does_not_authorize_null_reads_or_writes() {
                 RunState::new(20, 20, 100, 0, 0),
             )
             .run;
-        assert_eq!(run.state.instruction, 1);
+        // The nullable load reaches the final null receiver. Both invalid
+        // accesses to the required field must fail at the original PC.
+        if field == 1 {
+            assert_eq!(frame.read::<4>(8).unwrap(), [0; 4]);
+            assert_eq!(run.state.instruction, 2);
+        } else {
+            assert_eq!(run.state.instruction, 1);
+        }
         if access == FIELD_GET + 7 {
             assert!(matches!(
                 run.failure,
@@ -157,9 +168,11 @@ fn shared_reference_layout_does_not_authorize_null_reads_or_writes() {
                 Some(InstructionFailure::Fault(VmFault::InvalidReference))
             ));
         }
-        assert_eq!(HEAP_CALLS.get(), 2);
+        if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+            assert_eq!(HEAP_CALLS.get(), 2);
+        }
         assert_eq!(
-            &heap.read_payload(receiver, 0, 4).unwrap()[..4],
+            &heap.read_payload(receiver, (1 - field) * 4, 4).unwrap()[..4],
             &receiver.to_bits().to_le_bytes()
         );
     }

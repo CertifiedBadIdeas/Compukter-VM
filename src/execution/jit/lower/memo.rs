@@ -20,6 +20,7 @@ const STRIDE: usize = 8;
 pub(super) struct Layout {
     owner: u32,
     get: u32,
+    nullable: bool,
     offset: u32,
     bytes: u32,
 }
@@ -53,6 +54,7 @@ impl Layout {
         }
         Some(Self {
             owner: image.type_id(field.owner)?,
+            nullable: field.value_type.nullable,
             get,
             offset,
             bytes: layout.payload_bytes,
@@ -257,7 +259,7 @@ impl Memo {
                 store(b, field, displacement, value);
             } else {
                 let value = load(b, field, ty, displacement);
-                if op.opcode == FIELD_GET + 7 {
+                if op.opcode == FIELD_GET + 7 && !layout.is_some_and(|field| field.nullable) {
                     // An alias may have stored null since validation.
                     let present = b.create_block();
                     b.ins().brif(value, present, &[], miss, &[]);

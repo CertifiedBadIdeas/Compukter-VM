@@ -6327,6 +6327,14 @@ pub(super) fn two_fields_artifact(references: bool) -> VerifiedArtifact {
         value_type: module.fields[0].value_type,
         flags: 1,
     });
+    if references {
+        // Only the second field permits null.
+        module.fields[1].value_type.flags = 1;
+        module.functions[0].values[2].semantic_type.flags = 1;
+        if let NominalType::Function { result, .. } = &mut module.types[0] {
+            result.flags = 1;
+        }
+    }
     for instruction in &mut module.code[block].instructions {
         if let Instruction::FieldGet { field_ref, .. } = instruction {
             *field_ref = 1;
