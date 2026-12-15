@@ -13,7 +13,10 @@ use crate::execution::{
         prepared_execution::{execute_heap_opcode, runtime_value_matches},
         InstructionFailure,
     },
-    prepared::{Operation, ARRAY_LENGTH, ARRAY_LOAD, ARRAY_STORE, FIELD_GET, FIELD_SET, NON_NULL},
+    prepared::{
+        Operation, ARRAY_LENGTH, ARRAY_LOAD, ARRAY_STORE, CAST, CAST_NONNULL, FIELD_GET, FIELD_SET,
+        NON_NULL,
+    },
     value::{Ref32, RuntimeValue},
     TypeKey,
 };
@@ -118,6 +121,18 @@ impl<'a> NativeHeap<'a> {
     ) -> Result<(), InstructionFailure> {
         // Decline before any mutation. The general helper preserves the exact
         // error order when a span, type or value cannot be validated here.
+        // A cast can opportunistically supply a payload span. Failure to
+        // prove storage says nothing about the cast itself (e.g. null or
+        // image references). Preserve the ordinary cast and its exact traps.
+        if matches!(OP, CAST | CAST_NONNULL) {
+            if let Some(slot) = slot {
+                *slot = SpanSlot::default();
+                if self.try_object_cast(op, frame, slot).is_some() {
+                    return Ok(());
+                }
+            }
+            return execute_heap_opcode::<OP>(op, frame, self.image, self.heap);
+        }
         let done = if OP < ARRAY_LOAD {
             self.try_field::<OP>(op, frame, slot)
         } else if OP & 0xffff <= ARRAY_LENGTH {
@@ -129,6 +144,24 @@ impl<'a> NativeHeap<'a> {
             return Ok(());
         }
         execute_heap_opcode::<OP>(op, frame, self.image, self.heap)
+    }
+
+    fn try_object_cast(
+        &mut self,
+        op: Operation,
+        frame: &mut PreparedFrame<'_>,
+        slot: &mut SpanSlot,
+    ) -> Option<()> {
+        let receiver = Ref32::from_bits(u32::from_le_bytes(frame.read(op.lhs).ok()?))?;
+        let owner = self.image.type_key(op.rhs as usize)?;
+        let object = self.object(receiver, owner)?;
+        frame.write(op.dst, receiver.to_bits().to_le_bytes()).ok()?;
+        *slot = SpanSlot {
+            receiver: receiver.to_bits(),
+            length: object.capacity,
+            offset: object.start,
+        };
+        Some(())
     }
 
     #[inline]

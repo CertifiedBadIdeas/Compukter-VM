@@ -471,6 +471,18 @@ type's entire layout. A hit requires the same nonzero receiver and adds
 the current field's displacement to the payload start. The generated code
 reloads the arena base and performs the access in Guest order.
 
+If a cast targets that same declaring type, it shares the field bank.
+Each set stores the last validated receiver, a payload bias and a bitmap
+of validated offsets. The tag and bit together identify the full reference.
+The bias is constant for all managed objects in a heap with the same header
+format. Replacing a tag discards its bitmap. The bank size is unchanged.
+
+A successful cast can publish a checked object span to later field accesses.
+A valid cast without a usable span still succeeds. The consuming field then
+checks its own receiver at its original instruction. A field span can also
+prove a later cast to the same owner. Neither proof authorizes a reference
+assignment or survives a native return.
+
 Within a region, a successful lookup can also supply the payload offset
 directly to later field accesses. Copies and casts preserve the receiver.
 A join retains the offset only when every incoming path supplies the same

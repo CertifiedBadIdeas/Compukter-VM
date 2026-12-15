@@ -317,3 +317,177 @@ fn a_join_requires_the_same_receiver_on_both_paths() {
         }
     }
 }
+
+#[test]
+fn cast_supplies_checked_fields_without_crossing_receiver_or_null_boundaries() {
+    let image =
+        ExecutionImage::admit(fixtures::two_fields_artifact(false), fixtures::profile()).unwrap();
+    let ty = image.type_id(image.code().fields[0].owner).unwrap();
+    let ops = [
+        op(CAST_NONNULL, 16, 0, ty),
+        op(FIELD_GET + 1, 20, 16, 0),
+        op(CAST_NONNULL, 16, 4, ty),
+        op(FIELD_GET + 1, 24, 16, 1),
+        op(CAST_NONNULL, 16, 8, ty),
+        op(FIELD_SET + 1, 24, 16, 0),
+        op(CAST, 16, 12, ty),
+        op(FIELD_GET + 1, 28, 16, 0),
+        op(JUMP, 0, 0, 0),
+    ];
+    let compiled = fields(&image, &ops);
+    use crate::execution::layout::HeaderFormat;
+    let storage = image.storage_plan();
+    for format in [storage.header_format, HeaderFormat::Legacy] {
+        let mut heap = Heap::new(&storage.with_header_format(format)).unwrap();
+        // Same page index, different bits. The third cast must still hit
+        // the first receiver after the second validation.
+        let reservation = heap
+            .reserve(AllocationRequest {
+                type_id: ty,
+                block_bytes: 256,
+            })
+            .unwrap()
+            .unwrap();
+        let a = heap.commit(reservation).unwrap();
+        let b = allocate(&mut heap, ty);
+        heap.write_payload(a, 0, &7u32.to_le_bytes()).unwrap();
+        heap.write_payload(b, 4, &19u32.to_le_bytes()).unwrap();
+        let mut arena = backed_arena(32);
+        let mut frame = arena
+            .prepared_frame(FrameReservation {
+                base: 0,
+                byte_len: 32,
+            })
+            .unwrap();
+        frame.jit_bytes().fill(0);
+        for (off, value) in [
+            (0, a.to_bits()),
+            (4, b.to_bits()),
+            (8, a.to_bits()),
+            (28, 66),
+        ] {
+            frame.write(off, value.to_le_bytes()).unwrap();
+        }
+        HEAP_CALLS.set(0);
+        let run = compiled
+            .execute_region(
+                &mut frame,
+                HeapAccess {
+                    image: &image,
+                    heap: &mut heap,
+                },
+                RunState::new(12, 12, 100, 0, 0),
+            )
+            .run;
+        assert_eq!(frame.read::<4>(28).unwrap(), 66u32.to_le_bytes());
+        assert_eq!(run.state.instruction, 7);
+        assert!(matches!(
+            run.failure,
+            Some(InstructionFailure::Trap(GuestTrap::NullReference))
+        ));
+        assert_eq!(frame.read::<4>(16).unwrap(), [0; 4]);
+        assert_eq!(frame.read::<4>(20).unwrap(), 7u32.to_le_bytes());
+        assert_eq!(frame.read::<4>(24).unwrap(), 19u32.to_le_bytes());
+        assert_eq!(
+            &heap.read_payload(a, 0, 4).unwrap()[..4],
+            &19u32.to_le_bytes()
+        );
+        if cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+            // Two object validations, nullable cast, then the original failing read.
+            assert_eq!(HEAP_CALLS.get(), 4);
+        }
+    }
+}
+
+#[test]
+fn replacing_a_cast_page_never_validates_a_different_object() {
+    let image =
+        ExecutionImage::admit(fixtures::two_fields_artifact(false), fixtures::profile()).unwrap();
+    let owner = image.code().fields[0].owner;
+    let ty = image.type_id(owner).unwrap();
+    assert!(!image.is_assignable(image.type_key(0).unwrap(), owner));
+    let compiled = fields(
+        &image,
+        &[
+            op(CAST_NONNULL, 12, 0, ty),
+            op(FIELD_GET + 1, 16, 12, 0),
+            op(CAST_NONNULL, 12, 4, ty),
+            op(FIELD_GET + 1, 20, 12, 1),
+            op(CAST_NONNULL, 12, 8, ty),
+            op(FIELD_GET + 1, 24, 12, 0),
+            op(JUMP, 0, 0, 0),
+        ],
+    );
+    // The first and wrong-type objects share a page index and bit.
+    // The second valid receiver uses the wrong-type object's page, but
+    // a different bit. Neither a stale tag nor a stale bitmap may hit.
+    for unaligned in [false, true] {
+        let mut heap = Heap::new(&image.storage_plan()).unwrap();
+        let large = heap
+            .reserve(AllocationRequest {
+                type_id: ty,
+                block_bytes: 16384,
+            })
+            .unwrap()
+            .unwrap();
+        let first = heap.commit(large).unwrap();
+        let reservation = heap
+            .reserve(AllocationRequest {
+                type_id: 0,
+                block_bytes: 256,
+            })
+            .unwrap()
+            .unwrap();
+        let wrong = heap.commit(reservation).unwrap();
+        let second = allocate(&mut heap, ty);
+        assert_eq!(wrong.to_bits() - first.to_bits(), 16384);
+        heap.write_payload(first, 0, &31u32.to_le_bytes()).unwrap();
+        heap.write_payload(second, 4, &83u32.to_le_bytes()).unwrap();
+        let mut arena = backed_arena(32);
+        let mut frame = arena
+            .prepared_frame(FrameReservation {
+                base: 0,
+                byte_len: 32,
+            })
+            .unwrap();
+        frame.jit_bytes().fill(0);
+        let invalid = if unaligned {
+            second.to_bits() + 1
+        } else {
+            wrong.to_bits()
+        };
+        for (off, bits) in [
+            (0, first.to_bits()),
+            (4, second.to_bits()),
+            (8, invalid),
+            (24, 77),
+        ] {
+            frame.write(off, bits.to_le_bytes()).unwrap();
+        }
+        let run = compiled
+            .execute_region(
+                &mut frame,
+                HeapAccess {
+                    image: &image,
+                    heap: &mut heap,
+                },
+                RunState::new(12, 12, 100, 0, 0),
+            )
+            .run;
+        assert_eq!(run.state.instruction, 4);
+        if unaligned {
+            assert!(matches!(
+                run.failure,
+                Some(InstructionFailure::Fault(VmFault::InvalidReference))
+            ));
+        } else {
+            assert!(matches!(
+                run.failure,
+                Some(InstructionFailure::Trap(GuestTrap::ClassCast))
+            ));
+        }
+        for (off, bits) in [(12, second.to_bits()), (16, 31), (20, 83), (24, 77)] {
+            assert_eq!(frame.read::<4>(off).unwrap(), bits.to_le_bytes());
+        }
+    }
+}

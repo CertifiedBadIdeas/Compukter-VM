@@ -261,6 +261,11 @@ fn field_sources(plan: &mut Plan, layouts: &memo::Layouts, edges: &[Vec<Option<u
                 live.clear();
                 continue;
             }
+            // The checked cast can supply a span for fields of its target.
+            // Copies below propagate the proof to the destination as well.
+            if matches!(op.opcode, CAST | CAST_NONNULL) {
+                live.entry((op.lhs, op.rhs)).or_insert(pc);
+            }
             if let Some(ty) = memo::declaring_type(layouts, op) {
                 let source = *live.entry((op.lhs, ty)).or_insert(pc);
                 // Reference stores always require a separate assignment proof.

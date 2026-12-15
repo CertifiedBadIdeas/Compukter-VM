@@ -8,6 +8,8 @@ use super::*;
 use crate::execution::{image::ExecutionImage, layout::RuntimeTypeLayout};
 use cranelift_codegen::ir::{Block, StackSlotData, StackSlotKind};
 use std::collections::{btree_map::Entry, BTreeMap};
+mod objects;
+use objects::ObjectSet;
 use std::mem::{offset_of, size_of};
 // Up to 3.5 KiB for Memo and 512 bytes per assignment kind, shared by
 // all inlined callees and cleared on entry to the native invocation.
@@ -120,6 +122,8 @@ pub(super) struct Memo {
     layouts: Layouts,
     base: Value,
     keys: Vec<Key>,
+    // Declaring type ID to minimum payload size for shared cast/field banks.
+    shared: BTreeMap<u32, u32>,
     mutable: bool,
 }
 pub(super) struct Probe<'a> {
@@ -130,14 +134,14 @@ pub(super) struct Probe<'a> {
     pub non_null: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Lookup {
-    receiver: Value,
-    address: Value,
+enum Lookup {
+    Direct { receiver: Value, address: Value },
+    Shared(ObjectSet),
+    Forwarded,
 }
 
 pub(super) struct Miss {
-    lookup: Option<Lookup>,
+    lookup: Lookup,
     done: Block,
     pub site: Option<usize>,
     layout: Option<Layout>,
@@ -173,19 +177,32 @@ impl Key {
     }
 }
 
-fn collect(plan: &Plan, layouts: &Layouts, keys: &mut Vec<Key>, mutable: bool, stores_only: bool) {
+fn collect(
+    plan: &Plan,
+    layouts: &Layouts,
+    keys: &mut Vec<Key>,
+    shared: &mut BTreeMap<u32, u32>,
+    mutable: bool,
+    stores_only: bool,
+) {
     for &op in &plan.ops {
         if stores_only && op.opcode != FIELD_SET + 7 {
             continue;
         }
-        if let Some(k) = Key::for_op(op, mutable, layouts) {
+        if let Some(mut k) = Key::for_op(op, mutable, layouts) {
+            if let Key::Cast(owner) = k {
+                if let Some(layout) = layouts.values().find(|f| f.owner == owner) {
+                    shared.insert(owner, layout.bytes);
+                    k = Key::Object(owner);
+                }
+            }
             if keys.len() < BANKS && !keys.contains(&k) {
                 keys.push(k);
             }
         }
     }
     for call in plan.calls.iter().flat_map(inline::Call::targets) {
-        collect(&call.body, layouts, keys, mutable, stores_only);
+        collect(&call.body, layouts, keys, shared, mutable, stores_only);
     }
 }
 
@@ -228,12 +245,13 @@ impl Memo {
             return None;
         }
         let mut keys = Vec::new();
+        let mut shared = BTreeMap::new();
         // An assignment proof requires a location hit as well. Reserve
         // layouts of reference stores before filling the remaining banks.
         if helpers.contains_key(&(FIELD_SET + 7)) {
-            collect(plan, &plan.layouts, &mut keys, mutable, true);
+            collect(plan, &plan.layouts, &mut keys, &mut shared, mutable, true);
         }
-        collect(plan, &plan.layouts, &mut keys, mutable, false);
+        collect(plan, &plan.layouts, &mut keys, &mut shared, mutable, false);
         if keys.is_empty() {
             return None;
         }
@@ -242,6 +260,7 @@ impl Memo {
         Some(Self {
             base,
             keys,
+            shared,
             layouts: std::mem::take(&mut plan.layouts),
             mutable,
         })
@@ -264,7 +283,7 @@ impl Memo {
         } = probe;
         let k = Key::for_op(op, self.mutable, &self.layouts)?;
         let layout = matches!(k, Key::Object(_)).then(|| self.layouts[&op.rhs]);
-        let bank = self.keys.iter().position(|&x| x == k)?;
+
         if let Some(offset) = source.filter(|_| layout.is_some() && op.opcode != FIELD_SET + 7) {
             // Zero signals that the earlier checked helper could not publish
             // a complete span. Fall back at this operation's own PC.
@@ -273,13 +292,23 @@ impl Memo {
             b.ins().jump(done, &[]);
             b.switch_to_block(miss);
             return Some(Miss {
-                lookup: None,
+                lookup: Lookup::Forwarded,
                 done,
                 site: None,
                 layout: None,
             });
         }
-        let site = if matches!(k, Key::Field(..) | Key::Object(_)) {
+        // A shared bank can validate a cast from a field and vice versa,
+        // even at a join with no single dominating source.
+        let shared = match k {
+            Key::Cast(owner) | Key::Object(owner) => {
+                self.shared.get(&owner).map(|&bytes| (owner, bytes))
+            }
+            _ => None,
+        };
+        let key = shared.map_or(k, |(owner, _)| Key::Object(owner));
+        let bank = self.keys.iter().position(|&x| x == key)?;
+        let site = if matches!(key, Key::Field(..) | Key::Object(_)) {
             if available >= reads::SLOTS {
                 return None;
             }
@@ -291,6 +320,39 @@ impl Memo {
         let bank = b
             .ins()
             .iadd_imm_s(self.base, (bank * ENTRIES * STRIDE) as i64);
+        if let Some((_, bytes)) = shared {
+            let required = if op.opcode == FIELD_SET + 7 {
+                Some(assignment?.hit)
+            } else {
+                None
+            };
+            let (page, miss, done) = ObjectSet::probe(b, bank, receiver, bytes, required);
+            let cast = layout.is_none();
+            if cast {
+                frame.write(b, op.dst, receiver);
+            }
+            if !cast || export {
+                let offset = page.payload(b);
+                if !cast {
+                    emit_field(b, frame, opaque, op, offset, layout, miss);
+                }
+                if export {
+                    b.append_block_param(done, types::I32);
+                    b.ins().jump(done, &[offset.into()]);
+                } else {
+                    b.ins().jump(done, &[]);
+                }
+            } else {
+                b.ins().jump(done, &[]);
+            }
+            b.switch_to_block(miss);
+            return Some(Miss {
+                lookup: Lookup::Shared(page),
+                done,
+                site,
+                layout,
+            });
+        }
         let address = entry(b, bank, receiver);
         let known = load(b, address, types::I32, 0);
         let same = b.ins().icmp(IntCC::Equal, receiver, known);
@@ -327,7 +389,7 @@ impl Memo {
         }
         b.switch_to_block(miss);
         Some(Miss {
-            lookup: Some(Lookup { receiver, address }),
+            lookup: Lookup::Direct { receiver, address },
             done,
             site,
             layout,
@@ -383,10 +445,29 @@ impl Miss {
         opaque: Value,
         dst: u32,
     ) -> Option<Value> {
-        let Some(Lookup { address, receiver }) = self.lookup else {
-            b.ins().jump(self.done, &[]);
-            b.switch_to_block(self.done);
-            return None;
+        let (address, receiver) = match self.lookup {
+            Lookup::Shared(page) => {
+                let start = page.fill(
+                    b,
+                    opaque,
+                    self.site.expect("checked object span"),
+                    self.layout.map_or(0, |f| f.offset),
+                );
+                let result = b.block_params(self.done).first().copied();
+                if result.is_some() {
+                    b.ins().jump(self.done, &[start.into()]);
+                } else {
+                    b.ins().jump(self.done, &[]);
+                }
+                b.switch_to_block(self.done);
+                return result;
+            }
+            Lookup::Direct { address, receiver } => (address, receiver),
+            Lookup::Forwarded => {
+                b.ins().jump(self.done, &[]);
+                b.switch_to_block(self.done);
+                return None;
+            }
         };
         let (tag, value) = if let Some(id) = self.site {
             // Both words must come from the same successfully checked span.
