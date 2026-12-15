@@ -263,7 +263,9 @@ fn field_sources(plan: &mut Plan, layouts: &memo::Layouts, edges: &[Vec<Option<u
             }
             // The checked cast can supply a span for fields of its target.
             // Copies below propagate the proof to the destination as well.
-            if matches!(op.opcode, CAST | CAST_NONNULL) {
+            if matches!(op.opcode, CAST | CAST_NONNULL)
+                && memo::shared_cast_bytes(layouts, op.rhs).is_some()
+            {
                 live.entry((op.lhs, op.rhs)).or_insert(pc);
             }
             if let Some(ty) = memo::declaring_type(layouts, op) {

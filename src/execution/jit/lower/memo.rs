@@ -21,6 +21,7 @@ const STRIDE: usize = 8;
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     owner: u32,
+    shared_cast: bool,
     get: u32,
     nullable: bool,
     offset: u32,
@@ -54,14 +55,27 @@ impl Layout {
         {
             return None;
         }
+        let owner = image.type_id(field.owner)?;
         Some(Self {
-            owner: image.type_id(field.owner)?,
+            owner,
+            shared_cast: image
+                .code()
+                .jit
+                .get()
+                .is_some_and(|jit| jit.diverse_cast(owner)),
             nullable: field.value_type.nullable,
             get,
             offset,
             bytes: layout.payload_bytes,
         })
     }
+}
+
+pub(super) fn shared_cast_bytes(layouts: &Layouts, owner: u32) -> Option<u32> {
+    layouts
+        .values()
+        .find(|f| f.owner == owner && f.shared_cast)
+        .map(|f| f.bytes)
 }
 
 pub(super) fn declaring_type(layouts: &Layouts, op: Operation) -> Option<u32> {
@@ -191,8 +205,8 @@ fn collect(
         }
         if let Some(mut k) = Key::for_op(op, mutable, layouts) {
             if let Key::Cast(owner) = k {
-                if let Some(layout) = layouts.values().find(|f| f.owner == owner) {
-                    shared.insert(owner, layout.bytes);
+                if let Some(bytes) = shared_cast_bytes(layouts, owner) {
+                    shared.insert(owner, bytes);
                     k = Key::Object(owner);
                 }
             }

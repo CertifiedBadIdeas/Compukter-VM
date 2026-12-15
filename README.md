@@ -471,7 +471,13 @@ type's entire layout. A hit requires the same nonzero receiver and adds
 the current field's displacement to the payload start. The generated code
 reloads the arena base and performs the access in Guest order.
 
-If a cast targets that same declaring type, it shares the field bank.
+For a cast targeting the same declaring type, the compiler may share the
+field bank when the interpreter has observed a diverse set of receivers.
+The program's JIT state holds 64 advisory samples of eight bytes each.
+A sample records the target type and a 32-bit bitmap of receiver hashes.
+At least 12 occupied bits qualify a target. Hash and slot collisions can
+reduce coverage. Samples carry no access rights, do not affect accounting
+and are never serialized.
 Each set stores the last validated receiver, a payload bias and a bitmap
 of validated offsets. The tag and bit together identify the full reference.
 The bias is constant for all managed objects in a heap with the same header

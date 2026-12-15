@@ -318,11 +318,20 @@ fn a_join_requires_the_same_receiver_on_both_paths() {
     }
 }
 
+fn warm_cast(image: &ExecutionImage, ty: u32) {
+    let jit = image.code().jit.get_or_init(Default::default);
+    for id in 1..=64 {
+        jit.observe_cast(ty, id * 24);
+    }
+    assert!(jit.diverse_cast(ty));
+}
+
 #[test]
 fn cast_supplies_checked_fields_without_crossing_receiver_or_null_boundaries() {
     let image =
         ExecutionImage::admit(fixtures::two_fields_artifact(false), fixtures::profile()).unwrap();
     let ty = image.type_id(image.code().fields[0].owner).unwrap();
+    warm_cast(&image, ty);
     let ops = [
         op(CAST_NONNULL, 16, 0, ty),
         op(FIELD_GET + 1, 20, 16, 0),
@@ -406,6 +415,7 @@ fn replacing_a_cast_page_never_validates_a_different_object() {
     let owner = image.code().fields[0].owner;
     let ty = image.type_id(owner).unwrap();
     assert!(!image.is_assignable(image.type_key(0).unwrap(), owner));
+    warm_cast(&image, ty);
     let compiled = fields(
         &image,
         &[

@@ -1346,3 +1346,20 @@ fn conditional_callee_preserves_every_cut_through_joins_and_early_returns() {
         }
     }
 }
+
+#[test]
+fn cast_diversity_keeps_repeated_receivers_and_colliding_types_separate() {
+    let jit = JitState::default();
+    let other = jit.cast_sets.len() as u32;
+    for n in 1..=128 {
+        jit.observe_cast(0, 32);
+        jit.observe_cast(other, n * 24);
+    }
+    assert!(!jit.diverse_cast(0));
+    assert!(!jit.diverse_cast(other));
+    for n in 1..=128 {
+        jit.observe_cast(0, n * 24);
+    }
+    assert!(jit.diverse_cast(0));
+    assert!(!jit.diverse_cast(other));
+}

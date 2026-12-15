@@ -121,6 +121,12 @@ pub(in crate::execution) fn execute_heap_opcode<const OPCODE: u32>(
                     return Err(InstructionFailure::Trap(GuestTrap::ClassCast));
                 }
                 write!(op.dst, bits);
+                #[cfg(feature = "baseline-jit")]
+                if OPCODE == 0 && accepted {
+                    if let Some(jit) = image.code().jit.get() {
+                        jit.observe_cast(op.rhs, bits);
+                    }
+                }
             }
         }
         code::ARRAY_LENGTH => {

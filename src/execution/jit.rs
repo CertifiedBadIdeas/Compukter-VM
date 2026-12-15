@@ -64,6 +64,8 @@ pub(super) use calls::record_call;
 #[derive(Debug)]
 pub(super) struct JitState {
     receivers: [ReceiverProfile; 64],
+    // Advisory cast-target samples only. No raw receiver or payload address.
+    cast_sets: [AtomicU64; 64],
     slots: Box<[Slot]>,
     // A decision for each permanent slot, sampled once at its first hot
     // request. Slot progress may later reset when compilation is deferred.
@@ -87,6 +89,7 @@ impl Default for JitState {
     fn default() -> Self {
         Self {
             receivers: std::array::from_fn(|_| ReceiverProfile::default()),
+            cast_sets: std::array::from_fn(|_| AtomicU64::new(0)),
             branch_order: std::array::from_fn(|_| AtomicU8::new(0)),
             slots: (0..SLOTS)
                 .map(|_| Slot {
@@ -132,6 +135,43 @@ impl Default for ReceiverProfile {
 }
 
 impl JitState {
+    // The high half identifies the cast target. The low half is a
+    // conservative lower bound on distinct receivers, bucketed by hash.
+    // Neither a hash collision nor a table collision can inflate the count.
+    // Only the interpreter samples. Generated code never consults this table.
+    pub(super) fn observe_cast(&self, ty: u32, receiver: u32) {
+        let slot = &self.cast_sets[ty as usize % self.cast_sets.len()];
+        let hash = receiver.wrapping_mul(0x9e37_79b9);
+        let bucket = ((hash >> 16) ^ (hash >> 27)) & 31;
+        let bit = 1u64 << bucket;
+        let sample = (u64::from(ty) << 32) | bit;
+        let mut old = slot.load(Ordering::Relaxed);
+        loop {
+            if old != 0 && ((old >> 32) as u32 != ty || old & bit != 0 || Self::diverse(old)) {
+                break;
+            }
+            match slot.compare_exchange_weak(
+                old,
+                old | sample,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(seen) => old = seen,
+            }
+        }
+    }
+
+    fn diverse(sample: u64) -> bool {
+        // Small working sets already fit the single-receiver fast paths.
+        (sample as u32).count_ones() >= 12
+    }
+
+    fn diverse_cast(&self, ty: u32) -> bool {
+        let sample = self.cast_sets[ty as usize % self.cast_sets.len()].load(Ordering::Relaxed);
+        (sample >> 32) as u32 == ty && Self::diverse(sample)
+    }
+
     pub(super) fn observe_receiver(&self, pc: usize, ty: u32) {
         let Ok(site) = u32::try_from(pc) else { return };
         if site == u32::MAX || ty == u32::MAX {
