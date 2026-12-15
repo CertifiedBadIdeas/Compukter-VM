@@ -250,6 +250,7 @@ impl Span {
         b: &mut FunctionBuilder<'_>,
         index: Value,
         count: i64,
+        limit: Option<Value>,
         slow: Block,
     ) -> (Value, Value, Value) {
         let Self { data, length, .. } = *self;
@@ -257,7 +258,11 @@ impl Span {
         // wraparound cannot turn an oversized index into a valid window.
         let first = b.ins().uextend(types::I64, index);
         let end = b.ins().iadd_imm_s(first, count);
-        let bound = b.ins().sextend(types::I64, length);
+        // The entire group must fit both bounds. Keep the logical limit for
+        // the branch and scratch slot even when it exceeds physical length.
+        let logical = limit.unwrap_or(length);
+        let safe = limit.map_or(length, |n| b.ins().smin(length, n));
+        let bound = b.ins().sextend(types::I64, safe);
         let inside = b.ins().icmp(IntCC::SignedLessThanOrEqual, end, bound);
         let hit = b.create_block();
         b.ins().brif(inside, hit, &[], slow, &[]);
@@ -265,7 +270,7 @@ impl Span {
         let delta = b.ins().imul_imm_s(first, 4);
         let addr = b.ins().iadd(data, delta);
         let next = b.ins().ireduce(types::I32, end);
-        (addr, next, length)
+        (addr, next, logical)
     }
 }
 

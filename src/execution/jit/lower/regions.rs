@@ -2307,35 +2307,51 @@ mod tests {
         }
         heap.write_payload(array, 24, &1_i32.to_le_bytes()).unwrap();
 
-        let plan = Plan::region(&image, 3).unwrap();
-        let compiled = compile(plan, Reservation::acquire().unwrap()).unwrap();
         for n in [i32::MIN, 1, 8, 9, 10, 16, 17, 19, 20, i32::MAX] {
-            let mut arena = backed_arena(128);
-            let mut frame = arena
-                .prepared_frame(FrameReservation {
-                    base: 0,
-                    byte_len: 128,
-                })
-                .unwrap();
-            frame.jit_bytes().fill(0);
-            frame
-                .write(receiver, array.to_bits().to_le_bytes())
-                .unwrap();
-            frame.write(limit, n.to_le_bytes()).unwrap();
-            let result = compiled.execute_region(
-                &mut frame,
-                HeapAccess {
-                    image: &image,
-                    heap: &mut heap,
-                },
-                RunState::new(4096, 4096, 4096, 0, 0),
-            );
-            // Enter the body directly. One paid lap executes even for a negative limit.
-            let count = n.clamp(1, 19);
-            assert_eq!(result.run.failure.is_some(), n > 19);
-            assert_eq!(result.run.state.batched, ((count - 1) / 8 * 8) as u64);
-            for (slot, expected) in [(index, count), (acc, count), (limit, n)] {
-                assert_eq!(frame.read::<4>(slot).unwrap(), expected.to_le_bytes());
+            for folded in [false, true] {
+                let mut plan = Plan::region(&image, 3).unwrap();
+                let test = plan.region.iter().find(|r| r.id == 2).unwrap();
+                let bound = &mut plan.ops[test.start + 1];
+                let scratch = bound.dst;
+                if folded {
+                    // The linker may replace a known length by a signed constant.
+                    bound.opcode = IMMEDIATE32;
+                    bound.lhs = n as u32;
+                }
+                let compiled = compile(plan, Reservation::acquire().unwrap()).unwrap();
+                let mut arena = backed_arena(128);
+                let mut frame = arena
+                    .prepared_frame(FrameReservation {
+                        base: 0,
+                        byte_len: 128,
+                    })
+                    .unwrap();
+                frame.jit_bytes().fill(0);
+                frame
+                    .write(receiver, array.to_bits().to_le_bytes())
+                    .unwrap();
+                let incoming = if folded { -123 } else { n };
+                frame.write(limit, incoming.to_le_bytes()).unwrap();
+                let result = compiled.execute_region(
+                    &mut frame,
+                    HeapAccess {
+                        image: &image,
+                        heap: &mut heap,
+                    },
+                    RunState::new(4096, 4096, 4096, 0, 0),
+                );
+                // Enter the body directly. One paid lap executes even for a negative limit.
+                let count = n.clamp(1, 19);
+                assert_eq!(result.run.failure.is_some(), n > 19);
+                assert_eq!(result.run.state.batched, ((count - 1) / 8 * 8) as u64);
+                for (slot, expected) in [
+                    (index, count),
+                    (acc, count),
+                    (limit, incoming),
+                    (scratch, n),
+                ] {
+                    assert_eq!(frame.read::<4>(slot).unwrap(), expected.to_le_bytes());
+                }
             }
         }
     }

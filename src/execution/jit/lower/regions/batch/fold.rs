@@ -11,11 +11,16 @@ pub(super) struct Fold {
     pub(super) pc: usize,
     index: u32,
     acc: u32,
-    limit: Option<u32>,
+    limit: Option<Limit>,
     pub(super) receiver: u32,
     writes: Vec<(u32, Output)>,
     opcode: u32,
     factor: Option<u32>,
+}
+
+enum Limit {
+    Slot(u32),
+    Constant(u32),
 }
 
 // Each distinct live-out slot must be reconstructible after the last lap.
@@ -72,10 +77,11 @@ impl Fold {
             return None;
         }
         // A logical limit may be smaller than the backing array. Accept only
-        // a loop-invariant input or this array's length, never another load.
+        // a loop invariant or this array's length, never another load.
         let limit = match (length, f.nodes[bound]) {
             (Some(id), Read(ARRAY_LENGTH, owner, _)) if id == bound && owner == array => None,
-            (None, Input(slot)) if f.slots.get(&slot) == Some(&bound) => Some(slot),
+            (None, Input(slot)) if f.slots.get(&slot) == Some(&bound) => Some(Limit::Slot(slot)),
+            (None, Const(bits)) => Some(Limit::Constant(bits)),
             _ => return None,
         };
         let (acc, sum, opcode, factor) = f.slots.iter().find_map(|(dst, &id)| {
@@ -158,20 +164,11 @@ impl Fold {
         }
         let frame = emitter.operands();
         let index = frame.read(b, types::I32, self.index);
-        let (addr, next, length) = span.window(b, index, BATCH, slow);
-        // The physical span guard above proves 0 <= next <= i32::MAX.
-        // Check the signed loop limit before reading any element or storing
-        // any result. An oversized limit still traps at the exact scalar PC.
-        let bound = if let Some(slot) = self.limit {
-            let bound = frame.read(b, types::I32, slot);
-            let fits = b.ins().icmp(IntCC::SignedLessThanOrEqual, next, bound);
-            let hit = b.create_block();
-            b.ins().brif(fits, hit, &[], slow, &[]);
-            b.switch_to_block(hit);
-            bound
-        } else {
-            length
-        };
+        let limit = self.limit.as_ref().map(|limit| match *limit {
+            Limit::Slot(slot) => frame.read(b, types::I32, slot),
+            Limit::Constant(bits) => b.ins().iconst(types::I32, i64::from(bits)),
+        });
+        let (addr, next, bound) = span.window(b, index, BATCH, limit, slow);
         let acc = frame.read(b, types::I32, self.acc);
         let value = if let Some(factor) = self.factor {
             // Multiplication between loads makes the order observable.
@@ -219,4 +216,27 @@ impl Fold {
             frame.write(b, dst, bits);
         }
     }
+}
+
+#[test]
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn constant_length_still_selects_the_guarded_reduction() {
+    use crate::execution::fixtures;
+    let image = ExecutionImage::admit(
+        fixtures::jit_integer_reduction_artifact(true, false),
+        fixtures::profile(),
+    )
+    .unwrap();
+    let mut plan = Plan::region(&image, 3).unwrap();
+    let body = &plan.region[0];
+    let test = plan.region.iter().find(|r| r.id == 2).unwrap();
+    assert!(Fold::find(&plan, body, test).is_some());
+    let length = &mut plan.ops[test.start + 1];
+    assert_eq!(length.opcode, ARRAY_LENGTH);
+    length.opcode = IMMEDIATE32;
+    length.lhs = 19;
+    assert!(Fold::find(&plan, body, test).is_some());
 }
