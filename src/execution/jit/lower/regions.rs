@@ -284,6 +284,12 @@ impl Plan {
             && (!result.calls.is_empty() || (connected && result.worth_compiling())))
         .then_some(result)
     }
+    pub(super) fn has_batch(&self) -> bool {
+        self.region
+            .iter()
+            .any(|r| batch::Cycle::find(self, r).is_some() || batch::Graph::find(self, r).is_some())
+    }
+
     pub(super) fn successors(&self) -> Vec<Vec<Option<usize>>> {
         let successors = |index: usize| {
             let last = self.ops[self.region[index].end - 1];
@@ -787,6 +793,7 @@ fn emit_call(
         memo: emitter.memo,
         assignments: emitter.assignments,
         span_sites: Vec::new(),
+        payloads: Default::default(),
         next_slot: emitter.next_slot,
         module: emitter.module,
         helpers: emitter.helpers,

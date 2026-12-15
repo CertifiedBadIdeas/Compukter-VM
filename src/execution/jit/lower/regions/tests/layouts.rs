@@ -177,3 +177,143 @@ fn shared_reference_layout_checks_nullability_per_field() {
         );
     }
 }
+
+fn optimized_fields(ops: &[Operation]) -> Plan {
+    let image =
+        ExecutionImage::admit(fixtures::two_fields_artifact(false), fixtures::profile()).unwrap();
+    let mut plan = Plan::prefix(&simple_code(ops), 0, ops.len()).unwrap();
+    plan.region.push(RegionBlock {
+        id: 0,
+        first_instruction: 0,
+        start: 0,
+        end: ops.len(),
+        cost: 1,
+    });
+    plan.note_layouts(&image);
+    flow::reuse_reads(&mut plan);
+    plan
+}
+
+#[test]
+fn values_survive_only_disjoint_field_writes() {
+    for (field, reuse) in [(0, false), (1, true)] {
+        let plan = optimized_fields(&[
+            op(FIELD_GET + 1, 8, 0, 0),
+            op(COPY32, 12, 0, 0),
+            op(FIELD_SET + 1, 16, 4, field),
+            op(FIELD_GET + 1, 20, 12, 0),
+            // Include both descriptors even when the store overlaps.
+            op(FIELD_GET + 1, 24, 0, 1),
+        ]);
+        assert_eq!(plan.ops[3].opcode == COPY32, reuse);
+        if reuse {
+            assert_eq!(plan.ops[3].lhs, 8);
+        }
+    }
+}
+
+#[test]
+fn layout_proof_survives_copies_but_not_overlapping_writes_or_calls() {
+    for (effect, reuse) in [
+        (op(COPY32, 4, 0, 0), true),
+        (op(COPY32, 4, 8, 0), false),
+        (op(IMMEDIATE64, 0, 0, 0), false),
+        (op(IMMEDIATE32, 6, 0, 0), false),
+        (op(NOP, 0, 0, 0), false),
+        (op(FIELD_SET + 1, 16, 8, 0), true),
+    ] {
+        let plan = optimized_fields(&[
+            op(FIELD_GET + 1, 12, 0, 0),
+            op(COPY32, 4, 0, 0),
+            effect,
+            op(FIELD_GET + 1, 16, 4, 1),
+        ]);
+        assert_eq!(plan.field_sources.get(&3) == Some(&0), reuse);
+    }
+    let plan = optimized_fields(&[
+        op(CAST, 4, 0, 1),
+        op(FIELD_GET + 1, 8, 4, 0),
+        op(FIELD_GET + 1, 12, 0, 1),
+    ]);
+    assert!(!plan.non_null_receivers.contains(&1));
+    assert!(plan.non_null_receivers.contains(&2));
+}
+
+#[test]
+fn a_join_requires_the_same_receiver_on_both_paths() {
+    let image =
+        ExecutionImage::admit(fixtures::two_fields_artifact(false), fixtures::profile()).unwrap();
+    let ty = image.type_id(image.code().fields[0].owner).unwrap();
+    let mut heap = Heap::new(&image.storage_plan()).unwrap();
+    let a = allocate(&mut heap, ty);
+    let b = allocate(&mut heap, ty);
+    for (obj, value) in [(a, 123u32), (b, 456)] {
+        heap.write_payload(obj, 4, &value.to_le_bytes()).unwrap();
+    }
+    for replace in [false, true] {
+        let ops = [
+            op(FIELD_GET + 1, 12, 0, 0),
+            op(BRANCH, 8, 1, 2),
+            op(COPY32, 16, 0, 0),
+            op(JUMP, 3, 0, 0),
+            op(COPY32, 16, if replace { 4 } else { 0 }, 0),
+            op(JUMP, 3, 0, 0),
+            op(FIELD_GET + 1, 20, 16, 1),
+            op(JUMP, 4, 0, 0),
+        ];
+        let build = || {
+            let mut plan = Plan {
+                ops: ops.to_vec(),
+                has_heap: true,
+                required_bytes: 24,
+                writes: vec![vec![]; ops.len()],
+                ..Plan::default()
+            };
+            for id in 0..4 {
+                plan.region.push(RegionBlock {
+                    id,
+                    first_instruction: 0,
+                    start: id * 2,
+                    end: id * 2 + 2,
+                    cost: 1,
+                });
+            }
+            plan.note_layouts(&image);
+            plan
+        };
+        let mut plan = build();
+        flow::reuse_reads(&mut plan);
+        assert_eq!(plan.field_sources.get(&6) == Some(&0), !replace);
+        let compiled = compile(build(), Reservation::acquire().unwrap()).unwrap();
+        for condition in [0u32, 1] {
+            let mut arena = backed_arena(24);
+            let mut frame = arena
+                .prepared_frame(FrameReservation {
+                    base: 0,
+                    byte_len: 24,
+                })
+                .unwrap();
+            for (off, value) in [(0, a.to_bits()), (4, b.to_bits()), (8, condition)] {
+                frame.write(off, value.to_le_bytes()).unwrap();
+            }
+            let run = compiled
+                .execute_region(
+                    &mut frame,
+                    HeapAccess {
+                        image: &image,
+                        heap: &mut heap,
+                    },
+                    RunState::new(20, 20, 100, 0, 0),
+                )
+                .run;
+            assert!(run.failure.is_none());
+            assert_eq!(run.state.attempts, 6);
+            let expected = if replace && condition == 0 {
+                456u32
+            } else {
+                123
+            };
+            assert_eq!(frame.read::<4>(20).unwrap(), expected.to_le_bytes());
+        }
+    }
+}

@@ -185,7 +185,7 @@ impl Flow {
     // an object. Different receiver registers may still name the same
     // object. Only disjoint slot kinds and proven index ranges are safe.
     // This reuses scalar bits only. Runtime span metadata is independent.
-    fn invalidate(&mut self, store: Operation) {
+    fn invalidate(&mut self, store: Operation, layouts: &memo::Layouts) {
         let array = store.opcode > ARRAY_STORE;
         let written = self
             .slots
@@ -196,6 +196,9 @@ impl Flow {
                 continue;
             };
             if code == ARRAY_LENGTH || is_indexed(code) != array {
+                continue;
+            }
+            if !array && memo::disjoint(layouts, code, key as u32, store) {
                 continue;
             }
             if array && self.facts[key].disjoint(written) {

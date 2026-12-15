@@ -54,7 +54,13 @@ impl State {
         self.flow.assume(cond, yes);
     }
 
-    fn step(&mut self, op: &mut Operation, pc: usize, checked: &mut Vec<usize>) -> Option<()> {
+    fn step(
+        &mut self,
+        op: &mut Operation,
+        pc: usize,
+        checked: &mut Vec<usize>,
+        layouts: &memo::Layouts,
+    ) -> Option<()> {
         let code = op.opcode;
         let kind = code & 0xffff;
         if !op.dst.is_multiple_of(4) {
@@ -86,7 +92,7 @@ impl State {
             }
         }
         if matches!(kind, 209..=215 | 225..=231) {
-            self.flow.invalidate(*op);
+            self.flow.invalidate(*op, layouts);
             self.non_null.insert(owner);
             if kind < ARRAY_LOAD {
                 self.stored = match kind {
@@ -169,10 +175,16 @@ impl State {
 }
 
 pub(in super::super) fn reuse_reads(plan: &mut Plan) {
+    let layouts = std::mem::take(&mut plan.layouts);
+    analyze(plan, &layouts);
+    plan.layouts = layouts;
+}
+
+fn analyze(plan: &mut Plan, layouts: &memo::Layouts) {
     for call in &mut plan.calls {
-        reuse_reads(&mut call.body);
+        analyze(&mut call.body, layouts);
         for variant in &mut call.alternatives {
-            reuse_reads(&mut variant.body);
+            analyze(&mut variant.body, layouts);
         }
     }
     if !plan.has_heap || plan.region.is_empty() {
@@ -193,8 +205,20 @@ pub(in super::super) fn reuse_reads(plan: &mut Plan) {
             if matches!(op.opcode, JUMP | BRANCH) {
                 break;
             }
+            if heap_kind(op.opcode).is_some()
+                && state
+                    .flow
+                    .slots
+                    .get(&op.lhs)
+                    .is_some_and(|id| state.non_null.contains(id))
+            {
+                plan.non_null_receivers.push(pc);
+            }
             // Includes calls, wide and unaligned writes and unknown effects.
-            if state.step(op, pc, &mut plan.checked_indices).is_none() {
+            if state
+                .step(op, pc, &mut plan.checked_indices, layouts)
+                .is_none()
+            {
                 state = State::default();
             }
         }
@@ -206,6 +230,79 @@ pub(in super::super) fn reuse_reads(plan: &mut Plan) {
                     out.branch(last.dst, arm == 0);
                 }
                 incoming[next] = Some(out);
+            }
+        }
+    }
+    if !layouts.is_empty() {
+        field_sources(plan, layouts, &edges);
+    }
+}
+
+// Map each live (frame slot, declaring type) to a dominating checked
+// access. Unlike scalar values, payload offsets survive aliased stores.
+fn field_sources(plan: &mut Plan, layouts: &memo::Layouts, edges: &[Vec<Option<usize>>]) {
+    type Sources = BTreeMap<(u32, u32), usize>;
+    let mut incoming: Vec<Option<Sources>> = vec![None; edges.len()];
+    let mut reset = vec![false; edges.len()];
+    for (i, targets) in edges.iter().enumerate() {
+        for &next in targets.iter().flatten() {
+            reset[next] |= next <= i;
+        }
+    }
+    // A batched loop can jump straight to its exit without executing
+    // individual field sites in the normal body.
+    let local = plan.has_batch();
+    for (i, block) in plan.region.iter().enumerate() {
+        let mut live = incoming[i].take().unwrap_or_default();
+        for pc in block.start..block.end {
+            let op = plan.ops[pc];
+            if op.opcode == NOP {
+                // Inlined calls may replace a receiver in their caller.
+                live.clear();
+                continue;
+            }
+            if let Some(ty) = memo::declaring_type(layouts, op) {
+                let source = *live.entry((op.lhs, ty)).or_insert(pc);
+                // Reference stores always require a separate assignment proof.
+                if pc != source && op.opcode != FIELD_SET + 7 {
+                    plan.field_sources.insert(pc, source);
+                    plan.field_sources.insert(source, source);
+                }
+            }
+            let copy = matches!(op.opcode, COPY32 | 25 | CAST | CAST_NONNULL).then(|| {
+                live.iter()
+                    .filter_map(|(&(slot, ty), &src)| {
+                        (slot == op.lhs).then_some(((op.dst, ty), src))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if access::visit(op, &plan.copies, |a| {
+                if a.write {
+                    live.retain(|&(slot, _), _| {
+                        slot.saturating_add(4) <= a.offset
+                            || a.offset.saturating_add(a.ty.bytes()) <= slot
+                    });
+                }
+            })
+            .is_none()
+            {
+                live.clear();
+            } else if let Some(copy) = copy {
+                live.extend(copy);
+            }
+        }
+        if local {
+            continue;
+        }
+        for &next in edges[i].iter().flatten() {
+            if reset[next] {
+                continue;
+            }
+            if let Some(other) = &mut incoming[next] {
+                // A join only keeps a proof that reaches it unchanged on every arm.
+                other.retain(|key, src| live.get(key) == Some(src));
+            } else {
+                incoming[next] = Some(live.clone());
             }
         }
     }

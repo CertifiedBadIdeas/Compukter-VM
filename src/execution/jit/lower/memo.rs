@@ -62,6 +62,32 @@ impl Layout {
     }
 }
 
+pub(super) fn declaring_type(layouts: &Layouts, op: Operation) -> Option<u32> {
+    let get = field_get(op)?;
+    layouts
+        .get(&op.rhs)
+        .filter(|f| f.get == get)
+        .map(|f| f.owner)
+}
+
+// Prepared IDs can be duplicated. Only verified, non-overlapping byte
+// ranges prove disjointness even when two receiver slots alias.
+pub(super) fn disjoint(layouts: &Layouts, code: u32, id: u32, store: Operation) -> bool {
+    let Some(read) = layouts.get(&id).filter(|f| f.get == code) else {
+        return false;
+    };
+    let Some(write) = layouts
+        .get(&store.rhs)
+        .filter(|f| Some(f.get) == field_get(store))
+    else {
+        return false;
+    };
+    let end = |field: &Layout| {
+        field.offset + reads::read_type(field.get).expect("verified field").bytes()
+    };
+    end(read) <= write.offset || end(write) <= read.offset
+}
+
 impl Plan {
     // Capture only verified descriptors, never a borrow of the image in a
     // queued job. All inlined bodies use the same prepared field IDs.
@@ -96,9 +122,22 @@ pub(super) struct Memo {
     keys: Vec<Key>,
     mutable: bool,
 }
-pub(super) struct Miss {
+pub(super) struct Probe<'a> {
+    pub available: usize,
+    pub assignment: Option<&'a Assignment>,
+    pub source: Option<Value>,
+    pub export: bool,
+    pub non_null: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Lookup {
     receiver: Value,
     address: Value,
+}
+
+pub(super) struct Miss {
+    lookup: Option<Lookup>,
     done: Block,
     pub site: Option<usize>,
     layout: Option<Layout>,
@@ -214,12 +253,32 @@ impl Memo {
         base: Value,
         opaque: Value,
         op: Operation,
-        available: usize,
-        assignment: Option<&Assignment>,
+        probe: Probe<'_>,
     ) -> Option<Miss> {
+        let Probe {
+            available,
+            assignment,
+            source,
+            export,
+            non_null,
+        } = probe;
         let k = Key::for_op(op, self.mutable, &self.layouts)?;
         let layout = matches!(k, Key::Object(_)).then(|| self.layouts[&op.rhs]);
         let bank = self.keys.iter().position(|&x| x == k)?;
+        if let Some(offset) = source.filter(|_| layout.is_some() && op.opcode != FIELD_SET + 7) {
+            // Zero signals that the earlier checked helper could not publish
+            // a complete span. Fall back at this operation's own PC.
+            let (miss, done) = paths(b, offset);
+            emit_field(b, base, opaque, op, offset, layout, miss);
+            b.ins().jump(done, &[]);
+            b.switch_to_block(miss);
+            return Some(Miss {
+                lookup: None,
+                done,
+                site: None,
+                layout: None,
+            });
+        }
         let site = if matches!(k, Key::Field(..) | Key::Object(_)) {
             if available >= reads::SLOTS {
                 return None;
@@ -235,37 +294,23 @@ impl Memo {
         let address = entry(b, bank, receiver);
         let known = load(b, address, types::I32, 0);
         let same = b.ins().icmp(IntCC::Equal, receiver, known);
-        let valid = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);
-        let mut matched = b.ins().band(same, valid);
+        let mut matched = if non_null {
+            same
+        } else {
+            let valid = b.ins().icmp_imm_s(IntCC::NotEqual, known, 0);
+            b.ins().band(same, valid)
+        };
         if op.opcode == FIELD_SET + 7 {
             matched = b.ins().band(matched, assignment?.hit);
         }
-        let hit = b.create_block();
-        let miss = b.create_block();
-        let done = b.create_block();
-        b.ins().brif(matched, hit, &[], miss, &[]);
-        b.switch_to_block(hit);
+        let (miss, done) = paths(b, matched);
+        let mut forwarded = None;
         if site.is_some() {
-            let ty = field_get(op)
-                .and_then(reads::read_type)
-                .expect("full-width field");
-            // Reload the current arena base. Never carry a raw pointer or
-            // mutable payload across a helper, even on an exact tag hit.
             let offset = load(b, address, types::I32, 4);
-            let displacement = layout.map_or(0, |f| f.offset);
-            let field = reads::payload_at(b, opaque, offset);
-            if op.opcode > FIELD_SET {
-                let value = load(b, base, ty, op.dst);
-                store(b, field, displacement, value);
-            } else {
-                let value = load(b, field, ty, displacement);
-                if op.opcode == FIELD_GET + 7 && !layout.is_some_and(|field| field.nullable) {
-                    // An alias may have stored null since validation.
-                    let present = b.create_block();
-                    b.ins().brif(value, present, &[], miss, &[]);
-                    b.switch_to_block(present);
-                }
-                store(b, base, op.dst, value);
+            emit_field(b, base, opaque, op, offset, layout, miss);
+            if export && layout.is_some() {
+                b.append_block_param(done, types::I32);
+                forwarded = Some(offset);
             }
         } else {
             let value = if matches!(k, Key::Cast(_)) {
@@ -275,19 +320,74 @@ impl Memo {
             };
             store(b, base, op.dst, value);
         }
-        b.ins().jump(done, &[]);
+        if let Some(offset) = forwarded {
+            b.ins().jump(done, &[offset.into()]);
+        } else {
+            b.ins().jump(done, &[]);
+        }
         b.switch_to_block(miss);
         Some(Miss {
-            receiver,
-            address,
+            lookup: Some(Lookup { receiver, address }),
             done,
             site,
             layout,
         })
     }
 }
+
+fn paths(b: &mut FunctionBuilder<'_>, matched: Value) -> (Block, Block) {
+    let hit = b.create_block();
+    let miss = b.create_block();
+    let done = b.create_block();
+    b.ins().brif(matched, hit, &[], miss, &[]);
+    b.switch_to_block(hit);
+    (miss, done)
+}
+
+fn emit_field(
+    b: &mut FunctionBuilder<'_>,
+    base: Value,
+    opaque: Value,
+    op: Operation,
+    offset: Value,
+    layout: Option<Layout>,
+    miss: Block,
+) {
+    let ty = field_get(op)
+        .and_then(reads::read_type)
+        .expect("full-width field");
+    // Reload the current arena base. Even a proven receiver must see
+    // aliased writes and cannot retain a pointer across a helper.
+    let displacement = layout.map_or(0, |f| f.offset);
+    let field = reads::payload_at(b, opaque, offset);
+    if op.opcode > FIELD_SET {
+        let value = load(b, base, ty, op.dst);
+        store(b, field, displacement, value);
+    } else {
+        let value = load(b, field, ty, displacement);
+        if op.opcode == FIELD_GET + 7 && !layout.is_some_and(|field| field.nullable) {
+            // An alias may have stored null since validation.
+            let present = b.create_block();
+            b.ins().brif(value, present, &[], miss, &[]);
+            b.switch_to_block(present);
+        }
+        store(b, base, op.dst, value);
+    }
+}
+
 impl Miss {
-    pub(super) fn fill(self, b: &mut FunctionBuilder<'_>, base: Value, opaque: Value, dst: u32) {
+    pub(super) fn fill(
+        self,
+        b: &mut FunctionBuilder<'_>,
+        base: Value,
+        opaque: Value,
+        dst: u32,
+    ) -> Option<Value> {
+        let Some(Lookup { address, receiver }) = self.lookup else {
+            b.ins().jump(self.done, &[]);
+            b.switch_to_block(self.done);
+            return None;
+        };
         let (tag, value) = if let Some(id) = self.site {
             // Both words must come from the same successfully checked span.
             // A fallback that published no layout must never create a proof.
@@ -326,12 +426,24 @@ impl Miss {
                 (tag, start)
             }
         } else {
-            (self.receiver, load(b, base, types::I32, dst))
+            (receiver, load(b, base, types::I32, dst))
         };
-        store(b, self.address, 0, tag);
-        store(b, self.address, 4, value);
-        b.ins().jump(self.done, &[]);
+        store(b, address, 0, tag);
+        store(b, address, 4, value);
+        let result = b.block_params(self.done).first().copied();
+        if result.is_some() {
+            // A general helper can succeed without updating the site. Never
+            // forward a stale offset from a different receiver.
+            // The field operation just succeeded, so receiver cannot be zero.
+            let matched = b.ins().icmp(IntCC::Equal, tag, receiver);
+            let zero = b.ins().iconst(types::I32, 0);
+            let offset = b.ins().select(matched, value, zero);
+            b.ins().jump(self.done, &[offset.into()]);
+        } else {
+            b.ins().jump(self.done, &[]);
+        }
         b.switch_to_block(self.done);
+        result
     }
 }
 

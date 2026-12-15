@@ -471,8 +471,16 @@ type's entire layout. A hit requires the same nonzero receiver and adds
 the current field's displacement to the payload start. The generated code
 reloads the arena base and performs the access in Guest order.
 
-Regions with stores never cache mutable field contents. Reference loads
-recheck null unless the verified field allows it. Reference stores require
+Within a region, a successful lookup can also supply the payload offset
+directly to later field accesses. Copies and casts preserve the receiver.
+A join retains the offset only when every incoming path supplies the same
+source. Overlapping frame writes, calls and backedges discard the proof.
+Regions with batched loops limit this reuse to individual blocks. A helper
+that cannot validate the full layout leaves later accesses on the checked
+path. An offset carries no permission to assign a reference.
+
+Regions with stores never cache mutable field contents in the table.
+Reference loads recheck null unless the verified field allows it. Stores require
 a separate proof that the value is assignable to the destination. Loop
 preheaders keep their dedicated span slots. All entries expire on return
 from native code, before any allocation, relocation or restore.
@@ -492,6 +500,8 @@ descriptors. Within a native region, a saved scalar can replace an equivalent
 load while a copy of that value is live. A successful full-width 32-bit
 numeric field write can also supply the next value. Potentially aliased
 writes invalidate cached contents, even when the receiver slots differ.
+Verified non-overlapping field byte ranges preserve independent reads.
+Different field IDs alone cannot prove this because descriptors can recur.
 Array lengths and elements at provably disjoint indices can survive.
 
 Only forward edges to single-predecessor blocks inherit these facts. Calls,

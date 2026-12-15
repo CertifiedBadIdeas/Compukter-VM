@@ -46,6 +46,9 @@ pub(super) struct Plan {
     packed_arrays: Vec<u32>,
     layouts: memo::Layouts,
     checked_indices: Vec<usize>,
+    non_null_receivers: Vec<usize>,
+    // A source maps to itself and each consumer maps to that source.
+    field_sources: std::collections::BTreeMap<usize, usize>,
     #[cfg(test)]
     writes: Vec<Vec<(u32, u32)>>,
 }
@@ -713,6 +716,7 @@ pub(super) fn compile(mut plan: Plan, mut reservation: Reservation) -> Result<Co
             memo: memo.as_ref(),
             assignments: memo::Assignments::new(&plan, &mut b, module, &helpers),
             span_sites: Vec::new(),
+            payloads: Default::default(),
             base,
             opaque,
             spare,
@@ -805,6 +809,7 @@ struct Emitter<'a> {
     memo: Option<&'a memo::Memo>,
     assignments: memo::Assignments,
     span_sites: Vec<(usize, usize)>,
+    payloads: std::collections::BTreeMap<usize, Value>,
     next_slot: &'a mut usize,
     module: &'a mut JITModule,
     helpers: &'a std::collections::BTreeMap<u32, cranelift_module::FuncId>,
@@ -854,7 +859,22 @@ impl Emitter<'_> {
             // A loop preheader reserves its own span for every PC. A
             // cross-site hit here would leave that span permanently cold.
             let miss = if reserved.is_none() {
-                memo.and_then(|m| m.probe(b, base, opaque, op, **next_slot, assignment.as_ref()))
+                memo.and_then(|m| {
+                    let origin = exit.and_then(|_| plan.field_sources.get(&pc));
+                    m.probe(
+                        b,
+                        base,
+                        opaque,
+                        op,
+                        memo::Probe {
+                            available: **next_slot,
+                            assignment: assignment.as_ref(),
+                            source: origin.and_then(|src| self.payloads.get(src).copied()),
+                            export: origin == Some(&pc),
+                            non_null: plan.non_null_receivers.contains(&pc),
+                        },
+                    )
+                })
             } else {
                 None
             };
@@ -912,7 +932,9 @@ impl Emitter<'_> {
                 proof.accept(b, opaque);
             }
             if let Some(miss) = miss {
-                miss.fill(b, base, opaque, op.dst);
+                if let Some(offset) = miss.fill(b, base, opaque, op.dst) {
+                    self.payloads.insert(pc, offset);
+                }
             }
             if let Some((id, done)) = direct {
                 if reserved.is_none() {
