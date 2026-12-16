@@ -137,6 +137,7 @@ struct Send {
 }
 #[derive(Default)]
 struct Endpoint {
+    generation: i64,
     inbox: VecDeque<Frame>,
     receive: Option<Key>,
     interruptible: bool,
@@ -239,9 +240,10 @@ impl Network {
     // The local port can survive the departure of its last neighbor. A daemon
     // must recheck the link even when there have been no mailbox messages.
     fn interrupt_isolated(&mut self, id: u64) {
-        let Some(endpoint) = self.endpoints.get(&id) else {
+        let Some(endpoint) = self.endpoints.get_mut(&id) else {
             return;
         };
+        endpoint.generation = 0;
         if let Some(key) = endpoint.receive.filter(|_| endpoint.interruptible) {
             self.release_read(id, key);
             self.ready
@@ -391,13 +393,19 @@ impl Network {
         match (r.operation, r.arguments.as_ref()) {
             (0, []) => return Some(ReplyValue::Bool(connected)),
             (7, _) => {
-                return Some(ReplyValue::I64(port.map_or(0, |p| {
-                    if connected {
-                        p.segment as i64
-                    } else {
-                        0
-                    }
-                })));
+                if !connected {
+                    return Some(ReplyValue::I64(0));
+                }
+                let endpoint = self.endpoints.get_mut(&id)?;
+                // Restored guests retain deadlines, but a new fleet starts its
+                // clock at zero and can reuse the same numeric segment IDs.
+                // Issue an opaque token once per connection, including reloads.
+                if endpoint.generation == 0 {
+                    use std::hash::{BuildHasher, RandomState};
+                    let token = RandomState::new().hash_one(id) as i64;
+                    endpoint.generation = (token & i64::MAX).max(1);
+                }
+                return Some(ReplyValue::I64(endpoint.generation));
             }
             (3, []) | (5, _) => {
                 return Some(port.map_or_else(
@@ -861,6 +869,31 @@ mod tests {
         packet.extend_from_slice(data);
         call(1, vec![ComputerValue::ByteArray(packet.into())])
     }
+    #[test]
+    fn generation_tracks_live_connection_across_clock_resets() {
+        let generation = |net: &mut Network| {
+            let Some(ReplyValue::I64(token)) =
+                net.request(1, &call(7, vec![ComputerValue::I32(0)]))
+            else {
+                panic!("expected link generation")
+            };
+            token
+        };
+        let mut net = Network::default();
+        net.replace(topology(2, 1, None));
+        let original = generation(&mut net);
+        assert_ne!(original, 0);
+        net.replace(topology(3, 1, None));
+        assert_eq!(original, generation(&mut net));
+        net.replace(topology(1, 1, None));
+        assert_eq!(0, generation(&mut net));
+        net.replace(topology(2, 1, None));
+        assert_ne!(original, generation(&mut net));
+        let mut restored = Network::default();
+        restored.replace(topology(2, 1, None));
+        assert_ne!(original, generation(&mut restored));
+    }
+
     #[test]
     fn directional_setup_then_aim_return_beam() {
         let mut net = Network::default();
