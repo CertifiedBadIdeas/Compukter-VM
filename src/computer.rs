@@ -464,25 +464,36 @@ impl ComputerMachine {
                 return false;
             }
         }
-        self.sessions.iter().enumerate().all(|(index, frame)| {
-            frame.session.fleet_quiescent(|task, request| {
-                let identity = Some((task, request));
-                frame.pending_process == identity
-                    || frame.local.receiving == identity
-                    || frame.pending_terminal_event == identity
-                    || frame.pending_stdio_read == identity
-                    || self.pending_compilation.as_ref().is_some_and(|pending| {
-                        pending.owner_depth == index + 1
-                            && pending.task == task
-                            && pending.request == request
-                    })
-                    || self.redstone.contains_waiter(frame.scope_id, task, request)
-                    || self.external_requests.iter().any(|route| {
-                        route.scope_id == frame.scope_id
-                            && route.task_id == task.get()
-                            && route.internal_id == request.get()
-                    })
-            })
+        // The route check above excludes every outstanding external operation
+        // except validated timers. An unpublished request is local work and can
+        // be retried after adoption just as it can after the next tick.
+        self.sessions
+            .iter()
+            .all(|frame| frame.session.can_transfer_requests())
+    }
+
+    // A session can have no runnable task while its host request still needs
+    // dispatch (for example after a zero-allowance slice). Only known waits
+    // may park the process or be treated as settled for fleet adoption.
+    fn requests_accounted_for(&self, index: usize) -> bool {
+        let frame = &self.sessions[index];
+        frame.session.requests_accounted_for(|task, request| {
+            let identity = Some((task, request));
+            frame.pending_process == identity
+                || frame.local.receiving == identity
+                || frame.pending_terminal_event == identity
+                || frame.pending_stdio_read == identity
+                || self.pending_compilation.as_ref().is_some_and(|pending| {
+                    pending.owner_depth == index + 1
+                        && pending.task == task
+                        && pending.request == request
+                })
+                || self.redstone.contains_waiter(frame.scope_id, task, request)
+                || self.external_requests.iter().any(|route| {
+                    route.scope_id == frame.scope_id
+                        && route.task_id == task.get()
+                        && route.internal_id == request.get()
+                })
         })
     }
 
@@ -7088,6 +7099,54 @@ mod tests {
             }
         }
         assert_eq!(vec![(true, 1), (false, 1)], events);
+    }
+
+    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[test]
+    fn fleet_adoption_distinguishes_unpublished_and_in_flight_requests() {
+        let operations = [OperationSchema::asynchronous(&[], HostValueType::Unit)];
+        let binding = CapabilityBinding::new("app", "entry", 1, 2, &operations);
+        let mut machine = ComputerMachine::start(
+            crate::execution::fixtures::capability_artifact(true, true, 1, 0),
+            profile(),
+            &[binding],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            machine.advance(64, 64, 0).unwrap(),
+            ComputerAdvanceOutcome::WaitingForHostQuota
+        );
+        assert!(machine.fleet_attachable_with_timers(&[]));
+        let _ = external_request(&mut machine);
+        assert!(!machine.fleet_attachable_with_timers(&[]));
+    }
+
+    #[test]
+    fn background_request_survives_exhausted_host_quota() {
+        let artifact = crate::execution::fixtures::capability_artifact(true, true, 1, 0);
+        let operations = [OperationSchema::asynchronous(&[], HostValueType::Unit)];
+        let bindings = [CapabilityBinding::new("app", "entry", 1, 2, &operations)];
+        let mut computer =
+            ComputerMachine::start(artifact.clone(), profile(), &bindings, &[]).unwrap();
+        let parent = external_request(&mut computer);
+        let mut child = ComputerMachine::start(artifact, profile(), &bindings, &[]).unwrap();
+        let mut frame = child.sessions.pop().unwrap();
+        frame.scope_id = 1;
+        frame.local.background = true;
+        computer.sessions.push(frame);
+        computer.local.supervised = true;
+
+        assert_eq!(
+            computer.advance(64, 64, 0).unwrap(),
+            ComputerAdvanceOutcome::WaitingForHostQuota
+        );
+        let request = external_request(&mut computer);
+        assert_eq!(request.scope, 1);
+        assert_ne!(request.id, parent.id);
+        // Once both waits have owners, neither process should keep polling.
+        assert!(!computer.ready_peer());
+        assert_eq!(external_request(&mut computer).id, parent.id);
     }
 
     #[test]

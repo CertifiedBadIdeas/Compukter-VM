@@ -103,13 +103,19 @@ impl core::fmt::Debug for Session {
 
 impl Session {
     #[cfg(feature = "experimental-fleet-scheduler")]
-    pub(crate) fn fleet_quiescent(&self, is_internal: impl Fn(TaskId, RequestId) -> bool) -> bool {
+    pub(crate) fn can_transfer_requests(&self) -> bool {
+        self.preparing_request.is_none() && !self.resuming_host_reference
+    }
+
+    pub(crate) fn requests_accounted_for(
+        &self,
+        is_internal: impl Fn(TaskId, RequestId) -> bool,
+    ) -> bool {
         // Queued replies already belong to the session and resume under the next grant.
         self.pending_requests.requests().iter().all(|request| {
             let identity = request.identity();
             is_internal(identity.task(), identity.request())
-        }) && self.preparing_request.is_none()
-            && !self.resuming_host_reference
+        })
     }
 
     #[cfg(feature = "jit-diagnostics")]

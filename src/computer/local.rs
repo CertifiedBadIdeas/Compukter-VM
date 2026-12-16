@@ -225,6 +225,7 @@ impl ComputerMachine {
         f.pending_process.is_none()
             && (f.local.killed
                 || f.session.has_runnable_work()
+                || !self.requests_accounted_for(index)
                 || ((f.pending_terminal_event.is_some() || f.pending_stdio_read.is_some())
                     && !self.terminal.input_is_empty()))
     }
