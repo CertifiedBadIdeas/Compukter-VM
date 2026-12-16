@@ -187,12 +187,16 @@ impl Network {
             self.endpoints.entry(id).or_default();
         }
         let mut next = next;
-        let same_tree = next.fabric == self.topology.fabric;
+        let affected = self.topology.fabric.affected(&next.fabric);
+        let moved: HashSet<_> = changed
+            .iter()
+            .map(|id| self.topology.ports[id].address)
+            .collect();
         for (segment, group) in &mut next.segments {
             if group.members.len() == 1 && !next.fabric.connected(*segment) {
                 self.interrupt_isolated(*group.members.values().next().unwrap());
             }
-            if !same_tree {
+            if affected.contains(segment) {
                 continue;
             }
             if let Some(old) = self.topology.segments.get_mut(segment) {
@@ -204,10 +208,13 @@ impl Network {
                         .all(|id| self.topology.ports.get(id) == next.ports.get(id))
                 {
                     group.learned = std::mem::take(&mut old.learned);
+                    if !moved.is_empty() {
+                        group.learned.retain(|address, _| !moved.contains(address));
+                    }
                 }
             }
         }
-        self.reconcile_outputs(&next);
+        self.reconcile_outputs(&next, &affected);
         self.topology = next;
     }
 
@@ -1059,6 +1066,19 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_trunk_change_preserves_delivery_and_learning() {
+        let mut net = Network::default();
+        net.replace(cascade(vec![(5, 9), (10, 13)]));
+        net.request(1, &send(3, 1, &[42]));
+        net.advance();
+        net.replace(cascade(vec![(5, 9), (10, 13), (16, 20)]));
+        assert!(net.topology.segments[&2].learned.contains_key(&1));
+        net.advance();
+        net.advance();
+        assert_eq!(net.endpoints[&3].inbox.len(), 1);
+    }
+
+    #[test]
     fn trunk_cut_discards_queued_frames() {
         let mut net = Network::default();
         net.replace(cascade(vec![(5, 9), (10, 13)]));
@@ -1104,7 +1124,7 @@ mod tests {
             .any(|(to, _, v)| *to == 4
                 && matches!(v,ReplyValue::Bytes(b) if b[9]==1 && b[17..]==[2,42])));
         assert_eq!(net.topology.segments[&1].learned.len(), 1);
-        assert_eq!(net.activity[&1], 15);
+        assert_eq!(net.activity[&1], 7);
         net.ready.clear();
         assert!(net.request(2, &send(1, 1, &[24])).is_none());
         net.advance();

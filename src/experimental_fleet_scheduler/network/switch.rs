@@ -9,6 +9,28 @@ pub(super) struct Fabric {
     edges: BTreeMap<Socket, Socket>,
 }
 impl Fabric {
+    // Only invalidate components touching a changed tree edge. Independent
+    // networks keep their in-flight frames and learned addresses.
+    pub(super) fn affected(&self, next: &Self) -> HashSet<u64> {
+        let mut pending = Vec::new();
+        for (old, new) in [(self, next), (next, self)] {
+            for (socket, peer) in &old.edges {
+                if new.edges.get(socket) != Some(peer) {
+                    pending.push(socket.0);
+                }
+            }
+        }
+        let mut affected = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if affected.insert(id) {
+                for tree in [self, next] {
+                    pending.extend(tree.edges.range((id, 1)..=(id, 4)).map(|(_, peer)| peer.0));
+                }
+            }
+        }
+        affected
+    }
+
     pub(super) fn connected(&self, id: u64) -> bool {
         self.edges.range((id, 1)..=(id, 4)).next().is_some()
     }
@@ -95,14 +117,13 @@ impl Relay {
     }
 }
 impl Network {
-    pub(super) fn reconcile_outputs(&mut self, next: &Topology) {
+    pub(super) fn reconcile_outputs(&mut self, next: &Topology, affected: &HashSet<u64>) {
         if self.outputs.is_empty() {
             return;
         }
         let old = &self.topology;
-        let same_tree = old.fabric == next.fabric;
         self.outputs.retain(|socket, q| {
-            let valid = same_tree
+            let valid = !affected.contains(&socket.0)
                 && old.segments.get(&socket.0).map(|s| &s.members)
                     == next.segments.get(&socket.0).map(|s| &s.members);
             q.retain(|r| {
@@ -139,15 +160,16 @@ impl Network {
                 continue;
             }
             let socket = (id, output);
-            if output == input && self.topology.fabric.edges.contains_key(&socket) {
-                continue;
-            }
-            // Observers on the source medium also see the emission.
-            if output == input
-                && !group
-                    .members
-                    .values()
-                    .any(|m| *m != r.origin && self.topology.ports[m].branch == input)
+            // Never reflect a frame onto its incoming trunk. On a shared
+            // access medium other local listeners can hear the source.
+            if self.topology.fabric.edges.contains_key(&socket) {
+                if output == input {
+                    continue;
+                }
+            } else if !group
+                .members
+                .values()
+                .any(|m| *m != r.origin && self.topology.ports[m].branch == output)
             {
                 continue;
             }
