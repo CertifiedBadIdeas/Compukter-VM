@@ -111,7 +111,23 @@ struct Flight {
     to: u64,
     frame: Frame,
 }
+// Service one bounded batch at a time. A partial batch stays with its
+// owner, so cancellation and topology invalidation discard its progress.
+const NIC_RATE: usize = 1024;
+const SWITCH_RATE: usize = 2048;
+fn wire_size(data: usize, frames: usize) -> usize {
+    (data + 18 * frames).max(64 * frames)
+}
+
+#[derive(Default, Clone, Copy)]
+struct Traffic {
+    rx: u16,
+    tx: u16,
+    dropped: u16,
+}
+
 struct Send {
+    sent: usize,
     key: Key,
     targets: Vec<u64>,
     destination: Option<u64>,
@@ -137,6 +153,7 @@ pub(super) struct Network {
     expiry: std::collections::BTreeSet<(u64, u64)>,
     monitors: BTreeMap<u64, Key>,
     outputs: BTreeMap<(u64, u8), VecDeque<Relay>>,
+    traffic: HashMap<u64, [Traffic; 4]>,
     activity: HashMap<u64, u8>,
     flights: BTreeMap<u64, Vec<Flight>>,
     ready: VecDeque<(u64, Key, ReplyValue)>,
@@ -379,13 +396,13 @@ impl Network {
                     } else {
                         0
                     }
-                })))
+                })));
             }
             (3, []) | (5, _) => {
                 return Some(port.map_or_else(
                     || failure("Detached frame port"),
                     |p| ReplyValue::I64(p.address as i64),
-                ))
+                ));
             }
             _ if !connected => return Some(failure("Disconnected frame port")),
             _ => {}
@@ -430,6 +447,7 @@ impl Network {
                 self.tx.insert(
                     id,
                     Send {
+                        sent: 0,
                         key,
                         targets,
                         destination: (b[0] == 1).then_some(address),
@@ -498,6 +516,11 @@ impl Network {
     fn offer(&mut self, f: Flight, receivers: &mut Vec<u64>) {
         let endpoint = self.endpoints.get_mut(&f.to).unwrap();
         if endpoint.inbox.len() == DEPTH {
+            if let Some(port) = self.topology.ports.get(&f.to).filter(|p| !p.directional) {
+                let t = &mut self.traffic.entry(port.segment).or_default()
+                    [port.branch.saturating_sub(1) as usize];
+                t.dropped = t.dropped.saturating_add(1);
+            }
             self.release(f.frame.bytes.len());
             self.dropped += 1;
         } else {
@@ -547,6 +570,7 @@ impl Network {
     }
 
     fn advance(&mut self) {
+        self.traffic.clear();
         self.activity.clear();
         self.tick += 1;
         let mut receivers = Vec::new();
@@ -562,21 +586,51 @@ impl Network {
             .chain(self.tx.range(..self.first))
             .map(|(&id, _)| id)
             .collect();
-        let mut used = HashMap::<(u64, u8), (usize, usize)>::new();
+        let mut used = HashMap::<(u64, u8, bool), (usize, usize)>::new();
         let mut admitted = 0;
         let mut next = None;
         for &id in &order {
             let port = self.topology.ports[&id];
-            let tx = &self.tx[&id];
-            let usage = used.entry((port.segment, port.branch)).or_default();
-            if usage.0 + tx.count > 64 || usage.1 + tx.data.len() > 16384 {
+            let tx = self.tx.get_mut(&id).unwrap();
+            let members = &self.topology.segments[&port.segment].members;
+            let duplex = !port.directional && port.branch == 0 && members.len() == 2;
+            let reverse = duplex && members.first_key_value().unwrap().0 != &port.address;
+            let usage = used
+                .entry((port.segment, port.branch, reverse))
+                .or_default();
+            if usage.0 + tx.count > 64 {
                 next.get_or_insert(id);
                 continue;
+            }
+            if port.branch != 0 || duplex {
+                let total = wire_size(tx.data.len(), tx.count);
+                let bytes = (total - tx.sent).min(NIC_RATE - usage.1);
+                if bytes != 0 {
+                    let index = port.branch.saturating_sub(1) as usize;
+                    let meter = &mut self.traffic.entry(port.segment).or_default()[index];
+                    if reverse {
+                        meter.tx += bytes as u16
+                    } else {
+                        meter.rx += bytes as u16
+                    }
+                    *self.activity.entry(port.segment).or_default() |= 1 << index;
+                    tx.sent += bytes;
+                    usage.1 += bytes;
+                }
+                if tx.sent != total {
+                    next.get_or_insert(id);
+                    continue;
+                }
+            } else {
+                if usage.1 + tx.data.len() > 16384 {
+                    next.get_or_insert(id);
+                    continue;
+                }
+                usage.1 += tx.data.len();
             }
             let tx = self.tx.remove(&id).unwrap();
             if port.branch != 0 {
                 usage.0 += tx.count;
-                usage.1 += tx.data.len();
                 let key = tx.key;
                 self.forward(port.segment, port.branch, Relay::new(id, port.address, tx));
                 self.ready.push_back((id, key, ReplyValue::Unit));
@@ -594,7 +648,6 @@ impl Network {
                 continue;
             }
             usage.0 += tx.count;
-            usage.1 += tx.data.len();
             admitted += copies;
             if tx.targets.is_empty() {
                 self.dropped += tx.count as u64;
@@ -673,6 +726,30 @@ impl FleetScheduler {
             let segment = u64::from_le_bytes(*slot);
             *slot =
                 u64::from(net.activity.get(&segment).copied().unwrap_or_default()).to_le_bytes();
+        }
+    }
+
+    /// One segment mask and four (rx, tx, pending batches, drops) records.
+    pub fn network_traffic(&self, slots: &mut [[u8; 40]]) {
+        let net = self.network.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots {
+            let id = u64::from_le_bytes(slot[..8].try_into().unwrap());
+            slot.fill(0);
+            slot[0] = net.activity.get(&id).copied().unwrap_or_default();
+            if let Some(ports) = net.traffic.get(&id) {
+                for (i, t) in ports.iter().enumerate() {
+                    let depth = net.outputs.get(&(id, i as u8 + 1)).map_or(0, |q| q.len());
+                    let at = 8 + 8 * i;
+                    for (dst, v) in slot[at..at + 8].chunks_exact_mut(2).zip([
+                        t.rx,
+                        t.tx,
+                        depth as u16,
+                        t.dropped,
+                    ]) {
+                        dst.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
         }
     }
 
@@ -832,6 +909,68 @@ mod tests {
         ));
         assert_eq!((net.bytes, net.copies), (0, 0));
     }
+    #[test]
+    fn duplex_serializes_bytes_and_resets_idle_counters() {
+        let mut net = Network::default();
+        net.replace(topology(2, 1, None));
+        for (src, dst) in [(1, 2), (2, 1)] {
+            assert!(net.request(src, &send(dst, 1, &[0; 2020])).is_none());
+        }
+        net.advance();
+        assert_eq!((net.delivered, net.tx.len()), (0, 2));
+        let m = net.traffic[&1][0];
+        assert_eq!((m.rx, m.tx), (1024, 1024));
+        net.advance();
+        assert_eq!(net.delivered, 2);
+        let m = net.traffic[&1][0];
+        assert_eq!((m.rx, m.tx), (1014, 1014));
+        net.advance();
+        assert!(net.traffic.is_empty());
+    }
+
+    #[test]
+    fn saturated_switch_queues_count_drops_and_preserve_reverse_traffic() {
+        let mut net = Network::default();
+        let ports = (1..=4)
+            .map(|id| NetworkPort {
+                machine: id,
+                segment: 1,
+                address: id,
+                delay: 1,
+                directional: false,
+                branch: id as u8,
+            })
+            .collect();
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        // Learn the sink before measuring congestion. Unknown unicast
+        // would initially flood the other three output queues as well.
+        assert!(net.request(4, &send(1, 1, &[1])).is_none());
+        net.advance();
+        net.read(1);
+        for tick in 1..=40 {
+            for id in 1..=3 {
+                assert!(net.request(id, &send(4, 1, &[0; 1006])).is_none());
+            }
+            assert!(net.request(4, &send(1, 1, &[1])).is_none());
+            net.advance();
+            assert_eq!(net.endpoints[&1].inbox.len(), 1);
+            net.read(1);
+            net.read(4);
+            let port = net.traffic[&1][3];
+            assert_eq!((port.rx, port.tx), (64, 1024));
+            if tick == 40 {
+                assert_eq!(net.outputs[&(1, 4)].len(), 63);
+                assert_eq!(port.dropped, 2);
+            }
+        }
+    }
+
     #[test]
     fn rotating_contenders_and_bounded_inbox() {
         let mut net = Network::default();

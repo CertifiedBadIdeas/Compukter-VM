@@ -99,6 +99,7 @@ impl Topology {
 
 #[derive(Clone)]
 pub(super) struct Relay {
+    sent: usize,
     origin: u64,
     source: u64,
     destination: Option<u64>,
@@ -108,6 +109,7 @@ pub(super) struct Relay {
 impl Relay {
     pub(super) fn new(origin: u64, source: u64, tx: Send) -> Self {
         Self {
+            sent: 0,
             origin,
             source,
             destination: tx.destination,
@@ -178,6 +180,8 @@ impl Network {
                 || self.outputs.get(&socket).is_some_and(|q| q.len() >= 64)
             {
                 self.dropped += r.count as u64;
+                let port = &mut self.traffic.entry(id).or_default()[output as usize - 1];
+                port.dropped = port.dropped.saturating_add(r.count as u16);
                 continue;
             }
             self.copies += r.count;
@@ -191,11 +195,28 @@ impl Network {
         for (socket, mut q) in std::mem::take(&mut self.outputs) {
             let (id, output) = socket;
             let (mut frames, mut bytes) = (0, 0);
-            while let Some(r) = q.front() {
-                if frames + r.count > 64
-                    || bytes + r.data.len() > 16384
-                    || *admitted + r.count > COPIES
-                {
+            let peer = self.topology.fabric.edges.get(&socket).copied();
+            let remote_rate = if peer.is_some() {
+                SWITCH_RATE
+            } else {
+                NIC_RATE
+            };
+            let rate = SWITCH_RATE.min(remote_rate);
+            while let Some(r) = q.front_mut() {
+                if frames + r.count > 64 || *admitted + r.count > COPIES || bytes == rate {
+                    break;
+                }
+                let total = wire_size(r.data.len(), r.count);
+                let part = (total - r.sent).min(rate - bytes);
+                self.traffic.entry(id).or_default()[output as usize - 1].tx += part as u16;
+                *self.activity.entry(id).or_default() |= 1 << (output - 1);
+                if let Some((next, input)) = peer {
+                    self.traffic.entry(next).or_default()[input as usize - 1].rx += part as u16;
+                    *self.activity.entry(next).or_default() |= 1 << (input - 1);
+                }
+                bytes += part;
+                r.sent += part;
+                if r.sent != total {
                     break;
                 }
                 let r = q.pop_front().unwrap();
@@ -205,11 +226,9 @@ impl Network {
                     continue;
                 }
                 frames += r.count;
-                bytes += r.data.len();
                 *admitted += r.count;
-                *self.activity.entry(id).or_default() |= 1 << (output - 1);
-                if let Some(&next) = self.topology.fabric.edges.get(&socket) {
-                    arrivals.push((next, r));
+                if let Some(next) = peer {
+                    arrivals.push((next, Relay { sent: 0, ..r }));
                     continue;
                 }
                 let Some(segment) = self.topology.segments.get(&id) else {
@@ -264,6 +283,7 @@ impl Network {
                 }
             }
             if !q.is_empty() {
+                self.traffic.entry(id).or_default();
                 self.outputs.insert(socket, q);
             }
         }

@@ -29,6 +29,17 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
             }
             result
         }
+        6 if packet.len() <= NETWORK_USAGE + 8192 * 40
+            && (packet.len() - NETWORK_USAGE).is_multiple_of(40) =>
+        {
+            let result = fleet.scheduler.network_control(None);
+            if result.is_ok() {
+                fleet
+                    .scheduler
+                    .network_traffic(packet[NETWORK_USAGE..].as_chunks_mut::<40>().0);
+            }
+            result
+        }
         2 | 3 | 5 => {
             let extended = word(0) != 2;
             let trunks = if word(0) == 5 { word(12) as usize } else { 0 };
@@ -133,5 +144,14 @@ mod tests {
         bytes[0] = 1;
         assert_eq!(network_v1(&fleet, &mut bytes), FfiStatus::Ok);
         assert_eq!(bytes[0], 1);
+        let mut slot = [0xff; NETWORK_USAGE + 40];
+        slot[..4].copy_from_slice(&6u32.to_le_bytes());
+        assert_eq!(
+            network_v1(&fleet, &mut slot[..NETWORK_USAGE + 39]),
+            FfiStatus::InvalidArgument
+        );
+        assert_eq!(network_v1(&fleet, &mut slot), FfiStatus::Ok);
+        assert_eq!(slot[0], 2);
+        assert_eq!(slot[NETWORK_USAGE..], [0; 40]);
     }
 }
