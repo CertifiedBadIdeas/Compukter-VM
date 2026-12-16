@@ -119,15 +119,18 @@ impl Relay {
     }
 }
 impl Network {
-    pub(super) fn reconcile_outputs(&mut self, next: &Topology, affected: &HashSet<u64>) {
+    pub(super) fn reconcile_outputs(
+        &mut self,
+        next: &Topology,
+        affected: &HashSet<u64>,
+        rewired: &HashSet<Socket>,
+    ) {
         if self.outputs.is_empty() {
             return;
         }
         let old = &self.topology;
         self.outputs.retain(|socket, q| {
-            let valid = !affected.contains(&socket.0)
-                && old.segments.get(&socket.0).map(|s| &s.members)
-                    == next.segments.get(&socket.0).map(|s| &s.members);
+            let valid = !affected.contains(&socket.0) && !rewired.contains(socket);
             q.retain(|r| {
                 if valid
                     && next.ports.contains_key(&r.origin)
@@ -147,15 +150,17 @@ impl Network {
     pub(super) fn forward(&mut self, id: u64, input: u8, r: Relay) {
         let group = self.topology.segments.get_mut(&id).unwrap();
         if group.learned.len() >= 1024 && !group.learned.contains_key(&r.source) {
-            group.learned.retain(|_, (_, tick)| self.tick - *tick < 600);
+            group
+                .learned
+                .retain(|_, (_, tick, _)| self.tick - *tick < 600);
         }
         if group.learned.len() < 1024 || group.learned.contains_key(&r.source) {
-            group.learned.insert(r.source, (input, self.tick));
+            group.learned.insert(r.source, (input, self.tick, r.origin));
         }
         let learned = r
             .destination
             .and_then(|dst| group.learned.get(&dst))
-            .and_then(|&(branch, when)| (self.tick - when < 600).then_some(branch));
+            .and_then(|&(branch, when, _)| (self.tick - when < 600).then_some(branch));
         *self.activity.entry(id).or_default() |= 1 << (input - 1);
         for output in 1..=4 {
             if learned.is_some_and(|port| port != output && output != input) {

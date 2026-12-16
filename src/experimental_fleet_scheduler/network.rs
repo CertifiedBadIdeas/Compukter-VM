@@ -49,7 +49,8 @@ struct Segment {
     directional: bool,
     members: BTreeMap<u64, u64>,
     switched: bool,
-    learned: HashMap<u64, (u8, u64)>,
+    // Address -> ingress socket, last seen tick, originating NIC.
+    learned: HashMap<u64, (u8, u64, u64)>,
 }
 #[derive(Default)]
 struct Topology {
@@ -205,10 +206,14 @@ impl Network {
         }
         let mut next = next;
         let affected = self.topology.fabric.affected(&next.fabric);
-        let moved: HashSet<_> = changed
-            .iter()
-            .map(|id| self.topology.ports[id].address)
-            .collect();
+        let mut rewired = HashSet::new();
+        for (before, after) in [(&self.topology, &next), (&next, &self.topology)] {
+            for (id, p) in &before.ports {
+                if p.branch != 0 && after.ports.get(id) != Some(p) {
+                    rewired.insert((p.segment, p.branch));
+                }
+            }
+        }
         for (segment, group) in &mut next.segments {
             if group.members.len() == 1 && !next.fabric.connected(*segment) {
                 self.interrupt_isolated(*group.members.values().next().unwrap());
@@ -217,21 +222,17 @@ impl Network {
                 continue;
             }
             if let Some(old) = self.topology.segments.get_mut(segment) {
-                if group.switched
-                    && group.members == old.members
-                    && group
-                        .members
-                        .values()
-                        .all(|id| self.topology.ports.get(id) == next.ports.get(id))
-                {
+                if group.switched && old.switched {
                     group.learned = std::mem::take(&mut old.learned);
-                    if !moved.is_empty() {
-                        group.learned.retain(|address, _| !moved.contains(address));
+                    if !changed.is_empty() {
+                        group
+                            .learned
+                            .retain(|_, (_, _, origin)| changed.binary_search(origin).is_err());
                     }
                 }
             }
         }
-        self.reconcile_outputs(&next, &affected);
+        self.reconcile_outputs(&next, &affected, &rewired);
         self.topology = next;
     }
 
@@ -1202,6 +1203,43 @@ mod tests {
             net.advance();
         }
         assert_eq!(net.endpoints[&2].inbox.len(), 2);
+    }
+
+    #[test]
+    fn unplugging_access_port_preserves_other_queue_and_learning() {
+        let mut net = Network::default();
+        let ports = |count: u64| {
+            Topology::build(NetworkTopology {
+                ports: (1..=count)
+                    .map(|id| NetworkPort {
+                        machine: id,
+                        address: id,
+                        segment: 1,
+                        delay: 1,
+                        branch: id as u8,
+                        directional: false,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        net.replace(ports(4));
+        for id in [3, 4] {
+            net.request(id, &send(1, 1, &[1]));
+            net.advance();
+        }
+        for id in [1, 2] {
+            net.request(id, &send(3, 1, &[0; 1006]));
+        }
+        net.advance();
+        assert_eq!(net.outputs[&(1, 3)].len(), 1);
+        net.replace(ports(3));
+        let table = &net.topology.segments[&1].learned;
+        assert!(table.contains_key(&1) && table.contains_key(&2) && table.contains_key(&3));
+        assert!(!table.contains_key(&4));
+        net.advance();
+        assert_eq!(net.endpoints[&3].inbox.len(), 2);
     }
 
     #[test]
