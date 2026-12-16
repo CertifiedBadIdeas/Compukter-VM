@@ -29,14 +29,16 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
             }
             result
         }
-        2 | 3 => {
-            let extended = word(0) == 3;
+        2 | 3 | 5 => {
+            let extended = word(0) != 2;
+            let trunks = if word(0) == 5 { word(12) as usize } else { 0 };
             let stride = if extended { 40 } else { 32 };
             let ports = word(4) as usize;
             let links = word(8) as usize;
             if ports > if extended { 8192 } else { 4096 }
-                || links > 65536
-                || packet.len() != NETWORK_USAGE + ports * stride + links * 16
+                || trunks > 16384
+                || links > 65536 - trunks
+                || packet.len() != NETWORK_USAGE + ports * stride + (links + trunks) * 16
             {
                 return FfiStatus::InvalidArgument;
             }
@@ -66,6 +68,10 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
             }
             for _ in 0..links {
                 input.links.push((long(offset), long(offset + 8)));
+                offset += 16;
+            }
+            for _ in 0..trunks {
+                input.trunks.push((long(offset), long(offset + 8)));
                 offset += 16;
             }
             fleet.scheduler.network_control(Some(input))

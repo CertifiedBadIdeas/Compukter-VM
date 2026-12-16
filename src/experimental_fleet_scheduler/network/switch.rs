@@ -1,0 +1,252 @@
+//! Learning bridges. Each active egress has a bounded FIFO. A trunk crosses
+//! one bridge per network tick, even if its peer sorts later in the map.
+use super::*;
+use std::sync::Arc;
+
+type Socket = (u64, u8);
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct Fabric {
+    edges: BTreeMap<Socket, Socket>,
+}
+impl Fabric {
+    pub(super) fn connected(&self, id: u64) -> bool {
+        self.edges.range((id, 1)..=(id, 4)).next().is_some()
+    }
+}
+
+fn root(parent: &mut HashMap<u64, u64>, mut node: u64) -> u64 {
+    while parent[&node] != node {
+        let next = parent[&parent[&node]];
+        parent.insert(node, next);
+        node = next;
+    }
+    node
+}
+
+impl Topology {
+    pub(super) fn connect_switches(
+        &mut self,
+        mut trunks: Vec<(u64, u64)>,
+    ) -> Result<(), SubmitError> {
+        if trunks.len() > 16384 {
+            return Err(SubmitError::InvalidInput);
+        }
+        let mut occupied: HashSet<_> = self.ports.values().map(|p| (p.segment, p.branch)).collect();
+        let mut parent = HashMap::new();
+        // Sort by socket identity so snapshot order cannot change the active tree.
+        for (a, b) in &mut trunks {
+            if a > b {
+                std::mem::swap(a, b);
+            }
+        }
+        trunks.sort_unstable();
+        for (a, b) in trunks {
+            let decode = |x: u64| (x >> 2, (x & 3) as u8 + 1);
+            let (left, right) = (decode(a), decode(b));
+            for socket in [left, right] {
+                let id = socket.0;
+                if id == 0 || !occupied.insert(socket) {
+                    return Err(SubmitError::InvalidInput);
+                }
+                let group = self.segments.entry(id).or_insert_with(|| Segment {
+                    delay: 1,
+                    directional: false,
+                    switched: true,
+                    members: BTreeMap::new(),
+                    learned: HashMap::new(),
+                });
+                if !group.switched || group.delay != 1 {
+                    return Err(SubmitError::InvalidInput);
+                }
+                parent.entry(id).or_insert(id);
+            }
+            if parent.len() > 8192 {
+                return Err(SubmitError::InvalidInput);
+            }
+            let x = root(&mut parent, left.0);
+            let y = root(&mut parent, right.0);
+            if x != y {
+                parent.insert(y, x);
+                self.fabric.edges.insert(left, right);
+                self.fabric.edges.insert(right, left);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Relay {
+    origin: u64,
+    source: u64,
+    destination: Option<u64>,
+    count: usize,
+    data: Arc<[u8]>,
+}
+impl Relay {
+    pub(super) fn new(origin: u64, source: u64, tx: Send) -> Self {
+        Self {
+            origin,
+            source,
+            destination: tx.destination,
+            count: tx.count,
+            data: tx.data.into(),
+        }
+    }
+}
+impl Network {
+    pub(super) fn reconcile_outputs(&mut self, next: &Topology) {
+        if self.outputs.is_empty() {
+            return;
+        }
+        let old = &self.topology;
+        let same_tree = old.fabric == next.fabric;
+        self.outputs.retain(|socket, q| {
+            let valid = same_tree
+                && old.segments.get(&socket.0).map(|s| &s.members)
+                    == next.segments.get(&socket.0).map(|s| &s.members);
+            q.retain(|r| {
+                if valid
+                    && next.ports.contains_key(&r.origin)
+                    && next.ports.get(&r.origin) == old.ports.get(&r.origin)
+                {
+                    return true;
+                }
+                self.copies -= r.count;
+                self.bytes -= r.data.len();
+                self.dropped += r.count as u64;
+                false
+            });
+            !q.is_empty()
+        });
+    }
+
+    pub(super) fn forward(&mut self, id: u64, input: u8, r: Relay) {
+        let group = self.topology.segments.get_mut(&id).unwrap();
+        if group.learned.len() >= 1024 && !group.learned.contains_key(&r.source) {
+            group.learned.retain(|_, (_, tick)| self.tick - *tick < 600);
+        }
+        if group.learned.len() < 1024 || group.learned.contains_key(&r.source) {
+            group.learned.insert(r.source, (input, self.tick));
+        }
+        let learned = r
+            .destination
+            .and_then(|dst| group.learned.get(&dst))
+            .and_then(|&(branch, when)| (self.tick - when < 600).then_some(branch));
+        *self.activity.entry(id).or_default() |= 1 << (input - 1);
+        for output in 1..=4 {
+            if learned.is_some_and(|port| port != output && output != input) {
+                continue;
+            }
+            let socket = (id, output);
+            if output == input && self.topology.fabric.edges.contains_key(&socket) {
+                continue;
+            }
+            // Observers on the source medium also see the emission.
+            if output == input
+                && !group
+                    .members
+                    .values()
+                    .any(|m| *m != r.origin && self.topology.ports[m].branch == input)
+            {
+                continue;
+            }
+            if self.copies + r.count > RETAINED
+                || self.bytes + r.data.len() > BYTES
+                || self.outputs.get(&socket).is_some_and(|q| q.len() >= 64)
+            {
+                self.dropped += r.count as u64;
+                continue;
+            }
+            self.copies += r.count;
+            self.bytes += r.data.len();
+            self.outputs.entry(socket).or_default().push_back(r.clone());
+        }
+    }
+
+    pub(super) fn drain_switches(&mut self, admitted: &mut usize, receivers: &mut Vec<u64>) {
+        let mut arrivals = Vec::new();
+        for (socket, mut q) in std::mem::take(&mut self.outputs) {
+            let (id, output) = socket;
+            let (mut frames, mut bytes) = (0, 0);
+            while let Some(r) = q.front() {
+                if frames + r.count > 64
+                    || bytes + r.data.len() > 16384
+                    || *admitted + r.count > COPIES
+                {
+                    break;
+                }
+                let r = q.pop_front().unwrap();
+                self.copies -= r.count;
+                self.bytes -= r.data.len();
+                if !self.topology.ports.contains_key(&r.origin) {
+                    continue;
+                }
+                frames += r.count;
+                bytes += r.data.len();
+                *admitted += r.count;
+                *self.activity.entry(id).or_default() |= 1 << (output - 1);
+                if let Some(&next) = self.topology.fabric.edges.get(&socket) {
+                    arrivals.push((next, r));
+                    continue;
+                }
+                let Some(segment) = self.topology.segments.get(&id) else {
+                    continue;
+                };
+                let local: Vec<_> = segment
+                    .members
+                    .iter()
+                    .filter(|(_, m)| **m != r.origin && self.topology.ports[m].branch == output)
+                    .map(|(&address, &m)| (address, m))
+                    .collect();
+                for (address, to) in local {
+                    if r.data.len() + 18 <= MAX_PACKET && *admitted + r.count <= COPIES {
+                        if let Some(key) = self.monitors.remove(&to) {
+                            let mut data =
+                                vec![if r.destination.is_none() { 2 } else { 1 }, r.count as u8];
+                            data.extend_from_slice(&r.source.to_be_bytes());
+                            data.extend_from_slice(&r.destination.unwrap_or(0).to_be_bytes());
+                            data.extend_from_slice(&r.data);
+                            self.ready
+                                .push_back((to, key, ReplyValue::Bytes(data.into())));
+                            self.cancel_timeout(to);
+                            self.waiting -= 1;
+                            *admitted += r.count;
+                        }
+                    }
+                    if r.destination.is_some_and(|dst| dst != address) {
+                        continue;
+                    }
+                    if self.copies + r.count > RETAINED || self.bytes + r.data.len() > BYTES {
+                        self.dropped += r.count as u64;
+                        continue;
+                    }
+                    let size = r.data.len() / r.count;
+                    for n in 0..r.count {
+                        self.bytes += size;
+                        self.copies += 1;
+                        let frame = Frame {
+                            last: n + 1 == r.count,
+                            source: r.source,
+                            bytes: r.data[n * size..(n + 1) * size].into(),
+                        };
+                        self.offer(
+                            Flight {
+                                from: r.origin,
+                                to,
+                                frame,
+                            },
+                            receivers,
+                        );
+                    }
+                }
+            }
+            if !q.is_empty() {
+                self.outputs.insert(socket, q);
+            }
+        }
+        for ((id, input), r) in arrivals {
+            self.forward(id, input, r);
+        }
+    }
+}

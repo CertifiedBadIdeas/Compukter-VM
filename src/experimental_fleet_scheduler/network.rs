@@ -12,6 +12,9 @@ use super::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+mod switch;
+use switch::{Fabric, Relay};
+
 type Key = (u32, u64);
 // Fleet IDs fit a positive JVM Long. The high bit selects the second physical interface.
 const SECONDARY: u64 = 1 << 63;
@@ -36,6 +39,7 @@ pub struct NetworkPort {
 #[derive(Default)]
 pub struct NetworkTopology {
     pub ports: Vec<NetworkPort>,
+    pub trunks: Vec<(u64, u64)>,
     /// Directed machine pairs supplied by the world's propagation model.
     pub links: Vec<(u64, u64)>,
 }
@@ -49,6 +53,7 @@ struct Segment {
 }
 #[derive(Default)]
 struct Topology {
+    fabric: Fabric,
     ports: HashMap<u64, NetworkPort>,
     segments: HashMap<u64, Segment>,
     links: HashSet<(u64, u64)>,
@@ -91,6 +96,7 @@ impl Topology {
                 return Err(SubmitError::InvalidInput);
             }
         }
+        next.connect_switches(input.trunks)?;
         Ok(next)
     }
 }
@@ -127,8 +133,10 @@ pub(super) struct Network {
     endpoints: HashMap<u64, Endpoint>,
     tx: BTreeMap<u64, Send>,
     waiting: usize,
-    deadlines: BTreeMap<u64, u64>,
+    deadlines: HashMap<u64, u64>,
+    expiry: std::collections::BTreeSet<(u64, u64)>,
     monitors: BTreeMap<u64, Key>,
+    outputs: BTreeMap<(u64, u8), VecDeque<Relay>>,
     activity: HashMap<u64, u8>,
     flights: BTreeMap<u64, Vec<Flight>>,
     ready: VecDeque<(u64, Key, ReplyValue)>,
@@ -179,9 +187,13 @@ impl Network {
             self.endpoints.entry(id).or_default();
         }
         let mut next = next;
+        let same_tree = next.fabric == self.topology.fabric;
         for (segment, group) in &mut next.segments {
-            if group.members.len() == 1 {
+            if group.members.len() == 1 && !next.fabric.connected(*segment) {
                 self.interrupt_isolated(*group.members.values().next().unwrap());
+            }
+            if !same_tree {
+                continue;
             }
             if let Some(old) = self.topology.segments.get_mut(segment) {
                 if group.switched
@@ -195,6 +207,7 @@ impl Network {
                 }
             }
         }
+        self.reconcile_outputs(&next);
         self.topology = next;
     }
 
@@ -212,7 +225,7 @@ impl Network {
     }
 
     fn disconnect(&mut self, id: u64) {
-        self.deadlines.remove(&id);
+        self.cancel_timeout(id);
         if let Some(key) = self.monitors.remove(&id) {
             self.waiting -= 1;
             self.ready
@@ -266,9 +279,10 @@ impl Network {
                 let group = self.topology.segments.get_mut(&port.segment).unwrap();
                 group.members.remove(&port.address);
                 group.learned.remove(&port.address);
-                if group.members.is_empty() {
+                if group.members.is_empty() && !self.topology.fabric.connected(port.segment) {
                     self.topology.segments.remove(&port.segment);
-                } else if group.members.len() == 1 {
+                } else if group.members.len() == 1 && !self.topology.fabric.connected(port.segment)
+                {
                     let survivor = *group.members.values().next().unwrap();
                     self.interrupt_isolated(survivor);
                 }
@@ -288,7 +302,7 @@ impl Network {
     fn cancel_port(&mut self, id: u64, key: Key) {
         if self.monitors.get(&id) == Some(&key) {
             self.monitors.remove(&id);
-            self.deadlines.remove(&id);
+            self.cancel_timeout(id);
             self.waiting -= 1;
         }
         if self.tx.get(&id).is_some_and(|s| s.key == key) {
@@ -306,7 +320,7 @@ impl Network {
             return false;
         }
         endpoint.receive = None;
-        self.deadlines.remove(&port);
+        self.cancel_timeout(port);
         self.waiting -= 1;
         true
     }
@@ -345,7 +359,10 @@ impl Network {
             _ => return invalid(),
         };
         let port = self.topology.ports.get(&id);
-        let connected = port.is_some_and(|p| self.topology.segments[&p.segment].members.len() >= 2);
+        let connected = port.is_some_and(|p| {
+            self.topology.segments[&p.segment].members.len() >= 2
+                || self.topology.fabric.connected(p.segment)
+        });
         match (r.operation, r.arguments.as_ref()) {
             (0, []) => return Some(ReplyValue::Bool(connected)),
             (7, _) => {
@@ -385,6 +402,8 @@ impl Network {
                 let port = self.topology.ports[&id];
                 let peers = &self.topology.segments[&port.segment].members;
                 let targets = match b[0] {
+                    1 if port.branch != 0 => Vec::new(),
+                    2 if port.branch != 0 && address == 0 && count == 1 => Vec::new(),
                     1 => peers
                         .get(&address)
                         .copied()
@@ -428,6 +447,7 @@ impl Network {
                         return Some(ReplyValue::Bytes(Box::default()));
                     }
                     self.deadlines.insert(id, self.tick + timeout as u64);
+                    self.expiry.insert((self.tick + timeout as u64, id));
                 }
                 if monitor {
                     self.monitors.insert(id, key);
@@ -485,19 +505,8 @@ impl Network {
     /// Capture one emission on the local cable. The address table is learned only
     /// from sources. Neither topology membership nor a monitor teaches a switch.
     fn transmit(&mut self, id: u64, port: NetworkPort, tx: &Send, admitted: &mut usize) {
-        let group = self.topology.segments.get_mut(&port.segment).unwrap();
-        let learned = if group.switched {
-            group.learned.insert(port.address, (port.branch, self.tick));
-            tx.destination
-                .and_then(|dst| group.learned.get(&dst))
-                .and_then(|&(branch, when)| (self.tick - when < 600).then_some(branch))
-        } else {
-            None
-        };
-        if group.switched {
-            // Include ingress. Unknown unicast and broadcast flood all four ports.
-            let mask = learned.map_or(15, |branch| (1 << (branch - 1)) | (1 << (port.branch - 1)));
-            *self.activity.entry(port.segment).or_default() |= mask;
+        if !port.directional {
+            self.activity.insert(port.segment, 1);
         }
         if self.monitors.is_empty() || port.directional {
             return;
@@ -508,10 +517,7 @@ impl Network {
                 break;
             }
             let target = self.topology.ports[&listener];
-            if listener == id
-                || target.segment != port.segment
-                || (target.branch != port.branch && learned.is_some_and(|b| b != target.branch))
-            {
+            if listener == id || target.segment != port.segment {
                 continue;
             }
             if tx.data.len() + 18 > MAX_PACKET {
@@ -527,7 +533,7 @@ impl Network {
             heard.push(listener);
         }
         for listener in heard {
-            self.deadlines.remove(&listener);
+            self.cancel_timeout(listener);
             self.monitors.remove(&listener);
             self.waiting -= 1;
         }
@@ -561,6 +567,14 @@ impl Network {
                 continue;
             }
             let tx = self.tx.remove(&id).unwrap();
+            if port.branch != 0 {
+                usage.0 += tx.count;
+                usage.1 += tx.data.len();
+                let key = tx.key;
+                self.forward(port.segment, port.branch, Relay::new(id, port.address, tx));
+                self.ready.push_back((id, key, ReplyValue::Unit));
+                continue;
+            }
             let copies = tx.count * tx.targets.len().max(1);
             let bytes = tx.data.len() * tx.targets.len();
             if admitted + copies > COPIES
@@ -610,20 +624,22 @@ impl Network {
             }
             self.ready.push_back((id, tx.key, ReplyValue::Unit));
         }
+        self.drain_switches(&mut admitted, &mut receivers);
         if let Some(&first) = order.first() {
             self.first = next.unwrap_or(first.wrapping_add(1));
         }
         for id in receivers {
-            self.deadlines.remove(&id);
+            self.cancel_timeout(id);
             let key = self.endpoints.get_mut(&id).unwrap().receive.take().unwrap();
             self.waiting -= 1;
             let value = self.read(id);
             self.ready.push_back((id, key, value));
         }
-        self.deadlines.retain(|&id, until| {
-            if *until > self.tick {
-                return true;
+        while let Some(&(until, id)) = self.expiry.first() {
+            if until > self.tick {
+                break;
             }
+            self.cancel_timeout(id);
             let key = self
                 .monitors
                 .remove(&id)
@@ -632,8 +648,13 @@ impl Network {
             self.waiting -= 1;
             self.ready
                 .push_back((id, key, ReplyValue::Bytes(Box::default())));
-            false
-        });
+        }
+    }
+
+    fn cancel_timeout(&mut self, id: u64) {
+        if let Some(tick) = self.deadlines.remove(&id) {
+            self.expiry.remove(&(tick, id));
+        }
     }
 }
 
@@ -720,6 +741,7 @@ mod tests {
 
     fn topology(count: u64, delay: u32, links: Option<Vec<(u64, u64)>>) -> Topology {
         Topology::build(NetworkTopology {
+            trunks: vec![],
             ports: (1..=count)
                 .map(|id| NetworkPort {
                     machine: id,
@@ -988,6 +1010,68 @@ mod tests {
         }
     }
 
+    fn cascade(trunks: Vec<(u64, u64)>) -> Topology {
+        Topology::build(NetworkTopology {
+            ports: (1..=3)
+                .map(|id| NetworkPort {
+                    machine: id,
+                    address: id,
+                    segment: id,
+                    branch: 1,
+                    delay: 1,
+                    directional: false,
+                })
+                .collect(),
+            links: vec![],
+            trunks,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn cascaded_bridges_learn_per_hop_and_fail_over_without_broadcast_loops() {
+        let mut net = Network::default();
+        // Socket encoding is (bridge << 2) | zero-based port.
+        net.replace(cascade(vec![(5, 9), (10, 13)]));
+        assert!(net.request(1, &send(3, 1, &[42])).is_none());
+        net.advance();
+        assert!(net.endpoints[&3].inbox.is_empty());
+        net.advance();
+        assert!(net.endpoints[&3].inbox.is_empty());
+        net.advance();
+        assert_eq!(net.endpoints[&3].inbox.len(), 1);
+        assert_eq!(net.topology.segments[&2].learned[&1].0, 2);
+        assert_eq!(net.topology.segments[&3].learned[&1].0, 2);
+        net.replace(cascade(vec![(5, 9), (10, 13), (6, 14)]));
+        net.request(1, &send(0, 1, &[9]));
+        for _ in 0..6 {
+            net.advance();
+        }
+        assert_eq!(net.endpoints[&3].inbox.len(), 2);
+        assert_eq!(net.endpoints[&2].inbox.len(), 1);
+        assert!(net.outputs.is_empty());
+        net.replace(cascade(vec![(10, 13), (6, 14)]));
+        net.request(1, &send(2, 1, &[8]));
+        for _ in 0..3 {
+            net.advance();
+        }
+        assert_eq!(net.endpoints[&2].inbox.len(), 2);
+    }
+
+    #[test]
+    fn trunk_cut_discards_queued_frames() {
+        let mut net = Network::default();
+        net.replace(cascade(vec![(5, 9), (10, 13)]));
+        net.request(1, &send(3, 1, &[42]));
+        net.advance();
+        net.replace(cascade(vec![(5, 9)]));
+        for _ in 0..4 {
+            net.advance();
+        }
+        assert!(net.endpoints[&3].inbox.is_empty());
+        assert_eq!((net.copies, net.bytes), (0, 0));
+    }
+
     #[test]
     fn switch_floods_unknown_then_keeps_known_unicast_off_other_branches() {
         let mut net = Network::default();
@@ -1005,6 +1089,7 @@ mod tests {
             .collect();
         net.replace(
             Topology::build(NetworkTopology {
+                trunks: vec![],
                 ports,
                 links: vec![],
             })
@@ -1059,6 +1144,7 @@ mod tests {
         let mut net = Network::default();
         net.replace(
             Topology::build(NetworkTopology {
+                trunks: vec![],
                 ports,
                 links: vec![],
             })
