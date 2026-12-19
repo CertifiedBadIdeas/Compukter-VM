@@ -3547,6 +3547,7 @@ fn run_worker(
                         break;
                     }
                 }
+                actor.machine.update_host_admission(&actor.pending);
                 let made_request = !fresh.is_empty();
                 metrics
                     .requests

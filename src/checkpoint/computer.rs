@@ -38,7 +38,7 @@ checkpoint_struct!(ExternalRequestRoute {
     task_id,
     internal_id,
     external_id
-});
+} defaults { deferred: false });
 checkpoint_struct!(CompilationTransaction {
     token,
     task,

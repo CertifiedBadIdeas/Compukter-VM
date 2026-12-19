@@ -397,6 +397,7 @@ struct ExternalRequestRoute {
     task_id: u32,
     internal_id: u64,
     external_id: u64,
+    deferred: bool,
 }
 
 #[derive(Debug)]
@@ -490,11 +491,24 @@ impl ComputerMachine {
                 })
                 || self.redstone.contains_waiter(frame.scope_id, task, request)
                 || self.external_requests.iter().any(|route| {
-                    route.scope_id == frame.scope_id
+                    !route.deferred
+                        && route.scope_id == frame.scope_id
                         && route.task_id == task.get()
                         && route.internal_id == request.get()
                 })
         })
+    }
+
+    // Exposure reserves a stable ID, but only admitted requests have a host
+    // that can wake the process. Retry the rest after inspection or quota refill.
+    #[cfg(feature = "experimental-fleet-scheduler")]
+    pub(crate) fn update_host_admission(
+        &mut self,
+        pending: &std::collections::HashSet<(u32, u64)>,
+    ) {
+        for route in &mut self.external_requests {
+            route.deferred = !pending.contains(&(route.task_id, route.external_id));
+        }
     }
 
     #[cfg(feature = "experimental-fleet-scheduler")]
@@ -1515,7 +1529,8 @@ impl ComputerMachine {
                                 continue;
                             }
                             let exposed = external_requests.iter().any(|route| {
-                                route.scope_id == scope_id
+                                !route.deferred
+                                    && route.scope_id == scope_id
                                     && route.task_id == request.task_id().get()
                                     && route.internal_id == request.id().get()
                             });
@@ -2322,6 +2337,7 @@ impl ComputerMachine {
             task_id: request.task_id,
             internal_id: request.id,
             external_id,
+            deferred: false,
         });
         request.id = external_id;
         Ok(())
@@ -7144,6 +7160,17 @@ mod tests {
         let request = external_request(&mut computer);
         assert_eq!(request.scope, 1);
         assert_ne!(request.id, parent.id);
+        #[cfg(feature = "experimental-fleet-scheduler")]
+        {
+            // The parent's allowance exposed the child but did not pay for it.
+            computer.local.active = 0;
+            let mut pending = std::collections::HashSet::from([(parent.task_id, parent.id)]);
+            computer.update_host_admission(&pending);
+            assert!(computer.ready_peer());
+            assert_eq!(external_request(&mut computer).id, request.id);
+            pending.insert((request.task_id, request.id));
+            computer.update_host_admission(&pending);
+        }
         // Once both waits have owners, neither process should keep polling.
         assert!(!computer.ready_peer());
         assert_eq!(external_request(&mut computer).id, parent.id);
