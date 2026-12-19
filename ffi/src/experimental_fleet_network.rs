@@ -6,10 +6,12 @@
 
 use super::FleetTransport;
 use crate::FfiStatus;
-use compukter_vm::experimental_fleet_scheduler::{NetworkPort, NetworkTopology, SubmitError};
+use compukter_vm::experimental_fleet_scheduler::{
+    NetworkPort, NetworkTopology, Radio, SubmitError,
+};
 
 pub const NETWORK_USAGE: usize = 72;
-pub const NETWORK_MAX_BYTES: usize = NETWORK_USAGE + 4096 * 3 * 52 + 65536 * 16;
+pub const NETWORK_MAX_BYTES: usize = NETWORK_USAGE + 4096 * 3 * 60 + 65536 * 16;
 
 pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
     if !(NETWORK_USAGE..=NETWORK_MAX_BYTES).contains(&packet.len()) {
@@ -43,15 +45,18 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
         op @ (8 | 9) if (packet.len() - NETWORK_USAGE).is_multiple_of(24) => fleet
             .scheduler
             .network_paths(packet[NETWORK_USAGE..].as_chunks_mut::<24>().0, op == 9),
-        2 | 3 | 5 | 7 => {
-            let radio = word(0) == 7;
+        2 | 3 | 5 | 7 | 10 => {
+            let profiles = word(0) == 10;
+            let radio = profiles || word(0) == 7;
             let extended = word(0) != 2;
             let trunks = if radio || word(0) == 5 {
                 word(12) as usize
             } else {
                 0
             };
-            let stride = if radio {
+            let stride = if profiles {
+                60
+            } else if radio {
                 52
             } else if extended {
                 40
@@ -86,7 +91,18 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
                 }
                 let wireless = radio && word(offset + 32) == 2;
                 input.ports.push(NetworkPort {
-                    radio_position: wireless.then(|| [40, 44, 48].map(|i| word(offset + i) as i32)),
+                    radio: wireless.then(|| {
+                        let position = [40, 44, 48].map(|i| word(offset + i) as i32);
+                        if profiles {
+                            Radio {
+                                position,
+                                power_mw: word(offset + 52),
+                                sensitivity_pw: word(offset + 56),
+                            }
+                        } else {
+                            Radio::builtin(position)
+                        }
+                    }),
                     machine: long(offset)
                         | if wireless {
                             1 << 62
@@ -178,6 +194,20 @@ mod tests {
         );
         assert_eq!(network_v1(&fleet, &mut slot), FfiStatus::Ok);
         assert_eq!(slot[0], 2);
+        let mut profile = [0; NETWORK_USAGE + 60];
+        profile[0] = 10;
+        profile[4] = 1;
+        profile[NETWORK_USAGE + 24] = 1;
+        profile[NETWORK_USAGE + 28] = 1;
+        profile[NETWORK_USAGE + 32] = 2;
+        profile[NETWORK_USAGE + 52] = 100;
+        // A missing receiver threshold or truncated profile cannot replace the topology.
+        assert_eq!(network_v1(&fleet, &mut profile), FfiStatus::InvalidArgument);
+        profile[NETWORK_USAGE + 56] = 100;
+        assert_eq!(
+            network_v1(&fleet, &mut profile[..NETWORK_USAGE + 52]),
+            FfiStatus::InvalidArgument
+        );
         let mut paths = [0; NETWORK_USAGE + 24];
         paths[0] = 8;
         assert_eq!(

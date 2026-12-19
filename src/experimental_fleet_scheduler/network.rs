@@ -13,6 +13,7 @@ use super::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 mod air;
+pub use air::Radio;
 mod switch;
 use switch::{Fabric, Relay};
 
@@ -35,7 +36,7 @@ pub struct NetworkPort {
     pub directional: bool,
     /// Zero for a plain bus, 1..=4 for the ingress face of a learning switch.
     pub branch: u8,
-    pub radio_position: Option<[i32; 3]>,
+    pub radio: Option<Radio>,
 }
 
 #[derive(Default)]
@@ -56,6 +57,7 @@ struct Segment {
 }
 #[derive(Default)]
 struct Topology {
+    cell_width: i32,
     fabric: Fabric,
     ports: HashMap<u64, NetworkPort>,
     segments: HashMap<u64, Segment>,
@@ -67,7 +69,16 @@ impl Topology {
             return Err(SubmitError::InvalidInput);
         }
         let mut next = Self::default();
+        let mut strongest = 0u64;
+        let mut threshold = u32::MAX;
         for p in input.ports {
+            if let Some(radio) = p.radio {
+                if radio.sensitivity_pw == 0 || radio.power_mw == 0 {
+                    return Err(SubmitError::InvalidInput);
+                }
+                strongest = strongest.max(u64::from(radio.power_mw));
+                threshold = threshold.min(radio.sensitivity_pw);
+            }
             let group = next.segments.entry(p.segment).or_insert_with(|| Segment {
                 delay: p.delay,
                 directional: p.directional,
@@ -81,15 +92,16 @@ impl Topology {
                 || p.branch > 4
                 || (p.directional && p.branch != 0)
                 || group.switched != (p.branch != 0)
-                || (p.machine & RADIO != 0) != p.radio_position.is_some()
-                || (p.radio_position.is_some() && (!p.directional || p.machine & SECONDARY != 0))
-                || (p.radio_position.is_none() && group.members.len() >= 1024)
+                || (p.machine & RADIO != 0) != p.radio.is_some()
+                || (p.radio.is_some() && (!p.directional || p.machine & SECONDARY != 0))
+                || (p.radio.is_none() && group.members.len() >= 1024)
                 || group.members.insert(p.address, p.machine).is_some()
                 || next.ports.insert(p.machine, p).is_some()
             {
                 return Err(SubmitError::InvalidInput);
             }
         }
+        next.cell_width = (4096 * strongest / u64::from(threshold)).isqrt().max(1) as i32;
         for (a, b) in input.links {
             let from = next.ports.get(&a).ok_or(SubmitError::InvalidInput)?;
             let to = next.ports.get(&b).ok_or(SubmitError::InvalidInput)?;
@@ -326,7 +338,7 @@ impl Network {
                 group.learned.remove(&port.address);
                 if group.members.is_empty() && !self.topology.fabric.connected(port.segment) {
                     self.topology.segments.remove(&port.segment);
-                } else if port.radio_position.is_none()
+                } else if port.radio.is_none()
                     && group.members.len() == 1
                     && !self.topology.fabric.connected(port.segment)
                 {
@@ -438,7 +450,7 @@ impl Network {
         };
         let port = self.topology.ports.get(&id);
         let connected = port.is_some_and(|p| {
-            if p.radio_position.is_some() {
+            if p.radio.is_some() {
                 return self.channels.contains_key(&id);
             }
             self.topology.segments[&p.segment].members.len() >= 2
@@ -494,16 +506,16 @@ impl Network {
                     if *to == id {
                         return false;
                     }
-                    let Some(origin) = port.radio_position else {
+                    let Some(origin) = port.radio else {
                         return true;
                     };
                     if self.channels.get(to) != self.channels.get(&id) {
                         return false;
                     }
-                    let Some(dest) = self.topology.ports[to].radio_position else {
+                    let Some(dest) = self.topology.ports[to].radio else {
                         return false;
                     };
-                    air::quality(origin, dest, 0) != 0
+                    origin.quality(dest, 0) != 0
                 };
                 let targets = match b[0] {
                     1 if port.branch != 0 => Vec::new(),
@@ -704,11 +716,16 @@ impl Network {
         for &id in &order {
             let port = self.topology.ports[&id];
             let tx = self.tx.get_mut(&id).unwrap();
-            if let Some(position) = port.radio_position {
+            if let Some(position) = port.radio {
                 if self.survey && tx.losses.len() != tx.targets.len() {
                     continue;
                 }
-                if !air.acquire(port.segment, self.channels[&id], position) {
+                if !air.acquire(
+                    port.segment,
+                    self.channels[&id],
+                    position,
+                    self.topology.cell_width,
+                ) {
                     let endpoint = self.endpoints.get_mut(&id).unwrap();
                     endpoint.busy_ticks = endpoint.busy_ticks.saturating_add(1);
                     next.get_or_insert(id);
@@ -720,7 +737,7 @@ impl Network {
             let reverse = duplex && members.first_key_value().unwrap().0 != &port.address;
             let usage = used
                 .entry((
-                    if port.radio_position.is_some() {
+                    if port.radio.is_some() {
                         id
                     } else {
                         port.segment
@@ -786,10 +803,9 @@ impl Network {
             self.transmit(id, port, &tx, &mut admitted);
             let size = tx.data.len() / tx.count;
             for (index, to) in tx.targets.into_iter().enumerate() {
-                if let Some(pos) = port.radio_position {
+                if let Some(pos) = port.radio {
                     let loss = tx.losses.get(index).copied().unwrap_or_default();
-                    let signal =
-                        air::quality(pos, self.topology.ports[&to].radio_position.unwrap(), loss);
+                    let signal = pos.quality(self.topology.ports[&to].radio.unwrap(), loss);
                     if signal == 0 {
                         self.dropped += tx.count as u64;
                         continue;
@@ -797,7 +813,7 @@ impl Network {
                     self.endpoints.get_mut(&to).unwrap().last_signal = signal;
                 }
                 if port.directional
-                    && port.radio_position.is_none()
+                    && port.radio.is_none()
                     && !self.topology.links.contains(&(id, to))
                 {
                     self.dropped += tx.count as u64;
@@ -1001,7 +1017,7 @@ mod tests {
             trunks: vec![],
             ports: (1..=count)
                 .map(|id| NetworkPort {
-                    radio_position: None,
+                    radio: None,
                     machine: id,
                     address: id,
                     segment: 1,
@@ -1072,7 +1088,7 @@ mod tests {
                         directional: true,
                         branch: 0,
                         segment: if id == 6 { 2 } else { 1 },
-                        radio_position: Some([
+                        radio: Some(Radio::builtin([
                             0,
                             if id == 2 {
                                 64
@@ -1082,7 +1098,7 @@ mod tests {
                                 0
                             },
                             0,
-                        ]),
+                        ])),
                     })
                     .collect(),
                 ..Default::default()
@@ -1109,6 +1125,59 @@ mod tests {
             Some(ReplyValue::I32(1))
         ));
         net.request(3, &tune(0));
+        // A powered beacon reaches the third radio across the old boundary.
+        let mut source = net.topology.ports[&(1 | RADIO)];
+        source.radio.as_mut().unwrap().power_mw = 400;
+        let peers = net
+            .topology
+            .ports
+            .values()
+            .copied()
+            .filter(|p| p.machine != source.machine);
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports: peers.chain([source]).collect(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        net.request(3, &tune(1));
+        assert!(net.request(1, &packet).is_none());
+        assert!(net.tx[&(1 | RADIO)].targets.contains(&(3 | RADIO)));
+        net.advance();
+        assert_eq!(net.endpoints[&(3 | RADIO)].inbox.len(), 1);
+        assert!(net.request(3, &packet).is_none());
+        assert!(!net.tx[&(3 | RADIO)].targets.contains(&(1 | RADIO)));
+        net.advance();
+    }
+
+    #[test]
+    fn radio_surveys_wait_for_samples_then_serialize_nearby_senders() {
+        let mut net = Network::default();
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports: (1..=2)
+                    .map(|id| NetworkPort {
+                        machine: id | RADIO,
+                        address: id,
+                        delay: 1,
+                        directional: true,
+                        branch: 0,
+                        segment: 1,
+                        radio: Some(Radio::builtin([id as i32 * 64, 0, 0])),
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let tune = |ch| call(11, vec![ComputerValue::I32(ch)]);
+        for id in 1..=2 {
+            net.request(id, &tune(1));
+        }
+        let mut packet = send(0, 1, &[42]);
+        packet.operation = 8;
+        packet.arguments = vec![ComputerValue::I32(2), packet.arguments[0].clone()].into();
         let mut slots = [[0; 24]; 2];
         net.paths(&mut slots);
         assert!(net.request(1, &packet).is_none());
@@ -1124,7 +1193,7 @@ mod tests {
         assert_eq!(net.endpoints.values().map(|e| e.busy_ticks).sum::<i32>(), 1);
         net.advance();
         assert!(net.tx.is_empty());
-        assert_eq!(net.delivered, 1);
+        assert_eq!(net.delivered, 0);
         net.request(2, &tune(0));
         assert!(net.endpoints[&(2 | RADIO)].inbox.is_empty());
         assert!(net.request(1, &packet).is_none());
@@ -1203,7 +1272,7 @@ mod tests {
         let mut net = Network::default();
         let ports = (1..=4)
             .map(|id| NetworkPort {
-                radio_position: None,
+                radio: None,
                 machine: id,
                 segment: 1,
                 address: id,
@@ -1431,7 +1500,7 @@ mod tests {
         Topology::build(NetworkTopology {
             ports: (1..=3)
                 .map(|id| NetworkPort {
-                    radio_position: None,
+                    radio: None,
                     machine: id,
                     address: id,
                     segment: id,
@@ -1483,7 +1552,7 @@ mod tests {
             Topology::build(NetworkTopology {
                 ports: (1..=count)
                     .map(|id| NetworkPort {
-                        radio_position: None,
+                        radio: None,
                         machine: id,
                         address: id,
                         segment: 1,
@@ -1548,7 +1617,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, branch)| NetworkPort {
-                radio_position: None,
+                radio: None,
                 machine: i as u64 + 1,
                 address: i as u64 + 1,
                 segment: 1,
@@ -1603,7 +1672,7 @@ mod tests {
         let mut ports: Vec<_> = topology(2, 1, None).ports.into_values().collect();
         for machine in [1 | SECONDARY, 3] {
             ports.push(NetworkPort {
-                radio_position: None,
+                radio: None,
                 machine,
                 address: machine,
                 segment: 2,

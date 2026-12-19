@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod network;
-pub use network::{NetworkPort, NetworkTopology};
+pub use network::{NetworkPort, NetworkTopology, Radio};
 mod clock;
 pub use clock::{ClockLimits, ClockMember};
 mod frame_budget;
