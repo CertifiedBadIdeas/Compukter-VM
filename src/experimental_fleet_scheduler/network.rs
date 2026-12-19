@@ -143,6 +143,8 @@ struct Send {
     sent: usize,
     key: Key,
     targets: Vec<u64>,
+    // Completed terrain samples belong to this transmission through carrier
+    // contention. Only distance is re-evaluated at admission.
     losses: Vec<u8>,
     destination: Option<u64>,
     count: usize,
@@ -222,41 +224,16 @@ impl Network {
             let old = *port;
             port.radio.as_mut().unwrap().position = position;
             if old == *port {
-                moved.remove(&id);
                 continue;
             }
             if let Some(&channel) = self.channels.get(&id) {
                 self.topology.receivers.relocate(old, *port, channel);
             }
         }
-        self.invalidate_geometry(&moved);
         Ok(())
     }
 
-    fn invalidate_geometry(&mut self, moved: &HashSet<u64>) {
-        if moved.is_empty() {
-            return;
-        }
-        for (&id, tx) in &mut self.tx {
-            // Commit completed survey pages: restarting a >32-peer broadcast
-            // on every step would starve a continuously moving sender. Remaining
-            // pages use current coordinates, as does the final distance check.
-            if tx.losses.is_empty() || tx.losses.len() < tx.targets.len() {
-                continue;
-            }
-            if moved.contains(&id) {
-                tx.losses.clear();
-            } else if let Some(index) = tx.targets[..tx.losses.len()]
-                .iter()
-                .position(|to| moved.contains(to))
-            {
-                tx.losses.truncate(index);
-            }
-        }
-    }
-
     fn replace(&mut self, next: Topology) {
-        let mut moved = HashSet::new();
         let mut changed: Vec<_> = self
             .topology
             .ports
@@ -272,7 +249,6 @@ impl Network {
                 if let (Some(a), Some(b)) = (&mut adjusted.radio, after.radio) {
                     a.position = b.position;
                     if adjusted == after {
-                        moved.insert(id);
                         return false;
                     }
                 }
@@ -280,7 +256,6 @@ impl Network {
             })
             .map(|(&id, _)| id)
             .collect();
-        self.invalidate_geometry(&moved);
         if !changed.is_empty() {
             changed.sort_unstable();
             for &id in &changed {
@@ -1330,6 +1305,64 @@ mod tests {
         assert!(net.request(3, &packet).is_none());
         assert!(!net.tx[&(3 | RADIO)].targets.contains(&(1 | RADIO)));
         net.advance();
+    }
+
+    #[test]
+    fn moving_broadcast_keeps_samples_while_waiting_for_air() {
+        let mut net = Network::default();
+        let ports = (1..=42)
+            .map(|id| NetworkPort {
+                machine: id | RADIO,
+                address: 43 - id,
+                delay: 1,
+                directional: true,
+                branch: 0,
+                segment: 1,
+                radio: Some(Radio::builtin([id as i32, 0, 0])),
+            })
+            .collect();
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        for id in 1..=42 {
+            net.request(id, &call(11, vec![ComputerValue::I32(1)]));
+        }
+        let packet = |address| {
+            let mut p = send(address, 1, &[42]);
+            p.operation = 8;
+            p.arguments = vec![ComputerValue::I32(2), p.arguments[0].clone()].into();
+            p
+        };
+        let mut slots = [[0; 24]; 32];
+        // A has the highest ID, so after a partial survey the rotation
+        // wraps to B on even ticks. Each step visits a fresh position.
+        net.request(42, &packet(0));
+        let mut measured = 0;
+        for tick in 1..=200 {
+            net.move_radios(&[(42, [tick % 10 - 5, tick / 10, 0])])
+                .unwrap();
+            if tick % 2 == 0 {
+                assert!(net.request(1, &packet(41)).is_none());
+            }
+            net.paths(&mut slots);
+            for s in slots.iter().take_while(|s| s[0] != 0) {
+                if s[0] == 42 {
+                    measured += 1;
+                }
+                net.sample(s[0].into(), s[8].into(), 0);
+            }
+            net.advance();
+            if !net.tx.contains_key(&(42 | RADIO)) {
+                break;
+            }
+        }
+        assert_eq!(net.tick, 3, "measured {measured} paths");
+        assert_eq!(measured, 41);
+        assert_eq!(net.delivered, 42);
     }
 
     #[test]
