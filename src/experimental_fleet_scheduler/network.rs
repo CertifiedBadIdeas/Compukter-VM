@@ -12,6 +12,7 @@ use super::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+mod air;
 mod switch;
 use switch::{Fabric, Relay};
 
@@ -134,6 +135,7 @@ struct Send {
     sent: usize,
     key: Key,
     targets: Vec<u64>,
+    losses: Vec<u8>,
     destination: Option<u64>,
     count: usize,
     data: Box<[u8]>,
@@ -141,6 +143,8 @@ struct Send {
 #[derive(Default)]
 struct Endpoint {
     generation: i64,
+    last_signal: u8,
+    busy_ticks: i32,
     inbox: VecDeque<Frame>,
     receive: Option<Key>,
     interruptible: bool,
@@ -151,6 +155,7 @@ pub(super) struct Network {
     topology: Topology,
     // Keep disconnected machines opted in until their worker removes the actor.
     opted: HashSet<u64>,
+    survey: bool,
     channels: HashMap<u64, u8>,
     endpoints: HashMap<u64, Endpoint>,
     tx: BTreeMap<u64, Send>,
@@ -280,8 +285,12 @@ impl Network {
     fn purge(&mut self, changed: impl Fn(u64) -> bool) {
         // Purge original identities before reusing a machine or address.
         self.tx.retain(|&src, send| {
-            let had_targets = !send.targets.is_empty();
+            let original = send.targets.len();
+            let had_targets = original != 0;
             send.targets.retain(|&target| !changed(target));
+            if original != send.targets.len() {
+                send.losses.clear();
+            }
             if changed(src) || (had_targets && send.targets.is_empty()) {
                 self.ready
                     .push_back((src, send.key, failure("Detached frame port")));
@@ -388,10 +397,18 @@ impl Network {
             {
                 (*index, *timeout, false)
             }
-            (11, [ComputerValue::I32(channel)]) if (-1..=255).contains(channel) => {
+            (11, [ComputerValue::I32(channel)]) if (-3..=255).contains(channel) => {
                 let radio = id | RADIO;
                 if !self.topology.ports.contains_key(&radio) {
                     return Some(failure("Radio unavailable"));
+                }
+                if *channel < -1 {
+                    let endpoint = &self.endpoints[&radio];
+                    return Some(ReplyValue::I32(if *channel == -2 {
+                        endpoint.last_signal.into()
+                    } else {
+                        endpoint.busy_ticks
+                    }));
                 }
                 let current = self.channels.get(&radio).copied().unwrap_or(0);
                 if *channel == -1 || *channel == i32::from(current) {
@@ -486,10 +503,7 @@ impl Network {
                     let Some(dest) = self.topology.ports[to].radio_position else {
                         return false;
                     };
-                    let delta = [0, 1, 2].map(|i| origin[i].abs_diff(dest[i]));
-                    const RANGE: u32 = 64;
-                    delta.iter().all(|&d| d <= RANGE)
-                        && delta.iter().map(|d| d * d).sum::<u32>() <= RANGE * RANGE
+                    air::quality(origin, dest, 0) != 0
                 };
                 let targets = match b[0] {
                     1 if port.branch != 0 => Vec::new(),
@@ -516,6 +530,7 @@ impl Network {
                         sent: 0,
                         key,
                         targets,
+                        losses: Vec::new(),
                         destination: (b[0] == 1).then_some(address),
                         count,
                         data: b[HEADER..].into(),
@@ -635,6 +650,36 @@ impl Network {
         }
     }
 
+    // The host reads only staged pairs, then samples terrain outside the lock.
+    // A transmission staged during the round trip waits for the next survey.
+    fn paths(&mut self, slots: &mut [[u8; 24]]) {
+        self.survey = true;
+        slots.fill([0; 24]);
+        let mut out = slots.iter_mut();
+        for (&id, tx) in self
+            .tx
+            .range(self.first..)
+            .chain(self.tx.range(..self.first))
+        {
+            if id & RADIO == 0 {
+                continue;
+            }
+            for &to in &tx.targets[tx.losses.len()..] {
+                let Some(slot) = out.next() else { return };
+                slot[..8].copy_from_slice(&(id ^ RADIO).to_le_bytes());
+                slot[8..16].copy_from_slice(&(to ^ RADIO).to_le_bytes());
+            }
+        }
+    }
+
+    fn sample(&mut self, from: u64, to: u64, loss: u8) {
+        if let Some(tx) = self.tx.get_mut(&(from | RADIO)) {
+            if tx.targets.get(tx.losses.len()) == Some(&(to | RADIO)) {
+                tx.losses.push(loss);
+            }
+        }
+    }
+
     fn advance(&mut self) {
         self.traffic.clear();
         self.activity.clear();
@@ -653,18 +698,34 @@ impl Network {
             .map(|(&id, _)| id)
             .collect();
         let mut used = HashMap::<(u64, u8, bool), (usize, usize)>::new();
+        let mut air = air::Air::default();
         let mut admitted = 0;
         let mut next = None;
         for &id in &order {
             let port = self.topology.ports[&id];
             let tx = self.tx.get_mut(&id).unwrap();
+            if let Some(position) = port.radio_position {
+                if self.survey && tx.losses.len() != tx.targets.len() {
+                    continue;
+                }
+                if !air.acquire(port.segment, self.channels[&id], position) {
+                    let endpoint = self.endpoints.get_mut(&id).unwrap();
+                    endpoint.busy_ticks = endpoint.busy_ticks.saturating_add(1);
+                    next.get_or_insert(id);
+                    continue;
+                }
+            }
             let members = &self.topology.segments[&port.segment].members;
             let duplex = !port.directional && port.branch == 0 && members.len() == 2;
             let reverse = duplex && members.first_key_value().unwrap().0 != &port.address;
             let usage = used
                 .entry((
-                    port.segment,
-                    self.channels.get(&id).copied().unwrap_or(port.branch),
+                    if port.radio_position.is_some() {
+                        id
+                    } else {
+                        port.segment
+                    },
+                    port.branch,
                     reverse,
                 ))
                 .or_default();
@@ -724,7 +785,17 @@ impl Network {
             }
             self.transmit(id, port, &tx, &mut admitted);
             let size = tx.data.len() / tx.count;
-            for to in tx.targets {
+            for (index, to) in tx.targets.into_iter().enumerate() {
+                if let Some(pos) = port.radio_position {
+                    let loss = tx.losses.get(index).copied().unwrap_or_default();
+                    let signal =
+                        air::quality(pos, self.topology.ports[&to].radio_position.unwrap(), loss);
+                    if signal == 0 {
+                        self.dropped += tx.count as u64;
+                        continue;
+                    }
+                    self.endpoints.get_mut(&to).unwrap().last_signal = signal;
+                }
                 if port.directional
                     && port.radio_position.is_none()
                     && !self.topology.links.contains(&(id, to))
@@ -792,6 +863,35 @@ impl Network {
 }
 
 impl FleetScheduler {
+    /// Bounded snapshot of waiting radio paths, or attenuation replies in the same order.
+    pub fn network_paths(
+        &self,
+        slots: &mut [[u8; 24]],
+        reply: bool,
+    ) -> Result<[u64; 9], SubmitError> {
+        if self.policy != ExecutionPolicy::AutonomousFrames || slots.is_empty() || slots.len() > 32
+        {
+            return Err(SubmitError::InvalidInput);
+        }
+        let mut net = self.network.lock().unwrap_or_else(|e| e.into_inner());
+        if reply {
+            let word = |s: &[u8]| u64::from_le_bytes(s.try_into().unwrap());
+            if !net.survey
+                || slots.iter().any(|s| {
+                    word(&s[..8]) >= RADIO || word(&s[8..16]) >= RADIO || word(&s[16..]) > 100
+                })
+            {
+                return Err(SubmitError::InvalidInput);
+            }
+            for s in slots {
+                net.sample(word(&s[..8]), word(&s[8..16]), s[16]);
+            }
+        } else {
+            net.paths(slots);
+        }
+        Ok(net.status())
+    }
+
     /// One slot per requested switch. A tick publishes port activity without frame data.
     pub fn network_activity(&self, slots: &mut [[u8; 8]]) {
         let net = self.network.lock().unwrap_or_else(|e| e.into_inner());
@@ -1004,6 +1104,27 @@ mod tests {
         assert_eq!(net.tx[&(1 | RADIO)].targets, vec![2 | RADIO]);
         net.advance();
         assert_eq!(net.endpoints[&(2 | RADIO)].inbox.len(), 1);
+        assert!(matches!(
+            net.request(2, &tune(-2)),
+            Some(ReplyValue::I32(1))
+        ));
+        net.request(3, &tune(0));
+        let mut slots = [[0; 24]; 2];
+        net.paths(&mut slots);
+        assert!(net.request(1, &packet).is_none());
+        assert!(net.request(2, &packet).is_none());
+        net.advance();
+        assert_eq!(net.tx.len(), 2);
+        net.paths(&mut slots);
+        for slot in slots {
+            net.sample(slot[0].into(), slot[8].into(), 12);
+        }
+        net.advance();
+        assert_eq!(net.tx.len(), 1);
+        assert_eq!(net.endpoints.values().map(|e| e.busy_ticks).sum::<i32>(), 1);
+        net.advance();
+        assert!(net.tx.is_empty());
+        assert_eq!(net.delivered, 1);
         net.request(2, &tune(0));
         assert!(net.endpoints[&(2 | RADIO)].inbox.is_empty());
         assert!(net.request(1, &packet).is_none());

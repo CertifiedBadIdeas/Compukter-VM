@@ -40,6 +40,9 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
             }
             result
         }
+        op @ (8 | 9) if (packet.len() - NETWORK_USAGE).is_multiple_of(24) => fleet
+            .scheduler
+            .network_paths(packet[NETWORK_USAGE..].as_chunks_mut::<24>().0, op == 9),
         2 | 3 | 5 | 7 => {
             let radio = word(0) == 7;
             let extended = word(0) != 2;
@@ -175,6 +178,17 @@ mod tests {
         );
         assert_eq!(network_v1(&fleet, &mut slot), FfiStatus::Ok);
         assert_eq!(slot[0], 2);
+        let mut paths = [0; NETWORK_USAGE + 24];
+        paths[0] = 8;
+        assert_eq!(
+            network_v1(&fleet, &mut paths[..NETWORK_USAGE + 23]),
+            FfiStatus::InvalidArgument
+        );
+        assert_eq!(network_v1(&fleet, &mut paths), FfiStatus::Ok);
+        assert_eq!(paths[0], 2);
+        paths[0] = 9;
+        paths[NETWORK_USAGE + 16] = 101;
+        assert_eq!(network_v1(&fleet, &mut paths), FfiStatus::InvalidArgument);
         assert_eq!(slot[NETWORK_USAGE..], [0; 40]);
     }
 }
