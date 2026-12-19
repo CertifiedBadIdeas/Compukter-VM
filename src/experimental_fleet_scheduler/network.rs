@@ -238,7 +238,10 @@ impl Network {
             return;
         }
         for (&id, tx) in &mut self.tx {
-            if tx.losses.is_empty() {
+            // Commit completed survey pages: restarting a >32-peer broadcast
+            // on every step would starve a continuously moving sender. Remaining
+            // pages use current coordinates, as does the final distance check.
+            if tx.losses.is_empty() || tx.losses.len() < tx.targets.len() {
                 continue;
             }
             if moved.contains(&id) {
@@ -1381,6 +1384,20 @@ mod tests {
             (2..=42).rev().filter(|&id| id != 33).collect::<Vec<_>>()
         );
         assert!(net.tx.is_empty());
+        // Move at every tick of a cold survey. The second page must progress.
+        net.move_radios(&[(1, [-1, 0, 0])]).unwrap();
+        assert!(net.request(1, &packet(0)).is_none());
+        for (x, count) in [(-2, 32), (-3, 9)] {
+            net.move_radios(&[(1, [x, 0, 0])]).unwrap();
+            net.paths(&mut slots);
+            assert_eq!(slots.iter().filter(|s| s[0] != 0).count(), count);
+            for s in &slots[..count] {
+                net.sample(1, s[8].into(), 0);
+            }
+            net.advance();
+        }
+        assert!(net.tx.is_empty());
+        net.move_radios(&[(1, [1, 0, 0])]).unwrap();
         net.remove(3);
         assert!(net.request(1, &packet(0)).is_none());
         assert_eq!(net.tx[&(1 | RADIO)].targets.len(), 40);
