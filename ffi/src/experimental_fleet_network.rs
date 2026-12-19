@@ -45,6 +45,15 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
         op @ (8 | 9) if (packet.len() - NETWORK_USAGE).is_multiple_of(24) => fleet
             .scheduler
             .network_paths(packet[NETWORK_USAGE..].as_chunks_mut::<24>().0, op == 9),
+        11 if (1..=4096).contains(&word(4))
+            && packet.len() == NETWORK_USAGE + 20 * word(4) as usize =>
+        {
+            let moves: Vec<_> = (NETWORK_USAGE..packet.len())
+                .step_by(20)
+                .map(|offset| (long(offset), [8, 12, 16].map(|i| word(offset + i) as i32)))
+                .collect();
+            fleet.scheduler.network_move_radios(&moves)
+        }
         2 | 3 | 5 | 7 | 10 => {
             let profiles = word(0) == 10;
             let radio = profiles || word(0) == 7;
@@ -206,6 +215,17 @@ mod tests {
         profile[NETWORK_USAGE + 56] = 100;
         assert_eq!(
             network_v1(&fleet, &mut profile[..NETWORK_USAGE + 52]),
+            FfiStatus::InvalidArgument
+        );
+        let mut moves = [0; NETWORK_USAGE + 20];
+        moves[0] = 11;
+        for count in [0u32, 1, 4097, u32::MAX] {
+            moves[4..8].copy_from_slice(&count.to_le_bytes());
+            assert_eq!(network_v1(&fleet, &mut moves), FfiStatus::InvalidArgument);
+        }
+        moves[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            network_v1(&fleet, &mut moves[..NETWORK_USAGE + 19]),
             FfiStatus::InvalidArgument
         );
         let mut paths = [0; NETWORK_USAGE + 24];

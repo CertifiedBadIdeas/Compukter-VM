@@ -204,14 +204,80 @@ impl Network {
         ]
     }
 
+    fn move_radios(&mut self, moves: &[(u64, [i32; 3])]) -> Result<(), SubmitError> {
+        if moves.is_empty() || moves.len() > 4096 {
+            return Err(SubmitError::InvalidInput);
+        }
+        let mut moved = HashSet::with_capacity(moves.len());
+        // Validate the entire batch before touching either coordinates or cells.
+        for &(machine, _) in moves {
+            let id = machine | RADIO;
+            if machine >= RADIO || !self.topology.ports.contains_key(&id) || !moved.insert(id) {
+                return Err(SubmitError::InvalidInput);
+            }
+        }
+        for &(machine, position) in moves {
+            let id = machine | RADIO;
+            let port = self.topology.ports.get_mut(&id).unwrap();
+            let old = *port;
+            port.radio.as_mut().unwrap().position = position;
+            if old == *port {
+                moved.remove(&id);
+                continue;
+            }
+            if let Some(&channel) = self.channels.get(&id) {
+                self.topology.receivers.relocate(old, *port, channel);
+            }
+        }
+        self.invalidate_geometry(&moved);
+        Ok(())
+    }
+
+    fn invalidate_geometry(&mut self, moved: &HashSet<u64>) {
+        if moved.is_empty() {
+            return;
+        }
+        for (&id, tx) in &mut self.tx {
+            if tx.losses.is_empty() {
+                continue;
+            }
+            if moved.contains(&id) {
+                tx.losses.clear();
+            } else if let Some(index) = tx.targets[..tx.losses.len()]
+                .iter()
+                .position(|to| moved.contains(to))
+            {
+                tx.losses.truncate(index);
+            }
+        }
+    }
+
     fn replace(&mut self, next: Topology) {
+        let mut moved = HashSet::new();
         let mut changed: Vec<_> = self
             .topology
             .ports
             .iter()
-            .filter(|(id, p)| next.ports.get(id) != Some(*p))
+            .filter(|&(&id, &port)| {
+                let Some(&after) = next.ports.get(&id) else {
+                    return true;
+                };
+                if port == after {
+                    return false;
+                }
+                let mut adjusted = port;
+                if let (Some(a), Some(b)) = (&mut adjusted.radio, after.radio) {
+                    a.position = b.position;
+                    if adjusted == after {
+                        moved.insert(id);
+                        return false;
+                    }
+                }
+                true
+            })
             .map(|(&id, _)| id)
             .collect();
+        self.invalidate_geometry(&moved);
         if !changed.is_empty() {
             changed.sort_unstable();
             for &id in &changed {
@@ -915,6 +981,16 @@ impl Network {
 }
 
 impl FleetScheduler {
+    /// Move existing radios within their current dimension, without a clock step.
+    pub fn network_move_radios(&self, moves: &[(u64, [i32; 3])]) -> Result<[u64; 9], SubmitError> {
+        if self.policy != ExecutionPolicy::AutonomousFrames {
+            return Err(SubmitError::InvalidInput);
+        }
+        let mut net = self.network.lock().unwrap_or_else(|e| e.into_inner());
+        net.move_radios(moves)?;
+        Ok(net.status())
+    }
+
     /// Bounded snapshot of waiting radio paths, or attenuation replies in the same order.
     pub fn network_paths(
         &self,
@@ -1109,6 +1185,72 @@ mod tests {
         let mut restored = Network::default();
         restored.replace(topology(2, 1, None));
         assert_ne!(original, generation(&mut restored));
+    }
+
+    #[test]
+    fn mobile_radio_preserves_pending_io_and_updates_geometry_atomically() {
+        let mut net = Network::default();
+        let topology = |x| {
+            Topology::build(NetworkTopology {
+                ports: (1..=2)
+                    .map(|id| NetworkPort {
+                        machine: id | RADIO,
+                        address: id,
+                        segment: 1,
+                        delay: 1,
+                        branch: 0,
+                        directional: true,
+                        radio: Some(Radio::builtin([if id == 1 { 0 } else { x }, 0, 0])),
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        net.replace(topology(1));
+        for id in 1..=2 {
+            net.request(id, &call(11, vec![ComputerValue::I32(7)]));
+        }
+        let generation = call(7, vec![ComputerValue::I32(2)]);
+        let Some(ReplyValue::I64(token)) = net.request(2, &generation) else {
+            panic!()
+        };
+        assert!(net.request(2, &wait(2, 100, false)).is_none());
+        let mut packet = send(0, 1, &[42]);
+        packet.operation = 8;
+        packet.arguments = vec![ComputerValue::I32(2), packet.arguments[0].clone()].into();
+        assert!(net.request(1, &packet).is_none());
+        let mut slots = [[0; 24]; 1];
+        net.paths(&mut slots);
+        net.sample(1, 2, 100);
+        for bad in [2, 3, RADIO | 1] {
+            assert!(net.move_radios(&[(2, [500; 3]), (bad, [1; 3])]).is_err());
+            assert_eq!(
+                net.topology.ports[&(2 | RADIO)].radio.unwrap().position,
+                [1, 0, 0]
+            );
+        }
+        net.move_radios(&[(2, [2, 0, 0])]).unwrap();
+        net.replace(topology(-64));
+        assert_eq!(net.waiting, 1);
+        assert!(matches!(net.request(2,&generation),Some(ReplyValue::I64(t)) if t==token));
+        net.paths(&mut slots);
+        assert_eq!(slots[0][8], 2);
+        net.sample(1, 2, 0);
+        net.advance();
+        assert_eq!(net.delivered, 1);
+        assert_eq!(net.waiting, 0);
+        assert_eq!(net.endpoints[&(2 | RADIO)].last_signal, 1);
+        for (x, n) in [(-65, 0), (64, 1), (500, 0), (-1, 1)] {
+            net.move_radios(&[(2, [x, 0, 0])]).unwrap();
+            assert!(net.request(1, &packet).is_none());
+            assert_eq!(net.tx[&(1 | RADIO)].targets.len(), n);
+            net.paths(&mut slots);
+            if n == 1 {
+                net.sample(1, 2, 0);
+            }
+            net.advance();
+        }
     }
 
     #[test]

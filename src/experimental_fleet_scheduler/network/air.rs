@@ -117,6 +117,18 @@ impl<T> Grid<T> {
 }
 
 impl Grid<u64> {
+    pub(super) fn relocate(
+        &mut self,
+        old: super::NetworkPort,
+        new: super::NetworkPort,
+        channel: u8,
+    ) {
+        if cell(old.radio.unwrap().position) != cell(new.radio.unwrap().position) {
+            self.tune(old, channel, 0);
+            self.tune(new, 0, channel);
+        }
+    }
+
     pub(super) fn tune(&mut self, port: super::NetworkPort, old: u8, new: u8) {
         let radio = port.radio.unwrap();
         let band = (port.segment, old);
