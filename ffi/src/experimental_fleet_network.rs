@@ -9,7 +9,7 @@ use crate::FfiStatus;
 use compukter_vm::experimental_fleet_scheduler::{NetworkPort, NetworkTopology, SubmitError};
 
 pub const NETWORK_USAGE: usize = 72;
-pub const NETWORK_MAX_BYTES: usize = NETWORK_USAGE + 8192 * 40 + 65536 * 16;
+pub const NETWORK_MAX_BYTES: usize = NETWORK_USAGE + 4096 * 3 * 52 + 65536 * 16;
 
 pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
     if !(NETWORK_USAGE..=NETWORK_MAX_BYTES).contains(&packet.len()) {
@@ -40,13 +40,31 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
             }
             result
         }
-        2 | 3 | 5 => {
+        2 | 3 | 5 | 7 => {
+            let radio = word(0) == 7;
             let extended = word(0) != 2;
-            let trunks = if word(0) == 5 { word(12) as usize } else { 0 };
-            let stride = if extended { 40 } else { 32 };
+            let trunks = if radio || word(0) == 5 {
+                word(12) as usize
+            } else {
+                0
+            };
+            let stride = if radio {
+                52
+            } else if extended {
+                40
+            } else {
+                32
+            };
             let ports = word(4) as usize;
             let links = word(8) as usize;
-            if ports > if extended { 8192 } else { 4096 }
+            if ports
+                > if radio {
+                    4096 * 3
+                } else if extended {
+                    8192
+                } else {
+                    4096
+                }
                 || trunks > 16384
                 || links > 65536 - trunks
                 || packet.len() != NETWORK_USAGE + ports * stride + (links + trunks) * 16
@@ -56,15 +74,20 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
             let mut input = NetworkTopology::default();
             let mut offset = NETWORK_USAGE;
             for _ in 0..ports {
-                if long(offset) > i64::MAX as u64
+                if long(offset) >= 1 << 62
                     || word(offset + 28) > 1
-                    || (extended && (word(offset + 32) > 1 || word(offset + 36) > 4))
+                    || (extended
+                        && (word(offset + 32) > if radio { 2 } else { 1 } || word(offset + 36) > 4))
                 {
                     return FfiStatus::InvalidArgument;
                 }
+                let wireless = radio && word(offset + 32) == 2;
                 input.ports.push(NetworkPort {
+                    radio_position: wireless.then(|| [40, 44, 48].map(|i| word(offset + i) as i32)),
                     machine: long(offset)
-                        | if extended && word(offset + 32) == 1 {
+                        | if wireless {
+                            1 << 62
+                        } else if extended && word(offset + 32) == 1 {
                             1 << 63
                         } else {
                             0

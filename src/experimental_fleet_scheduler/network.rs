@@ -16,7 +16,7 @@ mod switch;
 use switch::{Fabric, Relay};
 
 type Key = (u32, u64);
-// Fleet IDs fit a positive JVM Long. The high bit selects the second physical interface.
+pub(super) const RADIO: u64 = 1 << 62;
 const SECONDARY: u64 = 1 << 63;
 const HEADER: usize = 10;
 const MAX_PACKET: usize = 4096;
@@ -34,6 +34,7 @@ pub struct NetworkPort {
     pub directional: bool,
     /// Zero for a plain bus, 1..=4 for the ingress face of a learning switch.
     pub branch: u8,
+    pub radio_position: Option<[i32; 3]>,
 }
 
 #[derive(Default)]
@@ -61,7 +62,7 @@ struct Topology {
 }
 impl Topology {
     fn build(input: NetworkTopology) -> Result<Self, SubmitError> {
-        if input.ports.len() > 8192 || input.links.len() > 65536 {
+        if input.ports.len() > 4096 * 3 || input.links.len() > 65536 {
             return Err(SubmitError::InvalidInput);
         }
         let mut next = Self::default();
@@ -79,7 +80,9 @@ impl Topology {
                 || p.branch > 4
                 || (p.directional && p.branch != 0)
                 || group.switched != (p.branch != 0)
-                || group.members.len() >= 1024
+                || (p.machine & RADIO != 0) != p.radio_position.is_some()
+                || (p.radio_position.is_some() && (!p.directional || p.machine & SECONDARY != 0))
+                || (p.radio_position.is_none() && group.members.len() >= 1024)
                 || group.members.insert(p.address, p.machine).is_some()
                 || next.ports.insert(p.machine, p).is_some()
             {
@@ -148,6 +151,7 @@ pub(super) struct Network {
     topology: Topology,
     // Keep disconnected machines opted in until their worker removes the actor.
     opted: HashSet<u64>,
+    channels: HashMap<u64, u8>,
     endpoints: HashMap<u64, Endpoint>,
     tx: BTreeMap<u64, Send>,
     waiting: usize,
@@ -216,7 +220,10 @@ impl Network {
             }
         }
         for (segment, group) in &mut next.segments {
-            if group.members.len() == 1 && !next.fabric.connected(*segment) {
+            if group.members.len() == 1
+                && group.members.values().all(|id| id & RADIO == 0)
+                && !next.fabric.connected(*segment)
+            {
                 self.interrupt_isolated(*group.members.values().next().unwrap());
             }
             if affected.contains(segment) {
@@ -299,6 +306,8 @@ impl Network {
     pub(super) fn remove(&mut self, id: u64) {
         self.remove_port(id);
         self.remove_port(id | SECONDARY);
+        self.remove_port(id | RADIO);
+        self.channels.remove(&(id | RADIO));
     }
     fn remove_port(&mut self, id: u64) {
         if self.opted.remove(&id) {
@@ -308,7 +317,9 @@ impl Network {
                 group.learned.remove(&port.address);
                 if group.members.is_empty() && !self.topology.fabric.connected(port.segment) {
                     self.topology.segments.remove(&port.segment);
-                } else if group.members.len() == 1 && !self.topology.fabric.connected(port.segment)
+                } else if port.radio_position.is_none()
+                    && group.members.len() == 1
+                    && !self.topology.fabric.connected(port.segment)
                 {
                     let survivor = *group.members.values().next().unwrap();
                     self.interrupt_isolated(survivor);
@@ -325,6 +336,7 @@ impl Network {
     pub(super) fn cancel(&mut self, id: u64, key: Key) {
         self.cancel_port(id, key);
         self.cancel_port(id | SECONDARY, key);
+        self.cancel_port(id | RADIO, key);
     }
     fn cancel_port(&mut self, id: u64, key: Key) {
         if self.monitors.get(&id) == Some(&key) {
@@ -353,7 +365,9 @@ impl Network {
     }
 
     pub(super) fn interrupt_read(&mut self, id: u64, key: Key) -> bool {
-        self.release_read(id, key) || self.release_read(id | SECONDARY, key)
+        self.release_read(id, key)
+            || self.release_read(id | SECONDARY, key)
+            || self.release_read(id | RADIO, key)
     }
 
     pub(super) fn handles(&self, id: u64) -> bool {
@@ -374,6 +388,25 @@ impl Network {
             {
                 (*index, *timeout, false)
             }
+            (11, [ComputerValue::I32(channel)]) if (-1..=255).contains(channel) => {
+                let radio = id | RADIO;
+                if !self.topology.ports.contains_key(&radio) {
+                    return Some(failure("Radio unavailable"));
+                }
+                let current = self.channels.get(&radio).copied().unwrap_or(0);
+                if *channel == -1 || *channel == i32::from(current) {
+                    return Some(ReplyValue::I32(current.into()));
+                }
+                self.disconnect(radio);
+                self.purge(|endpoint| endpoint == radio);
+                self.endpoints.entry(radio).or_default();
+                if *channel == 0 {
+                    self.channels.remove(&radio);
+                } else {
+                    self.channels.insert(radio, *channel as u8);
+                }
+                return Some(ReplyValue::I32(*channel));
+            }
             (5 | 7, [ComputerValue::I32(index)]) => (*index, 0, false),
             (6, []) => return Some(ReplyValue::I64(self.tick as i64)),
             (8, [ComputerValue::I32(index), ComputerValue::ByteArray(_)]) => (*index, 0, false),
@@ -383,10 +416,14 @@ impl Network {
         let id = match index {
             0 => id,
             1 => id | SECONDARY,
+            2 => id | RADIO,
             _ => return invalid(),
         };
         let port = self.topology.ports.get(&id);
         let connected = port.is_some_and(|p| {
+            if p.radio_position.is_some() {
+                return self.channels.contains_key(&id);
+            }
             self.topology.segments[&p.segment].members.len() >= 2
                 || self.topology.fabric.connected(p.segment)
         });
@@ -434,17 +471,37 @@ impl Network {
                 let address = u64::from_be_bytes(b[2..HEADER].try_into().unwrap());
                 let port = self.topology.ports[&id];
                 let peers = &self.topology.segments[&port.segment].members;
+                // Filter before allocating the broadcast list. Sleeping radios cost no
+                // frame copies and do not consume the sender's admission budget.
+                let reachable = |to: &u64| {
+                    if *to == id {
+                        return false;
+                    }
+                    let Some(origin) = port.radio_position else {
+                        return true;
+                    };
+                    if self.channels.get(to) != self.channels.get(&id) {
+                        return false;
+                    }
+                    let Some(dest) = self.topology.ports[to].radio_position else {
+                        return false;
+                    };
+                    let delta = [0, 1, 2].map(|i| origin[i].abs_diff(dest[i]));
+                    const RANGE: u32 = 64;
+                    delta.iter().all(|&d| d <= RANGE)
+                        && delta.iter().map(|d| d * d).sum::<u32>() <= RANGE * RANGE
+                };
                 let targets = match b[0] {
                     1 if port.branch != 0 => Vec::new(),
                     2 if port.branch != 0 && address == 0 && count == 1 => Vec::new(),
                     1 => peers
                         .get(&address)
                         .copied()
-                        .filter(|to| *to != id)
+                        .filter(reachable)
                         .into_iter()
                         .collect::<Vec<_>>(),
                     2 if address == 0 && count == 1 => {
-                        peers.values().copied().filter(|to| *to != id).collect()
+                        peers.values().copied().filter(reachable).collect()
                     }
                     _ => return invalid(),
                 };
@@ -605,7 +662,11 @@ impl Network {
             let duplex = !port.directional && port.branch == 0 && members.len() == 2;
             let reverse = duplex && members.first_key_value().unwrap().0 != &port.address;
             let usage = used
-                .entry((port.segment, port.branch, reverse))
+                .entry((
+                    port.segment,
+                    self.channels.get(&id).copied().unwrap_or(port.branch),
+                    reverse,
+                ))
                 .or_default();
             if usage.0 + tx.count > 64 {
                 next.get_or_insert(id);
@@ -664,7 +725,10 @@ impl Network {
             self.transmit(id, port, &tx, &mut admitted);
             let size = tx.data.len() / tx.count;
             for to in tx.targets {
-                if port.directional && !self.topology.links.contains(&(id, to)) {
+                if port.directional
+                    && port.radio_position.is_none()
+                    && !self.topology.links.contains(&(id, to))
+                {
                     self.dropped += tx.count as u64;
                     continue;
                 }
@@ -782,7 +846,7 @@ impl FleetScheduler {
         let mut net = self.network.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(topology) = topology {
             if topology.ports.keys().any(|id| {
-                let owner = id & !SECONDARY;
+                let owner = id & !(SECONDARY | RADIO);
                 !owners.lanes.contains_key(&owner)
                     || owners.closing.contains_key(&owner)
                     || !topology.ports.contains_key(&owner)
@@ -796,7 +860,7 @@ impl FleetScheduler {
         let mut wake = HashSet::new();
         for _ in 0..net.ready.len() {
             let (endpoint, (task, request), value) = net.ready.pop_front().unwrap();
-            let machine = endpoint & !SECONDARY;
+            let machine = endpoint & !(SECONDARY | RADIO);
             let reply = Command::Reply {
                 machine,
                 task,
@@ -837,6 +901,7 @@ mod tests {
             trunks: vec![],
             ports: (1..=count)
                 .map(|id| NetworkPort {
+                    radio_position: None,
                     machine: id,
                     address: id,
                     segment: 1,
@@ -894,6 +959,56 @@ mod tests {
         assert_ne!(original, generation(&mut restored));
     }
 
+    #[test]
+    fn radio_is_opt_in_and_direct_per_channel_and_world() {
+        let mut net = Network::default();
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports: (1..=6)
+                    .map(|id| NetworkPort {
+                        machine: id | RADIO,
+                        address: id,
+                        delay: 1,
+                        directional: true,
+                        branch: 0,
+                        segment: if id == 6 { 2 } else { 1 },
+                        radio_position: Some([
+                            0,
+                            if id == 2 {
+                                64
+                            } else if id == 3 {
+                                65
+                            } else {
+                                0
+                            },
+                            0,
+                        ]),
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let tune = |ch| call(11, vec![ComputerValue::I32(ch)]);
+        let mut packet = send(0, 1, &[42]);
+        packet.operation = 8;
+        packet.arguments = vec![ComputerValue::I32(2), packet.arguments[0].clone()].into();
+        assert!(matches!(
+            net.request(1, &packet),
+            Some(ReplyValue::Failure(..))
+        ));
+        for id in [1, 2, 3, 4, 6] {
+            net.request(id, &tune(if id == 4 { 2 } else { 1 }));
+        }
+        assert!(net.request(1, &packet).is_none());
+        assert_eq!(net.tx[&(1 | RADIO)].targets, vec![2 | RADIO]);
+        net.advance();
+        assert_eq!(net.endpoints[&(2 | RADIO)].inbox.len(), 1);
+        net.request(2, &tune(0));
+        assert!(net.endpoints[&(2 | RADIO)].inbox.is_empty());
+        assert!(net.request(1, &packet).is_none());
+        assert!(net.tx[&(1 | RADIO)].targets.is_empty());
+    }
     #[test]
     fn directional_setup_then_aim_return_beam() {
         let mut net = Network::default();
@@ -967,6 +1082,7 @@ mod tests {
         let mut net = Network::default();
         let ports = (1..=4)
             .map(|id| NetworkPort {
+                radio_position: None,
                 machine: id,
                 segment: 1,
                 address: id,
@@ -1194,6 +1310,7 @@ mod tests {
         Topology::build(NetworkTopology {
             ports: (1..=3)
                 .map(|id| NetworkPort {
+                    radio_position: None,
                     machine: id,
                     address: id,
                     segment: id,
@@ -1245,6 +1362,7 @@ mod tests {
             Topology::build(NetworkTopology {
                 ports: (1..=count)
                     .map(|id| NetworkPort {
+                        radio_position: None,
                         machine: id,
                         address: id,
                         segment: 1,
@@ -1309,6 +1427,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, branch)| NetworkPort {
+                radio_position: None,
                 machine: i as u64 + 1,
                 address: i as u64 + 1,
                 segment: 1,
@@ -1363,6 +1482,7 @@ mod tests {
         let mut ports: Vec<_> = topology(2, 1, None).ports.into_values().collect();
         for machine in [1 | SECONDARY, 3] {
             ports.push(NetworkPort {
+                radio_position: None,
                 machine,
                 address: machine,
                 segment: 2,

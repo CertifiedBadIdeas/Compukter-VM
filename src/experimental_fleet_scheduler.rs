@@ -1355,7 +1355,7 @@ impl FleetScheduler {
         if owners.lanes.len() >= 4096 {
             return Err((SubmitError::Capacity, computer));
         }
-        let Some(id) = owners.next_id else {
+        let Some(id) = owners.next_id.filter(|&id| id < network::RADIO) else {
             return Err((SubmitError::IdentityExhausted, computer));
         };
         let lane = owners.next_lane;

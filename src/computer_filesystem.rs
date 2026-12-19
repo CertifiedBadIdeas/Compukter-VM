@@ -265,8 +265,8 @@ impl ComputerMachine {
             ])),
             ["dev", "tty0"] => Ok(Description("foreground terminal\n".into())),
             ["dev", "redstone"] => Ok(Description("local redstone I/O\n".into())),
-            ["dev", "net"] => Ok(dir(&["eth0", "eth1"])),
-            ["dev", "net", nic @ ("eth0" | "eth1")] => {
+            ["dev", "net"] => Ok(dir(&["eth0", "eth1", "wlan0"])),
+            ["dev", "net", nic @ ("eth0" | "eth1" | "wlan0")] => {
                 Ok(Description(format!("network interface slot {nic}\n")))
             }
             ["dev", "by-side"] => Ok(dir(&sides)),
