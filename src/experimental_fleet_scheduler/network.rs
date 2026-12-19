@@ -13,6 +13,7 @@ use super::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 mod air;
+mod terrain;
 pub use air::Radio;
 mod switch;
 use switch::{Fabric, Relay};
@@ -57,7 +58,7 @@ struct Segment {
 }
 #[derive(Default)]
 struct Topology {
-    cell_width: i32,
+    receivers: air::Grid<u64>,
     fabric: Fabric,
     ports: HashMap<u64, NetworkPort>,
     segments: HashMap<u64, Segment>,
@@ -69,15 +70,11 @@ impl Topology {
             return Err(SubmitError::InvalidInput);
         }
         let mut next = Self::default();
-        let mut strongest = 0u64;
-        let mut threshold = u32::MAX;
         for p in input.ports {
             if let Some(radio) = p.radio {
                 if radio.sensitivity_pw == 0 || radio.power_mw == 0 {
                     return Err(SubmitError::InvalidInput);
                 }
-                strongest = strongest.max(u64::from(radio.power_mw));
-                threshold = threshold.min(radio.sensitivity_pw);
             }
             let group = next.segments.entry(p.segment).or_insert_with(|| Segment {
                 delay: p.delay,
@@ -101,7 +98,6 @@ impl Topology {
                 return Err(SubmitError::InvalidInput);
             }
         }
-        next.cell_width = (4096 * strongest / u64::from(threshold)).isqrt().max(1) as i32;
         for (a, b) in input.links {
             let from = next.ports.get(&a).ok_or(SubmitError::InvalidInput)?;
             let to = next.ports.get(&b).ok_or(SubmitError::InvalidInput)?;
@@ -168,6 +164,7 @@ pub(super) struct Network {
     // Keep disconnected machines opted in until their worker removes the actor.
     opted: HashSet<u64>,
     survey: bool,
+    terrain: terrain::Terrain,
     channels: HashMap<u64, u8>,
     endpoints: HashMap<u64, Endpoint>,
     tx: BTreeMap<u64, Send>,
@@ -258,6 +255,11 @@ impl Network {
             }
         }
         self.reconcile_outputs(&next, &affected, &rewired);
+        for (&id, &channel) in &self.channels {
+            if let Some(&port) = next.ports.get(&id) {
+                next.receivers.tune(port, 0, channel);
+            }
+        }
         self.topology = next;
     }
 
@@ -333,6 +335,9 @@ impl Network {
     fn remove_port(&mut self, id: u64) {
         if self.opted.remove(&id) {
             if let Some(port) = self.topology.ports.remove(&id) {
+                if let Some(&channel) = self.channels.get(&id) {
+                    self.topology.receivers.tune(port, channel, 0);
+                }
                 let group = self.topology.segments.get_mut(&port.segment).unwrap();
                 group.members.remove(&port.address);
                 group.learned.remove(&port.address);
@@ -426,6 +431,9 @@ impl Network {
                 if *channel == -1 || *channel == i32::from(current) {
                     return Some(ReplyValue::I32(current.into()));
                 }
+                self.topology
+                    .receivers
+                    .tune(self.topology.ports[&radio], current, *channel as u8);
                 self.disconnect(radio);
                 self.purge(|endpoint| endpoint == radio);
                 self.endpoints.entry(radio).or_default();
@@ -527,7 +535,24 @@ impl Network {
                         .into_iter()
                         .collect::<Vec<_>>(),
                     2 if address == 0 && count == 1 => {
-                        peers.values().copied().filter(reachable).collect()
+                        if let Some(source) = port.radio {
+                            let mut found = Vec::new();
+                            self.topology.receivers.nearby(
+                                port.segment,
+                                self.channels[&id],
+                                source,
+                                |to| {
+                                    if reachable(&to) {
+                                        found.push(to);
+                                    }
+                                },
+                            );
+                            // Preserve segment address order regardless of hash seeds.
+                            found.sort_unstable_by_key(|to| self.topology.ports[to].address);
+                            found
+                        } else {
+                            peers.values().copied().filter(reachable).collect()
+                        }
                     }
                     _ => return invalid(),
                 };
@@ -663,9 +688,11 @@ impl Network {
     }
 
     // The host reads only staged pairs, then samples terrain outside the lock.
-    // A transmission staged during the round trip waits for the next survey.
+    // New transmissions can reuse sampled geometry, but misses wait for another survey.
     fn paths(&mut self, slots: &mut [[u8; 24]]) {
         self.survey = true;
+        self.terrain.begin(self.tick);
+        let mut queued = HashSet::new();
         slots.fill([0; 24]);
         let mut out = slots.iter_mut();
         for (&id, tx) in self
@@ -677,7 +704,12 @@ impl Network {
                 continue;
             }
             for &to in &tx.targets[tx.losses.len()..] {
+                let path = self.topology.path(id, to);
+                if self.terrain.get(path).is_some() || !queued.insert(path) {
+                    continue;
+                }
                 let Some(slot) = out.next() else { return };
+                self.terrain.requests.insert((id ^ RADIO, to ^ RADIO), path);
                 slot[..8].copy_from_slice(&(id ^ RADIO).to_le_bytes());
                 slot[8..16].copy_from_slice(&(to ^ RADIO).to_le_bytes());
             }
@@ -685,16 +717,15 @@ impl Network {
     }
 
     fn sample(&mut self, from: u64, to: u64, loss: u8) {
-        if let Some(tx) = self.tx.get_mut(&(from | RADIO)) {
-            if tx.targets.get(tx.losses.len()) == Some(&(to | RADIO)) {
-                tx.losses.push(loss);
-            }
-        }
+        self.terrain.record(self.tick, (from, to), loss);
     }
 
     fn advance(&mut self) {
         self.traffic.clear();
         self.activity.clear();
+        if self.survey {
+            self.terrain.begin(self.tick);
+        }
         self.tick += 1;
         let mut receivers = Vec::new();
         if let Some(due) = self.flights.remove(&self.tick) {
@@ -717,15 +748,20 @@ impl Network {
             let port = self.topology.ports[&id];
             let tx = self.tx.get_mut(&id).unwrap();
             if let Some(position) = port.radio {
-                if self.survey && tx.losses.len() != tx.targets.len() {
-                    continue;
+                if self.survey {
+                    // Retain completed prefixes across partial surveys. Opposite
+                    // directions can consume the same reply in this tick.
+                    while let Some(&to) = tx.targets.get(tx.losses.len()) {
+                        let Some(loss) = self.terrain.get(self.topology.path(id, to)) else {
+                            break;
+                        };
+                        tx.losses.push(loss);
+                    }
+                    if tx.losses.len() != tx.targets.len() {
+                        continue;
+                    }
                 }
-                if !air.acquire(
-                    port.segment,
-                    self.channels[&id],
-                    position,
-                    self.topology.cell_width,
-                ) {
+                if !air.acquire(port.segment, self.channels[&id], position) {
                     let endpoint = self.endpoints.get_mut(&id).unwrap();
                     endpoint.busy_ticks = endpoint.busy_ticks.saturating_add(1);
                     next.get_or_insert(id);
@@ -929,7 +965,7 @@ impl FleetScheduler {
                 for (i, t) in ports.iter().enumerate() {
                     let depth = net.outputs.get(&(id, i as u8 + 1)).map_or(0, |q| q.len());
                     let at = 8 + 8 * i;
-                    for (dst, v) in slot[at..at + 8].chunks_exact_mut(2).zip([
+                    for (dst, v) in slot[at..at + 8].as_chunks_mut::<2>().0.iter_mut().zip([
                         t.rx,
                         t.tx,
                         depth as u16,
@@ -1152,6 +1188,65 @@ mod tests {
     }
 
     #[test]
+    fn radio_survey_pages_keep_address_order_and_skip_warm_paths() {
+        let mut net = Network::default();
+        let ports = (1..=42)
+            .map(|id| NetworkPort {
+                machine: id | RADIO,
+                address: 43 - id,
+                delay: 1,
+                directional: true,
+                branch: 0,
+                segment: 1,
+                radio: Some(Radio::builtin([id as i32, 0, 0])),
+            })
+            .collect();
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        for id in 1..=42 {
+            net.request(id, &call(11, vec![ComputerValue::I32(1)]));
+        }
+        let packet = |address| {
+            let mut p = send(address, 1, &[42]);
+            p.operation = 8;
+            p.arguments = vec![ComputerValue::I32(2), p.arguments[0].clone()].into();
+            p
+        };
+        let mut slots = [[0; 24]; 32];
+        // Warm a path in the middle of the subsequent broadcast.
+        assert!(net.request(1, &packet(10)).is_none());
+        net.paths(&mut slots);
+        net.sample(1, 33, 12);
+        net.advance();
+        assert!(net.request(1, &packet(0)).is_none());
+        let mut requested = Vec::new();
+        for count in [32, 8] {
+            net.paths(&mut slots);
+            assert_eq!(slots.iter().filter(|s| s[0] != 0).count(), count);
+            for s in &slots[..count] {
+                requested.push(s[8]);
+                net.sample(1, s[8].into(), 0);
+            }
+            net.advance();
+        }
+        assert_eq!(
+            requested,
+            (2..=42).rev().filter(|&id| id != 33).collect::<Vec<_>>()
+        );
+        assert!(net.tx.is_empty());
+        net.remove(3);
+        assert!(net.request(1, &packet(0)).is_none());
+        assert_eq!(net.tx[&(1 | RADIO)].targets.len(), 40);
+        net.paths(&mut slots);
+        assert_eq!(slots, [[0; 24]; 32]);
+    }
+
+    #[test]
     fn radio_surveys_wait_for_samples_then_serialize_nearby_senders() {
         let mut net = Network::default();
         net.replace(
@@ -1185,6 +1280,7 @@ mod tests {
         net.advance();
         assert_eq!(net.tx.len(), 2);
         net.paths(&mut slots);
+        assert_eq!(slots[1], [0; 24], "reverse path should share the sample");
         for slot in slots {
             net.sample(slot[0].into(), slot[8].into(), 12);
         }
@@ -1194,6 +1290,34 @@ mod tests {
         net.advance();
         assert!(net.tx.is_empty());
         assert_eq!(net.delivered, 0);
+        assert!(net.request(2, &packet).is_none());
+        net.paths(&mut slots);
+        assert_eq!(slots, [[0; 24]; 2]);
+        net.advance();
+        assert!(net.tx.is_empty());
+        assert_eq!(net.delivered, 0);
+        let mut moved = net.topology.ports.values().copied().collect::<Vec<_>>();
+        moved
+            .iter_mut()
+            .find(|p| p.machine == (2 | RADIO))
+            .unwrap()
+            .radio
+            .as_mut()
+            .unwrap()
+            .position[0] -= 1;
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports: moved,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert!(net.request(1, &packet).is_none());
+        net.paths(&mut slots);
+        assert_eq!(slots[0][0], 1);
+        assert_eq!(slots[0][8], 2);
+        net.sample(1, 2, 100);
+        net.advance();
         net.request(2, &tune(0));
         assert!(net.endpoints[&(2 | RADIO)].inbox.is_empty());
         assert!(net.request(1, &packet).is_none());
