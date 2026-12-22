@@ -4,12 +4,10 @@
  * Licensed under the Apache License, Version 2.0.
  */
 
-//! Private experimental transport. No worker calls into the JVM.
+//! Private transport. No worker calls into the JVM.
 use crate::{bytes, chars, ints, status, write_handle, write_long};
-use compukter_ffi::{experimental_fleet, FfiStatus};
-use compukter_vm::experimental_fleet_scheduler::{
-    FleetConfig, ReplyValue, RequestInspection, SubmitError,
-};
+use compukter_ffi::{fleet, FfiStatus};
+use compukter_vm::fleet_scheduler::{FleetConfig, ReplyValue, RequestInspection, SubmitError};
 use jni::{
     objects::{JByteArray, JCharArray, JClass, JIntArray, JLongArray},
     sys::{jint, jlong},
@@ -20,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-type Fleet = experimental_fleet::FleetTransport;
+type Fleet = fleet::FleetTransport;
 static FLEETS: OnceLock<Mutex<HashMap<u64, Fleet>>> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
 fn fleets() -> &'static Mutex<HashMap<u64, Fleet>> {
@@ -39,9 +37,7 @@ fn submit(result: Result<(), SubmitError>) -> jint {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_requestLifecycle<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_requestLifecycle<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -74,9 +70,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_deployment<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_deployment<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -142,9 +136,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_filesystemQuery<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_filesystemQuery<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -204,9 +196,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_resourceSnapshot<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_resourceSnapshot<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -230,7 +220,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_filesystemGeneration<
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_filesystemGeneration<
     'a,
 >(
     mut env: EnvUnowned<'a>,
@@ -256,9 +246,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_redstoneInput<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_redstoneInput<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -279,7 +267,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_confirmRedstoneOutput<
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_confirmRedstoneOutput<
     'a,
 >(
     mut env: EnvUnowned<'a>,
@@ -305,9 +293,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_terminalUpdate<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_terminalUpdate<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -332,9 +318,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_create<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_create<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     artifact: JByteArray<'a>,
@@ -427,7 +411,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
                 over_budget_detail: dt.into_boxed_str(),
             }]
         };
-        let scheduler = match experimental_fleet::create_with_execution_mode(
+        let scheduler = match fleet::create_with_execution_mode(
             &bytes(env, &artifact)?,
             &bytes(env, &schemas)?,
             count as usize,
@@ -456,7 +440,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_grant<'a>(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_grant<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -494,9 +478,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_grantFrame<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_grantFrame<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -536,7 +518,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_stop<'a>(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_stop<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -556,7 +538,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_completeCompilation<
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_completeCompilation<
     'a,
 >(
     mut env: EnvUnowned<'a>,
@@ -577,16 +559,12 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
         }
         let payload = bytes(env, &payload)?;
         let result = if kind == 0 {
-            compukter_vm::experimental_fleet_scheduler::CompilationResult::Artifact(
-                payload.into_boxed_slice(),
-            )
+            compukter_vm::fleet_scheduler::CompilationResult::Artifact(payload.into_boxed_slice())
         } else {
             let Ok(detail) = String::from_utf8(payload) else {
                 return Ok(code(FfiStatus::InvalidArgument));
             };
-            compukter_vm::experimental_fleet_scheduler::CompilationResult::Failure(
-                detail.into_boxed_str(),
-            )
+            compukter_vm::fleet_scheduler::CompilationResult::Failure(detail.into_boxed_str())
         };
         let map = fleets().lock().unwrap_or_else(|e| e.into_inner());
         Ok(map
@@ -602,9 +580,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_resolveCost<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_resolveCost<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -632,7 +608,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_reply<'a>(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_reply<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -684,9 +660,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_eventGeneration<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_eventGeneration<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -709,9 +683,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_waitEvents<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_waitEvents<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -737,7 +709,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_poll<'a>(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_poll<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -750,9 +722,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_pollLifecycle<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_pollLifecycle<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -805,7 +775,7 @@ fn copy_poll(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_close<'a>(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_close<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -832,9 +802,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_replyWire<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_replyWire<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -847,7 +815,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
         if machine < 0 || task < 0 || request < 0 || payload.len(env)? > 65536 {
             return Ok(code(FfiStatus::InvalidArgument));
         }
-        let Some(value) = experimental_fleet::decode_reply(&bytes(env, &payload)?) else {
+        let Some(value) = fleet::decode_reply(&bytes(env, &payload)?) else {
             return Ok(code(FfiStatus::InvalidArgument));
         };
         let map = fleets().lock().unwrap_or_else(|e| e.into_inner());
@@ -863,9 +831,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_replyFailure<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_replyFailure<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -910,9 +876,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_terminalKey<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_terminalKey<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -957,9 +921,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_terminalText<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_terminalText<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -994,9 +956,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_canonicalLine<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_canonicalLine<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -1024,9 +984,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_attachSession<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_attachSession<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -1051,7 +1009,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_attachSessionWithTimers<
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_attachSessionWithTimers<
     'a,
 >(
     mut env: EnvUnowned<'a>,
@@ -1067,7 +1025,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
             return Ok(code(FfiStatus::InvalidArgument));
         }
         let data = bytes(env, &packed)?;
-        let Some(timers) = experimental_fleet::decode_timers(&data) else {
+        let Some(timers) = fleet::decode_timers(&data) else {
             return Ok(code(FfiStatus::InvalidArgument));
         };
         let mut map = fleets().lock().unwrap_or_else(|e| e.into_inner());
@@ -1084,9 +1042,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_detachWithTimers<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_detachWithTimers<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -1114,9 +1070,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_detach<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_detach<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -1139,9 +1093,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_restoreSession<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_restoreSession<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -1168,9 +1120,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 
 /// The JVM owns one reusable direct buffer; the synchronous call retains no pointer.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_commandsV1<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_commandsV1<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -1178,8 +1128,8 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
     length: jint,
 ) -> jint {
     status(&mut env, |env| {
-        let offset = experimental_fleet::COMMAND_BATCH_BYTES;
-        let capacity = experimental_fleet::COMMAND_BATCH_CAPACITY;
+        let offset = fleet::COMMAND_BATCH_BYTES;
+        let capacity = fleet::COMMAND_BATCH_CAPACITY;
         if length < 0
             || length as usize > offset
             || env.get_direct_buffer_capacity(&buffer)? != offset + capacity
@@ -1193,7 +1143,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
         Ok(code(
             all.get(&(handle as u64))
                 .map_or(FfiStatus::StaleHandle, |fleet| {
-                    experimental_fleet::submit_commands_v1(fleet, bytes, output)
+                    fleet::submit_commands_v1(fleet, bytes, output)
                 }),
         ))
     })
@@ -1201,19 +1151,17 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 
 /// Resolve the versioned capability before creating any fleet or worker.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_commandBatchVersion<
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_commandBatchVersion<
     'a,
 >(
     _: EnvUnowned<'a>,
     _: JClass<'a>,
 ) -> jint {
-    experimental_fleet::COMMAND_BATCH_VERSION as jint
+    fleet::COMMAND_BATCH_VERSION as jint
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_clockV1<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_clockV1<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -1224,8 +1172,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
         let Ok(length) = usize::try_from(length) else {
             return Ok(code(FfiStatus::InvalidArgument));
         };
-        if !(experimental_fleet::CLOCK_USAGE..=experimental_fleet::CLOCK_MAX_BYTES)
-            .contains(&length)
+        if !(fleet::CLOCK_USAGE..=fleet::CLOCK_MAX_BYTES).contains(&length)
             || length > env.get_direct_buffer_capacity(&buffer)?
         {
             return Ok(code(FfiStatus::InvalidArgument));
@@ -1236,7 +1183,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
             FfiStatus::StaleHandle,
             |fleet| {
                 // The JVM serializes access and retains the direct buffer for this synchronous call.
-                experimental_fleet::clock_v1(fleet, unsafe {
+                fleet::clock_v1(fleet, unsafe {
                     std::slice::from_raw_parts_mut(address, length)
                 })
             },
@@ -1245,7 +1192,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_clockVersion(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_clockVersion(
     _: EnvUnowned<'_>,
     _: JClass<'_>,
 ) -> jint {
@@ -1253,9 +1200,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimentalFleet_networkV1<
-    'a,
->(
+pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniFleet_networkV1<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
     handle: jlong,
@@ -1266,8 +1211,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
         let Ok(length) = usize::try_from(length) else {
             return Ok(code(FfiStatus::InvalidArgument));
         };
-        if !(experimental_fleet::NETWORK_USAGE..=experimental_fleet::NETWORK_MAX_BYTES)
-            .contains(&length)
+        if !(fleet::NETWORK_USAGE..=fleet::NETWORK_MAX_BYTES).contains(&length)
             || length > env.get_direct_buffer_capacity(&buffer)?
         {
             return Ok(code(FfiStatus::InvalidArgument));
@@ -1278,7 +1222,7 @@ pub extern "system" fn Java_ru_lazyhat_compukters_lang_runtime_vm_JniExperimenta
             FfiStatus::StaleHandle,
             |fleet| {
                 // The JVM serializes access and retains the direct buffer for this synchronous call.
-                experimental_fleet::network_v1(fleet, unsafe {
+                fleet::network_v1(fleet, unsafe {
                     std::slice::from_raw_parts_mut(address, length)
                 })
             },

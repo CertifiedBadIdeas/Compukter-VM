@@ -259,7 +259,7 @@ impl Drop for WorkerOutput<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::experimental_fleet_scheduler::{FleetEventSignal, FleetMemoryLimits};
+    use crate::fleet_scheduler::{FleetEventSignal, FleetMemoryLimits};
     use crate::{ComputerAdvanceOutcome, ComputerValue};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};

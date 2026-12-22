@@ -44,9 +44,9 @@ mod decode;
 mod deployment;
 pub mod diagnostic;
 mod execution;
-#[cfg(feature = "experimental-fleet-scheduler")]
-pub mod experimental_fleet_scheduler;
 pub mod filesystem;
+#[cfg(feature = "fleet-scheduler")]
+pub mod fleet_scheduler;
 pub mod limits;
 mod live_registry;
 mod process;

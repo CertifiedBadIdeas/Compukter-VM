@@ -45,42 +45,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const EMPTY_CAPABILITY_SCHEMAS: [u8; 2] = [1, 0];
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[test]
 fn checkpoint_detach_selector_preserves_session_until_terminal_delivery() {
-    use compukter_ffi::experimental_fleet_abi::*;
+    use compukter_ffi::fleet_abi::*;
     use std::time::{Duration, Instant};
     let config = [1, 4, 1, 64, 64, 16, 32, 0];
     let mut fleet = 0;
     assert_eq!(
-        unsafe { compukter_experimental_fleet_create(config.as_ptr(), &mut fleet) },
+        unsafe { compukter_fleet_create(config.as_ptr(), &mut fleet) },
         FfiStatus::Ok
     );
     let session = create_machine(&terminal_artifact());
     let mut machine = 0;
     assert_eq!(
-        unsafe { compukter_experimental_fleet_attach(fleet, session, &mut machine) },
+        unsafe { compukter_fleet_attach(fleet, session, &mut machine) },
         FfiStatus::Ok
     );
     assert_eq!(
-        compukter_experimental_fleet_redstone(fleet, machine, 1, 0x123456),
+        compukter_fleet_redstone(fleet, machine, 1, 0x123456),
         FfiStatus::Ok
     );
     assert_eq!(
-        compukter_experimental_fleet_request_lifecycle(fleet, machine, 3, 0),
+        compukter_fleet_request_lifecycle(fleet, machine, 3, 0),
         FfiStatus::Ok
     );
     let mut written = 0;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let status = unsafe {
-            compukter_experimental_fleet_poll_lifecycle(
-                fleet,
-                machine,
-                std::ptr::null_mut(),
-                0,
-                &mut written,
-            )
+            compukter_fleet_poll_lifecycle(fleet, machine, std::ptr::null_mut(), 0, &mut written)
         };
         if status == FfiStatus::BufferTooSmall {
             break;
@@ -91,13 +85,13 @@ fn checkpoint_detach_selector_preserves_session_until_terminal_delivery() {
     }
     let mut restored = 0;
     assert_eq!(
-        unsafe { compukter_experimental_fleet_recover(fleet, machine, &mut restored) },
+        unsafe { compukter_fleet_recover(fleet, machine, &mut restored) },
         FfiStatus::BusyHandle
     );
     let mut output = vec![0; written];
     assert_eq!(
         unsafe {
-            compukter_experimental_fleet_poll_lifecycle(
+            compukter_fleet_poll_lifecycle(
                 fleet,
                 machine,
                 output.as_mut_ptr(),
@@ -117,50 +111,44 @@ fn checkpoint_detach_selector_preserves_session_until_terminal_delivery() {
     assert_eq!(u64::from_le_bytes(output[17..25].try_into().unwrap()), 0);
     assert_eq!(u32::from_le_bytes(output[25..29].try_into().unwrap()), 0);
     assert_eq!(
-        unsafe { compukter_experimental_fleet_recover(fleet, machine, &mut restored) },
+        unsafe { compukter_fleet_recover(fleet, machine, &mut restored) },
         FfiStatus::Ok
     );
     assert_eq!(compukter_close(restored), FfiStatus::Ok);
-    assert_eq!(compukter_experimental_fleet_close(fleet), FfiStatus::Ok);
+    assert_eq!(compukter_fleet_close(fleet), FfiStatus::Ok);
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[test]
 fn independent_lifecycle_retries_preserve_both_poll_streams_and_session_ownership() {
-    use compukter_ffi::experimental_fleet_abi::*;
+    use compukter_ffi::fleet_abi::*;
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(5);
     let config = [1, 4, 1, 64, 64, 16, 32, 0];
     let mut fleet = 0;
     assert_eq!(
-        unsafe { compukter_experimental_fleet_create(config.as_ptr(), &mut fleet) },
+        unsafe { compukter_fleet_create(config.as_ptr(), &mut fleet) },
         FfiStatus::Ok
     );
     let mut machines = [0; 2];
     for machine in &mut machines {
         let session = create_machine(&terminal_artifact());
         assert_eq!(
-            unsafe { compukter_experimental_fleet_attach(fleet, session, machine) },
+            unsafe { compukter_fleet_attach(fleet, session, machine) },
             FfiStatus::Ok
         );
         assert_eq!(compukter_close(session), FfiStatus::StaleHandle);
     }
     let [a, b] = machines;
-    assert_eq!(
-        compukter_experimental_fleet_observe(fleet, a, 100, 1, 0),
-        FfiStatus::Ok
-    );
-    assert_eq!(
-        compukter_experimental_fleet_observe(fleet, b, 200, 1, 0),
-        FfiStatus::Ok
-    );
-    while compukter_experimental_fleet_observe(fleet, b, 201, 1, 0) == FfiStatus::BusyHandle {
+    assert_eq!(compukter_fleet_observe(fleet, a, 100, 1, 0), FfiStatus::Ok);
+    assert_eq!(compukter_fleet_observe(fleet, b, 200, 1, 0), FfiStatus::Ok);
+    while compukter_fleet_observe(fleet, b, 201, 1, 0) == FfiStatus::BusyHandle {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
     let mut accepted = 0;
     loop {
-        match compukter_experimental_fleet_observe(fleet, a, 300 + accepted, 1, 0) {
+        match compukter_fleet_observe(fleet, a, 300 + accepted, 1, 0) {
             FfiStatus::Ok => accepted += 1,
             FfiStatus::BusyHandle if accepted >= 3 => break,
             FfiStatus::BusyHandle => std::thread::yield_now(),
@@ -170,28 +158,22 @@ fn independent_lifecycle_retries_preserve_both_poll_streams_and_session_ownershi
     }
     let mut written = 0;
     assert_eq!(
-        unsafe { compukter_experimental_fleet_poll(fleet, std::ptr::null_mut(), 0, &mut written) },
+        unsafe { compukter_fleet_poll(fleet, std::ptr::null_mut(), 0, &mut written) },
         FfiStatus::BufferTooSmall
     );
     let ordinary_length = written;
     assert_eq!(
-        compukter_experimental_fleet_request_lifecycle(fleet, b, 99, 0),
+        compukter_fleet_request_lifecycle(fleet, b, 99, 0),
         FfiStatus::InvalidArgument
     );
     assert_eq!(
-        compukter_experimental_fleet_request_lifecycle(fleet, b, 1, 0),
+        compukter_fleet_request_lifecycle(fleet, b, 1, 0),
         FfiStatus::Ok
     );
     let mut saw_query = false;
     loop {
         let status = unsafe {
-            compukter_experimental_fleet_poll_lifecycle(
-                fleet,
-                b,
-                std::ptr::null_mut(),
-                0,
-                &mut written,
-            )
+            compukter_fleet_poll_lifecycle(fleet, b, std::ptr::null_mut(), 0, &mut written)
         };
         if status == FfiStatus::Ok {
             assert_eq!(written, 0);
@@ -203,48 +185,27 @@ fn independent_lifecycle_retries_preserve_both_poll_streams_and_session_ownershi
         let length = written;
         assert_eq!(
             unsafe {
-                compukter_experimental_fleet_poll_lifecycle(
-                    fleet,
-                    b,
-                    std::ptr::null_mut(),
-                    1,
-                    &mut written,
-                )
+                compukter_fleet_poll_lifecycle(fleet, b, std::ptr::null_mut(), 1, &mut written)
             },
             FfiStatus::InvalidArgument
         );
         assert_eq!(
             unsafe {
-                compukter_experimental_fleet_poll_lifecycle(
-                    fleet,
-                    b,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut written,
-                )
+                compukter_fleet_poll_lifecycle(fleet, b, std::ptr::null_mut(), 0, &mut written)
             },
             FfiStatus::BufferTooSmall
         );
         assert_eq!(written, length);
         let mut recovered = 0;
         assert_eq!(
-            unsafe { compukter_experimental_fleet_recover(fleet, b, &mut recovered) },
+            unsafe { compukter_fleet_recover(fleet, b, &mut recovered) },
             FfiStatus::BusyHandle
         );
-        assert_eq!(
-            compukter_experimental_fleet_close(fleet),
-            FfiStatus::BusyHandle
-        );
+        assert_eq!(compukter_fleet_close(fleet), FfiStatus::BusyHandle);
         let mut event = vec![0; length];
         assert_eq!(
             unsafe {
-                compukter_experimental_fleet_poll_lifecycle(
-                    fleet,
-                    b,
-                    event.as_mut_ptr(),
-                    length,
-                    &mut written,
-                )
+                compukter_fleet_poll_lifecycle(fleet, b, event.as_mut_ptr(), length, &mut written)
             },
             FfiStatus::Ok
         );
@@ -261,23 +222,18 @@ fn independent_lifecycle_retries_preserve_both_poll_streams_and_session_ownershi
     );
     let mut recovered = 0;
     assert_eq!(
-        unsafe { compukter_experimental_fleet_recover(fleet, b, &mut recovered) },
+        unsafe { compukter_fleet_recover(fleet, b, &mut recovered) },
         FfiStatus::Ok
     );
     let mut duplicate = 0;
     assert_eq!(
-        unsafe { compukter_experimental_fleet_recover(fleet, b, &mut duplicate) },
+        unsafe { compukter_fleet_recover(fleet, b, &mut duplicate) },
         FfiStatus::InvalidArgument
     );
     let mut ordinary = vec![0; ordinary_length];
     assert_eq!(
         unsafe {
-            compukter_experimental_fleet_poll(
-                fleet,
-                ordinary.as_mut_ptr(),
-                ordinary.len(),
-                &mut written,
-            )
+            compukter_fleet_poll(fleet, ordinary.as_mut_ptr(), ordinary.len(), &mut written)
         },
         FfiStatus::Ok
     );
@@ -285,14 +241,14 @@ fn independent_lifecycle_retries_preserve_both_poll_streams_and_session_ownershi
     assert_eq!(u64::from_le_bytes(ordinary[1..9].try_into().unwrap()), a);
     assert_eq!(u64::from_le_bytes(ordinary[9..17].try_into().unwrap()), 100);
     assert_eq!(
-        compukter_experimental_fleet_request_lifecycle(fleet, a, 0, 0),
+        compukter_fleet_request_lifecycle(fleet, a, 0, 0),
         FfiStatus::Ok
     );
     let mut stopped = [0; 128];
     loop {
         assert_eq!(
             unsafe {
-                compukter_experimental_fleet_poll_lifecycle(
+                compukter_fleet_poll_lifecycle(
                     fleet,
                     a,
                     stopped.as_mut_ptr(),
@@ -309,25 +265,25 @@ fn independent_lifecycle_retries_preserve_both_poll_streams_and_session_ownershi
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert_eq!(compukter_experimental_fleet_close(fleet), FfiStatus::Ok);
+    assert_eq!(compukter_fleet_close(fleet), FfiStatus::Ok);
     assert_eq!(compukter_close(recovered), FfiStatus::Ok);
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[test]
 fn fleet_c_abi_transfers_session_and_retries_event_without_losing_ownership() {
-    use compukter_ffi::experimental_fleet_abi::*;
+    use compukter_ffi::fleet_abi::*;
     use std::time::{Duration, Instant};
     let config = [1, 4, 4, 64, 64, 16, 32, 1];
     let mut fleet = 0;
     assert_eq!(FfiStatus::Ok, unsafe {
-        compukter_experimental_fleet_create(config.as_ptr(), &mut fleet)
+        compukter_fleet_create(config.as_ptr(), &mut fleet)
     });
     let session = create_machine(&terminal_artifact());
     let mut machine = 0;
     let invalid = [0u8; 1];
     assert_eq!(FfiStatus::InvalidArgument, unsafe {
-        compukter_experimental_fleet_attach_timers(
+        compukter_fleet_attach_timers(
             fleet,
             session,
             1,
@@ -337,23 +293,15 @@ fn fleet_c_abi_transfers_session_and_retries_event_without_losing_ownership() {
         )
     });
     assert_eq!(FfiStatus::Ok, unsafe {
-        compukter_experimental_fleet_attach(fleet, session, &mut machine)
+        compukter_fleet_attach(fleet, session, &mut machine)
     });
     assert_eq!(FfiStatus::StaleHandle, compukter_close(session));
-    assert_eq!(
-        FfiStatus::BusyHandle,
-        compukter_experimental_fleet_close(fleet)
-    );
-    assert_eq!(
-        FfiStatus::Ok,
-        compukter_experimental_fleet_detach(fleet, machine)
-    );
+    assert_eq!(FfiStatus::BusyHandle, compukter_fleet_close(fleet));
+    assert_eq!(FfiStatus::Ok, compukter_fleet_detach(fleet, machine));
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut written = 0;
     loop {
-        match unsafe {
-            compukter_experimental_fleet_poll(fleet, std::ptr::null_mut(), 0, &mut written)
-        } {
+        match unsafe { compukter_fleet_poll(fleet, std::ptr::null_mut(), 0, &mut written) } {
             FfiStatus::BufferTooSmall => break,
             FfiStatus::Ok => {
                 assert_eq!(written, 0);
@@ -366,27 +314,24 @@ fn fleet_c_abi_transfers_session_and_retries_event_without_losing_ownership() {
     assert_eq!(written, 29);
     let mut event = vec![0; written];
     assert_eq!(FfiStatus::Ok, unsafe {
-        compukter_experimental_fleet_poll(fleet, event.as_mut_ptr(), event.len(), &mut written)
+        compukter_fleet_poll(fleet, event.as_mut_ptr(), event.len(), &mut written)
     });
     assert_eq!(event[0], 18);
     assert_eq!(u64::from_le_bytes(event[1..9].try_into().unwrap()), machine);
     let mut recovered = 0;
     assert_eq!(FfiStatus::Ok, unsafe {
-        compukter_experimental_fleet_recover(fleet, machine, &mut recovered)
+        compukter_fleet_recover(fleet, machine, &mut recovered)
     });
-    assert_eq!(FfiStatus::Ok, compukter_experimental_fleet_close(fleet));
-    assert_eq!(
-        FfiStatus::StaleHandle,
-        compukter_experimental_fleet_close(fleet)
-    );
+    assert_eq!(FfiStatus::Ok, compukter_fleet_close(fleet));
+    assert_eq!(FfiStatus::StaleHandle, compukter_fleet_close(fleet));
     assert_eq!(FfiStatus::Ok, compukter_close(recovered));
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[test]
 fn fleet_transport_retains_events_until_consumed() {
-    use compukter_ffi::experimental_fleet::{create, FleetTransport};
-    use compukter_vm::experimental_fleet_scheduler::FleetConfig;
+    use compukter_ffi::fleet::{create, FleetTransport};
+    use compukter_vm::fleet_scheduler::FleetConfig;
     use std::time::{Duration, Instant};
     let config = FleetConfig {
         workers: 1,
@@ -420,11 +365,11 @@ fn fleet_transport_retains_events_until_consumed() {
     assert!(transport.poll().is_none());
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[test]
-fn experimental_fleet_exposes_typed_stop_events() {
-    use compukter_ffi::experimental_fleet::WireEvent;
-    use compukter_vm::experimental_fleet_scheduler::FleetConfig;
+fn fleet_exposes_typed_stop_events() {
+    use compukter_ffi::fleet::WireEvent;
+    use compukter_vm::fleet_scheduler::FleetConfig;
     use std::time::{Duration, Instant};
     let config = FleetConfig {
         workers: 1,
@@ -435,7 +380,7 @@ fn experimental_fleet_exposes_typed_stop_events() {
         host_budget: 16,
         maximum_advances_per_tick: 32,
     };
-    let fleet = compukter_ffi::experimental_fleet::create(
+    let fleet = compukter_ffi::fleet::create(
         &support::executable_minimal_vector(),
         &EMPTY_CAPABILITY_SCHEMAS,
         1,
@@ -445,7 +390,7 @@ fn experimental_fleet_exposes_typed_stop_events() {
     fleet.stop(0).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match compukter_ffi::experimental_fleet::poll_event(&fleet).unwrap() {
+        match compukter_ffi::fleet::poll_event(&fleet).unwrap() {
             Some(WireEvent::Stopped {
                 machine,
                 pending,
@@ -480,10 +425,10 @@ fn experimental_fleet_exposes_typed_stop_events() {
     }
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[test]
-fn experimental_fleet_validates_schemas_and_publishes_wire_outcomes() {
-    use compukter_vm::experimental_fleet_scheduler::FleetConfig;
+fn fleet_validates_schemas_and_publishes_wire_outcomes() {
+    use compukter_vm::fleet_scheduler::FleetConfig;
     use std::time::{Duration, Instant};
     let config = FleetConfig {
         workers: 1,
@@ -495,20 +440,16 @@ fn experimental_fleet_validates_schemas_and_publishes_wire_outcomes() {
         maximum_advances_per_tick: 32,
     };
     let artifact = support::executable_minimal_vector();
-    assert!(compukter_ffi::experimental_fleet::create(&artifact, &[1], 1, config).is_err());
-    assert!(
-        compukter_ffi::experimental_fleet::create(&[], &EMPTY_CAPABILITY_SCHEMAS, 0, config)
-            .is_ok()
-    );
+    assert!(compukter_ffi::fleet::create(&artifact, &[1], 1, config).is_err());
+    assert!(compukter_ffi::fleet::create(&[], &EMPTY_CAPABILITY_SCHEMAS, 0, config).is_ok());
     let fleet =
-        compukter_ffi::experimental_fleet::create(&artifact, &EMPTY_CAPABILITY_SCHEMAS, 1, config)
-            .unwrap();
+        compukter_ffi::fleet::create(&artifact, &EMPTY_CAPABILITY_SCHEMAS, 1, config).unwrap();
     fleet.grant(0, 1, 64).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let event = loop {
-        if let Some(event) = compukter_ffi::experimental_fleet::poll_event(&fleet).unwrap() {
+        if let Some(event) = compukter_ffi::fleet::poll_event(&fleet).unwrap() {
             match event {
-                compukter_ffi::experimental_fleet::WireEvent::Outcome(bytes) => break bytes,
+                compukter_ffi::fleet::WireEvent::Outcome(bytes) => break bytes,
                 _ => panic!("unexpected fleet event"),
             }
         }
@@ -520,13 +461,11 @@ fn experimental_fleet_validates_schemas_and_publishes_wire_outcomes() {
     assert_eq!(event[16], 4); // Halted in the ordinary VM outcome wire.
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[test]
 fn stored_session_can_transfer_to_fleet_and_return_with_checkpoint_identity() {
-    use compukter_ffi::experimental_fleet::{
-        attach_session, poll_event, restore_session, WireEvent,
-    };
-    use compukter_vm::experimental_fleet_scheduler::{FleetConfig, FleetScheduler};
+    use compukter_ffi::fleet::{attach_session, poll_event, restore_session, WireEvent};
+    use compukter_vm::fleet_scheduler::{FleetConfig, FleetScheduler};
     use std::time::{Duration, Instant};
     let root = TestRoot::new();
     let store = open_store(root.path());

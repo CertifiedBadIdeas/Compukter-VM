@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
-experimental-fleet-scheduler = ["compukter-ffi/experimental-fleet-scheduler", "dep:compukter-vm"]
+fleet-scheduler = ["compukter-ffi/fleet-scheduler", "dep:compukter-vm"]
 
 [dependencies]
 compukter-ffi = { path = "../ffi" }

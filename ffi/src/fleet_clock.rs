@@ -6,7 +6,7 @@
 
 use super::FleetTransport;
 use crate::FfiStatus;
-use compukter_vm::experimental_fleet_scheduler::{ClockLimits, ClockMember, SubmitError};
+use compukter_vm::fleet_scheduler::{ClockLimits, ClockMember, SubmitError};
 use std::time::{Duration, Instant};
 
 pub const CLOCK_HEADER: usize = 40;
@@ -119,9 +119,7 @@ pub fn clock_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use compukter_vm::experimental_fleet_scheduler::{
-        FleetConfig, FleetMemoryLimits, FleetScheduler,
-    };
+    use compukter_vm::fleet_scheduler::{FleetConfig, FleetMemoryLimits, FleetScheduler};
 
     #[test]
     fn rejects_invalid_packets_before_installing_a_tick() {

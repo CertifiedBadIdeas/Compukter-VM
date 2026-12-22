@@ -251,7 +251,7 @@ pub enum ComputerFileReadError {
 /// Constant-size work counters and internal input waits for worker scheduling.
 /// Completing a wait is progress even when that advance retires no instructions.
 /// No heap/resource traversal.
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct ComputerExecutionWork {
     scope: u64,
@@ -414,10 +414,10 @@ struct CompilationTransaction {
 }
 
 impl ComputerMachine {
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn fleet_attachable_with_timers(
         &self,
-        timers: &[crate::experimental_fleet_scheduler::FleetTimer],
+        timers: &[crate::fleet_scheduler::FleetTimer],
     ) -> bool {
         use std::collections::HashSet;
         let mut seen = HashSet::new();
@@ -501,7 +501,7 @@ impl ComputerMachine {
 
     // Exposure reserves a stable ID, but only admitted requests have a host
     // that can wake the process. Retry the rest after inspection or quota refill.
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn update_host_admission(
         &mut self,
         pending: &std::collections::HashSet<(u32, u64)>,
@@ -511,7 +511,7 @@ impl ComputerMachine {
         }
     }
 
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub fn fleet_process_scopes(&self) -> Vec<u64> {
         let mut scopes: Vec<_> = self.sessions.iter().map(|frame| frame.scope_id).collect();
         scopes.sort_unstable();
@@ -519,7 +519,7 @@ impl ComputerMachine {
     }
 
     /// Confirmed world output after accepted fleet commands have drained.
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub fn fleet_confirmed_redstone_output(&self) -> u32 {
         self.redstone.confirmed_output()
     }
@@ -921,7 +921,7 @@ impl ComputerMachine {
         })
     }
 
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn parse_inspection_path(&self, path: &str) -> Result<VirtualPath, FileSystemError> {
         VirtualPath::parse_utf8(path, self.filesystem.limits())
     }
@@ -1309,7 +1309,7 @@ impl ComputerMachine {
         )
     }
 
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn execution_work(&self) -> ComputerExecutionWork {
         let frame = self.active_frame();
         let accounting = frame.session.accounting();
@@ -1325,7 +1325,7 @@ impl ComputerMachine {
 
     // A turn may start or retire a child. Include retired scopes and the suspended
     // stack in the same total, so a scope change cannot refund or double charge work.
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn guest_fuel(&self) -> u128 {
         let retired = &self.retired_execution;
         let base = u128::from(retired.fixed_guest_units) + u128::from(retired.dynamic_guest_units);
@@ -1335,7 +1335,7 @@ impl ComputerMachine {
         })
     }
 
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn minimum_guest_budget(&self) -> u32 {
         self.active_frame().session.minimum_guest_budget()
     }
@@ -2286,7 +2286,7 @@ impl ComputerMachine {
 
     /// Resolve every unacknowledged external route exactly once without advancing execution.
     /// Reverse indexes avoid repeated route-table searches; preserved timer routes remain intact.
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn settle_fleet_checkpoint_requests(
         &mut self,
         preserve: impl Fn(u32, u64) -> bool,
@@ -4625,7 +4625,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     fn checkpoint_settlement_retains_preserved_routes_at_either_position() {
         for preserved_index in 0..2 {
             let operations = [
@@ -7117,7 +7117,7 @@ mod tests {
         assert_eq!(vec![(true, 1), (false, 1)], events);
     }
 
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     #[test]
     fn fleet_adoption_distinguishes_unpublished_and_in_flight_requests() {
         let operations = [OperationSchema::asynchronous(&[], HostValueType::Unit)];
@@ -7160,7 +7160,7 @@ mod tests {
         let request = external_request(&mut computer);
         assert_eq!(request.scope, 1);
         assert_ne!(request.id, parent.id);
-        #[cfg(feature = "experimental-fleet-scheduler")]
+        #[cfg(feature = "fleet-scheduler")]
         {
             // The parent's allowance exposed the child but did not pay for it.
             computer.local.active = 0;

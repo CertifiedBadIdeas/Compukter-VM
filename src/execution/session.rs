@@ -102,7 +102,7 @@ impl core::fmt::Debug for Session {
 }
 
 impl Session {
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn can_transfer_requests(&self) -> bool {
         self.preparing_request.is_none() && !self.resuming_host_reference
     }
@@ -561,7 +561,7 @@ impl Session {
         )
     }
 
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn minimum_guest_budget(&self) -> u32 {
         self.machine.minimum_run_budget()
     }

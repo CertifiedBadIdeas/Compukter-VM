@@ -30,13 +30,10 @@ mod decode;
 mod deployment;
 mod diagnostic;
 mod execution;
-#[cfg(all(
-    feature = "program-sharing-benchmark",
-    feature = "experimental-fleet-scheduler"
-))]
-mod experimental_fleet_scheduler;
 #[cfg(feature = "program-sharing-benchmark")]
 mod filesystem;
+#[cfg(all(feature = "program-sharing-benchmark", feature = "fleet-scheduler"))]
+mod fleet_scheduler;
 mod limits;
 mod live_registry;
 mod process;
@@ -62,10 +59,7 @@ use limits::ArtifactLimits;
 #[cfg(feature = "program-sharing-benchmark")]
 use process::*;
 use std::{fs, path::Path, sync::Arc, time::Instant};
-#[cfg(all(
-    feature = "program-sharing-benchmark",
-    feature = "experimental-fleet-scheduler"
-))]
+#[cfg(all(feature = "program-sharing-benchmark", feature = "fleet-scheduler"))]
 use stdio::CanonicalLineSubmissionError;
 #[cfg(feature = "program-sharing-benchmark")]
 use terminal::*;

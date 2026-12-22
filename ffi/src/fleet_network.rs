@@ -6,9 +6,7 @@
 
 use super::FleetTransport;
 use crate::FfiStatus;
-use compukter_vm::experimental_fleet_scheduler::{
-    NetworkPort, NetworkTopology, Radio, SubmitError,
-};
+use compukter_vm::fleet_scheduler::{NetworkPort, NetworkTopology, Radio, SubmitError};
 
 pub const NETWORK_USAGE: usize = 72;
 pub const NETWORK_MAX_BYTES: usize = NETWORK_USAGE + 4096 * 3 * 60 + 65536 * 16;
@@ -155,9 +153,7 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use compukter_vm::experimental_fleet_scheduler::{
-        FleetConfig, FleetMemoryLimits, FleetScheduler,
-    };
+    use compukter_vm::fleet_scheduler::{FleetConfig, FleetMemoryLimits, FleetScheduler};
 
     #[test]
     fn invalid_topology_and_truncated_packets_leave_tick_unchanged() {

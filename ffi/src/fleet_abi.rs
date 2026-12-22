@@ -4,10 +4,10 @@
  * Licensed under the Apache License, Version 2.0.
  */
 
-//! Experimental C transport; it is enabled explicitly at build time.
-use crate::experimental_fleet::{self, FleetTransport};
+//! C transport; it is enabled explicitly at build time.
+use crate::fleet::{self, FleetTransport};
 use crate::FfiStatus;
-use compukter_vm::experimental_fleet_scheduler::{FleetConfig, SubmitError};
+use compukter_vm::fleet_scheduler::{FleetConfig, SubmitError};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -35,10 +35,7 @@ fn submission(result: Result<(), SubmitError>) -> FfiStatus {
 /// # Safety
 /// `config` must point to eight readable u32s and `output` to one writable u64.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_create(
-    config: *const u32,
-    output: *mut u64,
-) -> FfiStatus {
+pub unsafe extern "C" fn compukter_fleet_create(config: *const u32, output: *mut u64) -> FfiStatus {
     guarded(|| {
         if config.is_null() || output.is_null() {
             return FfiStatus::InvalidArgument;
@@ -52,7 +49,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_create(
 unsafe fn create_fleet(
     c: &[u32],
     output: *mut u64,
-    inspections: Vec<compukter_vm::experimental_fleet_scheduler::RequestInspection>,
+    inspections: Vec<compukter_vm::fleet_scheduler::RequestInspection>,
 ) -> FfiStatus {
     if !(1..=64).contains(&c[0])
         || !(1..=65536).contains(&c[1])
@@ -73,17 +70,11 @@ unsafe fn create_fleet(
         host_budget: c[5],
         maximum_advances_per_tick: c[6],
     };
-    let scheduler = match experimental_fleet::create_with_execution_mode(
-        &[],
-        &[1, 0],
-        0,
-        config,
-        inspections,
-        c[7],
-    ) {
-        Ok(fleet) => fleet,
-        Err(_) => return FfiStatus::InvalidArgument,
-    };
+    let scheduler =
+        match fleet::create_with_execution_mode(&[], &[1, 0], 0, config, inspections, c[7]) {
+            Ok(fleet) => fleet,
+            Err(_) => return FfiStatus::InvalidArgument,
+        };
     let id = match NEXT_FLEET.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         (value < i64::MAX as u64).then_some(value + 1)
     }) {
@@ -110,7 +101,7 @@ unsafe fn create_fleet(
 /// `config` names eight readable u32s, `output` one writable u64, and each text
 /// pointer names a readable region of its declared length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_create_inspection(
+pub unsafe extern "C" fn compukter_fleet_create_inspection(
     config: *const u32,
     namespace: *const u8,
     namespace_len: usize,
@@ -151,7 +142,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_create_inspection(
         ) else {
             return FfiStatus::InvalidArgument;
         };
-        let inspection = compukter_vm::experimental_fleet_scheduler::RequestInspection {
+        let inspection = compukter_vm::fleet_scheduler::RequestInspection {
             namespace: namespace.into(),
             name: name.into(),
             abi_major: major as u16,
@@ -168,7 +159,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_create_inspection(
 /// # Safety
 /// `output` must point to one writable u64.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_attach(
+pub unsafe extern "C" fn compukter_fleet_attach(
     handle: u64,
     session: u64,
     output: *mut u64,
@@ -197,7 +188,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_attach(
 /// `output` must point to one writable u64. If `timers_len` is nonzero, `timers`
 /// must point to that many readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_attach_timers(
+pub unsafe extern "C" fn compukter_fleet_attach_timers(
     handle: u64,
     session: u64,
     tick: u64,
@@ -214,7 +205,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_attach_timers(
         } else {
             unsafe { std::slice::from_raw_parts(timers, timers_len) }
         };
-        let Some(timers) = experimental_fleet::decode_timers(data) else {
+        let Some(timers) = fleet::decode_timers(data) else {
             return FfiStatus::InvalidArgument;
         };
         let mut all = fleets().lock().unwrap_or_else(|e| e.into_inner());
@@ -233,7 +224,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_attach_timers(
 
 /// Grants one tick. A negative `deadline_nanos` means no deadline.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_grant(
+pub extern "C" fn compukter_fleet_grant(
     handle: u64,
     machine: u64,
     tick: u64,
@@ -268,7 +259,7 @@ pub extern "C" fn compukter_experimental_fleet_grant(
 /// Grants an autonomous frame. Both durations are nonnegative nanoseconds;
 /// authorization is relative to admission and distinct from execution credit.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_grant_frame(
+pub extern "C" fn compukter_fleet_grant_frame(
     handle: u64,
     machine: u64,
     tick: u64,
@@ -305,7 +296,7 @@ pub extern "C" fn compukter_experimental_fleet_grant_frame(
 
 /// Requests detachment; completion must be consumed before recovery.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_detach(handle: u64, machine: u64) -> FfiStatus {
+pub extern "C" fn compukter_fleet_detach(handle: u64, machine: u64) -> FfiStatus {
     guarded(|| {
         let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
         all.get(&handle).map_or(FfiStatus::StaleHandle, |fleet| {
@@ -319,11 +310,7 @@ pub extern "C" fn compukter_experimental_fleet_detach(handle: u64, machine: u64)
 
 /// Requests detachment while atomically preserving pending timers.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_detach_timers(
-    handle: u64,
-    machine: u64,
-    tick: u64,
-) -> FfiStatus {
+pub extern "C" fn compukter_fleet_detach_timers(handle: u64, machine: u64, tick: u64) -> FfiStatus {
     guarded(|| {
         let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
         all.get(&handle).map_or(FfiStatus::StaleHandle, |fleet| {
@@ -337,7 +324,7 @@ pub extern "C" fn compukter_experimental_fleet_detach_timers(
 
 /// Stops a machine; its pending request identities arrive in the stop event.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_stop(handle: u64, machine: u64) -> FfiStatus {
+pub extern "C" fn compukter_fleet_stop(handle: u64, machine: u64) -> FfiStatus {
     guarded(|| {
         let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
         all.get(&handle).map_or(FfiStatus::StaleHandle, |fleet| {
@@ -349,7 +336,7 @@ pub extern "C" fn compukter_experimental_fleet_stop(handle: u64, machine: u64) -
 /// Atomically fences a machine and selects independent lifecycle delivery.
 /// kind: 0 stop, 1 detach, 2 detach with timers, 3 settle and detach for checkpoint at `tick`.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_request_lifecycle(
+pub extern "C" fn compukter_fleet_request_lifecycle(
     handle: u64,
     machine: u64,
     kind: u32,
@@ -381,7 +368,7 @@ pub extern "C" fn compukter_experimental_fleet_request_lifecycle(
 /// # Safety
 /// `output` must point to one writable u64.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_recover(
+pub unsafe extern "C" fn compukter_fleet_recover(
     handle: u64,
     machine: u64,
     output: *mut u64,
@@ -409,7 +396,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_recover(
 /// # Safety
 /// `output` must point to one writable u64.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_event_generation(
+pub unsafe extern "C" fn compukter_fleet_event_generation(
     handle: u64,
     output: *mut u64,
 ) -> FfiStatus {
@@ -434,7 +421,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_event_generation(
 /// # Safety
 /// `output` must point to one writable u32.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_wait_events(
+pub unsafe extern "C" fn compukter_fleet_wait_events(
     handle: u64,
     generation: u64,
     timeout_ms: u32,
@@ -463,7 +450,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_wait_events(
 /// `written` must point to one writable usize. A nonempty output must point to
 /// a writable region of `capacity` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_poll(
+pub unsafe extern "C" fn compukter_fleet_poll(
     handle: u64,
     output: *mut u8,
     capacity: usize,
@@ -478,9 +465,9 @@ pub unsafe extern "C" fn compukter_experimental_fleet_poll(
 /// remain in the ordinary queue. Successful copy acknowledges one event.
 ///
 /// # Safety
-/// Same output requirements as `compukter_experimental_fleet_poll`.
+/// Same output requirements as `compukter_fleet_poll`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_poll_lifecycle(
+pub unsafe extern "C" fn compukter_fleet_poll_lifecycle(
     handle: u64,
     machine: u64,
     output: *mut u8,
@@ -531,7 +518,7 @@ unsafe fn poll_into(
 
 /// Closes an empty fleet; attached or detached sessions must first be recovered or stopped.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_close(handle: u64) -> FfiStatus {
+pub extern "C" fn compukter_fleet_close(handle: u64) -> FfiStatus {
     guarded(|| {
         let removed = {
             let mut all = fleets().lock().unwrap_or_else(|e| e.into_inner());
@@ -555,7 +542,7 @@ pub extern "C" fn compukter_experimental_fleet_close(handle: u64) -> FfiStatus {
 /// # Safety
 /// A nonempty payload must name `length` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_reply(
+pub unsafe extern "C" fn compukter_fleet_reply(
     handle: u64,
     machine: u64,
     task: u32,
@@ -572,7 +559,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_reply(
         } else {
             unsafe { std::slice::from_raw_parts(payload, length) }
         };
-        let Some(value) = experimental_fleet::decode_reply(bytes) else {
+        let Some(value) = fleet::decode_reply(bytes) else {
             return FfiStatus::InvalidArgument;
         };
         let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
@@ -587,7 +574,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_reply(
 /// # Safety
 /// `detail` must name `length` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_reply_failure(
+pub unsafe extern "C" fn compukter_fleet_reply_failure(
     handle: u64,
     machine: u64,
     task: u32,
@@ -597,7 +584,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_reply_failure(
     length: usize,
 ) -> FfiStatus {
     guarded(|| {
-        use compukter_vm::{experimental_fleet_scheduler::ReplyValue, HostFailureKind as K};
+        use compukter_vm::{fleet_scheduler::ReplyValue, HostFailureKind as K};
         if task == 0
             || request == 0
             || length == 0
@@ -632,7 +619,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_reply_failure(
 
 /// Completes host-side cost inspection for an outstanding request.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_resolve_cost(
+pub extern "C" fn compukter_fleet_resolve_cost(
     handle: u64,
     machine: u64,
     task: u32,
@@ -655,7 +642,7 @@ pub extern "C" fn compukter_experimental_fleet_resolve_cost(
 /// # Safety
 /// A nonempty payload must name `length` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_compilation(
+pub unsafe extern "C" fn compukter_fleet_compilation(
     handle: u64,
     machine: u64,
     token: u64,
@@ -664,7 +651,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_compilation(
     length: usize,
 ) -> FfiStatus {
     guarded(|| {
-        use compukter_vm::experimental_fleet_scheduler::CompilationResult;
+        use compukter_vm::fleet_scheduler::CompilationResult;
         if token == 0
             || length > compukter_vm::ArtifactLimits::default().artifact_bytes
             || (length > 0 && payload.is_null())
@@ -693,7 +680,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_compilation(
 
 /// Enqueues an observation: 0 terminal update, 1 resources, 2 filesystem generation.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_observe(
+pub extern "C" fn compukter_fleet_observe(
     handle: u64,
     machine: u64,
     request: u64,
@@ -716,7 +703,7 @@ pub extern "C" fn compukter_experimental_fleet_observe(
 
 /// Enqueues redstone input (kind 0) or confirms applied output (kind 1).
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_redstone(
+pub extern "C" fn compukter_fleet_redstone(
     handle: u64,
     machine: u64,
     kind: u32,
@@ -737,7 +724,7 @@ pub extern "C" fn compukter_experimental_fleet_redstone(
 
 /// Enqueues a terminal key with an optional nonnegative completion request; -1 omits acknowledgement.
 #[unsafe(no_mangle)]
-pub extern "C" fn compukter_experimental_fleet_terminal_key(
+pub extern "C" fn compukter_fleet_terminal_key(
     handle: u64,
     machine: u64,
     key: u32,
@@ -780,7 +767,7 @@ pub extern "C" fn compukter_experimental_fleet_terminal_key(
 /// # Safety
 /// A nonempty payload must name `length` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_terminal_text(
+pub unsafe extern "C" fn compukter_fleet_terminal_text(
     handle: u64,
     machine: u64,
     payload: *const u8,
@@ -818,7 +805,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_terminal_text(
 /// # Safety
 /// A nonempty payload must name `length` readable, aligned u16 values.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_canonical_line(
+pub unsafe extern "C" fn compukter_fleet_canonical_line(
     handle: u64,
     machine: u64,
     payload: *const u16,
@@ -853,7 +840,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_canonical_line(
 /// # Safety
 /// Nonempty `path` and `cursor` must name readable regions of their declared lengths.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_filesystem(
+pub unsafe extern "C" fn compukter_fleet_filesystem(
     handle: u64,
     machine: u64,
     request: u64,
@@ -921,7 +908,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_filesystem(
 /// # Safety
 /// A nonempty payload must name `length` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_deployment(
+pub unsafe extern "C" fn compukter_fleet_deployment(
     handle: u64,
     machine: u64,
     request: u64,
@@ -987,7 +974,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_deployment(
 /// # Safety
 /// Input names length readable bytes; output names capacity writable bytes, neither retained.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_commands_v1(
+pub unsafe extern "C" fn compukter_fleet_commands_v1(
     handle: u64,
     input: *const u8,
     length: usize,
@@ -997,8 +984,8 @@ pub unsafe extern "C" fn compukter_experimental_fleet_commands_v1(
     guarded(|| {
         if input.is_null()
             || output.is_null()
-            || length > experimental_fleet::COMMAND_BATCH_BYTES
-            || capacity > experimental_fleet::COMMAND_BATCH_CAPACITY
+            || length > fleet::COMMAND_BATCH_BYTES
+            || capacity > fleet::COMMAND_BATCH_CAPACITY
         {
             return FfiStatus::InvalidArgument;
         }
@@ -1006,7 +993,7 @@ pub unsafe extern "C" fn compukter_experimental_fleet_commands_v1(
         let results = unsafe { std::slice::from_raw_parts_mut(output, capacity) };
         let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
         all.get(&handle).map_or(FfiStatus::StaleHandle, |fleet| {
-            experimental_fleet::submit_commands_v1(fleet, bytes, results)
+            fleet::submit_commands_v1(fleet, bytes, results)
         })
     })
 }
@@ -1015,21 +1002,18 @@ pub unsafe extern "C" fn compukter_experimental_fleet_commands_v1(
 /// # Safety
 /// The caller must provide length initialized writable bytes for the duration of this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_clock_v1(
+pub unsafe extern "C" fn compukter_fleet_clock_v1(
     handle: u64,
     packet: *mut u8,
     length: usize,
 ) -> FfiStatus {
     guarded(|| {
-        if packet.is_null()
-            || !(experimental_fleet::CLOCK_USAGE..=experimental_fleet::CLOCK_MAX_BYTES)
-                .contains(&length)
-        {
+        if packet.is_null() || !(fleet::CLOCK_USAGE..=fleet::CLOCK_MAX_BYTES).contains(&length) {
             return FfiStatus::InvalidArgument;
         }
         let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
         all.get(&handle).map_or(FfiStatus::StaleHandle, |fleet| {
-            experimental_fleet::clock_v1(fleet, unsafe {
+            fleet::clock_v1(fleet, unsafe {
                 std::slice::from_raw_parts_mut(packet, length)
             })
         })
@@ -1040,21 +1024,19 @@ pub unsafe extern "C" fn compukter_experimental_fleet_clock_v1(
 /// # Safety
 /// The caller must provide length initialized writable bytes for the duration of this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compukter_experimental_fleet_network_v1(
+pub unsafe extern "C" fn compukter_fleet_network_v1(
     handle: u64,
     packet: *mut u8,
     length: usize,
 ) -> FfiStatus {
     guarded(|| {
-        if packet.is_null()
-            || !(experimental_fleet::NETWORK_USAGE..=experimental_fleet::NETWORK_MAX_BYTES)
-                .contains(&length)
+        if packet.is_null() || !(fleet::NETWORK_USAGE..=fleet::NETWORK_MAX_BYTES).contains(&length)
         {
             return FfiStatus::InvalidArgument;
         }
         let all = fleets().lock().unwrap_or_else(|e| e.into_inner());
         all.get(&handle).map_or(FfiStatus::StaleHandle, |fleet| {
-            experimental_fleet::network_v1(fleet, unsafe {
+            fleet::network_v1(fleet, unsafe {
                 std::slice::from_raw_parts_mut(packet, length)
             })
         })

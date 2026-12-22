@@ -46,7 +46,7 @@ impl<T> HandleTable<T> {
         encode_handle(index, generation)
     }
 
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn insert_owned(&self, value: Box<T>) -> Result<u64, (HandleError, Box<T>)> {
         let mut slots = match self.slots.lock() {
             Ok(slots) => slots,

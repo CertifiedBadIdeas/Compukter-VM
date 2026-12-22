@@ -108,22 +108,22 @@ struct BridgeSession {
     restored_host_state: Vec<u8>,
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 pub(crate) struct FleetSessionMetadata {
     filesystem_limits: FileSystemLimits,
     store_identity: Option<(u64, ComputerId)>,
     restored_host_state: Vec<u8>,
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[allow(clippy::result_large_err)] // consume_if returns the entire session on refusal.
 pub(crate) fn attach_fleet_session(
-    fleet: &compukter_vm::experimental_fleet_scheduler::FleetScheduler,
+    fleet: &compukter_vm::fleet_scheduler::FleetScheduler,
     handle: u64,
     base_tick: u64,
-    timers: Vec<compukter_vm::experimental_fleet_scheduler::FleetTimer>,
+    timers: Vec<compukter_vm::fleet_scheduler::FleetTimer>,
 ) -> Result<(u64, FleetSessionMetadata), crate::FfiStatus> {
-    use compukter_vm::experimental_fleet_scheduler::SubmitError;
+    use compukter_vm::fleet_scheduler::SubmitError;
     sessions()
         .consume_if(handle, |session| {
             let BridgeSession {
@@ -167,7 +167,7 @@ pub(crate) fn attach_fleet_session(
         .map_err(fleet_handle_status)?
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 #[allow(clippy::result_large_err)] // Preserve all metadata if handle allocation fails.
 pub(crate) fn restore_fleet_session(
     computer: Box<ComputerMachine>,
@@ -208,7 +208,7 @@ pub(crate) fn restore_fleet_session(
         })
 }
 
-#[cfg(feature = "experimental-fleet-scheduler")]
+#[cfg(feature = "fleet-scheduler")]
 fn fleet_handle_status(error: HandleError) -> crate::FfiStatus {
     match error {
         HandleError::Invalid => crate::FfiStatus::InvalidHandle,

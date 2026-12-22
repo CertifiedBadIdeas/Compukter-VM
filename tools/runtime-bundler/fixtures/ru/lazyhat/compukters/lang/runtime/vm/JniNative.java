@@ -47,10 +47,10 @@ public final class JniNative {
         }
         System.out.println("JNI Runtime exports ABI " + actual);
         verifyJavaFileSystemRoot();
-        if (JniExperimentalFleet.commandBatchVersion() != 1) {
+        if (JniFleet.commandBatchVersion() != 1) {
             throw new IllegalStateException("JNI fleet command transport is unavailable");
         }
-        if (JniExperimentalFleet.clockVersion() != 1) {
+        if (JniFleet.clockVersion() != 1) {
             throw new IllegalStateException("JNI fleet clock transport is unavailable");
         }
         System.out.println("JNI fleet command transport is available");
@@ -115,8 +115,8 @@ public final class JniNative {
     }
 }
 
-final class JniExperimentalFleet {
-    private JniExperimentalFleet() {
+final class JniFleet {
+    private JniFleet() {
     }
 
     static native int commandBatchVersion();

@@ -6,8 +6,8 @@
 
 //! Private opt-in experiment; this Rust interface is not part of the C ABI.
 
-use compukter_vm::experimental_fleet_scheduler::FleetEvent;
-use compukter_vm::experimental_fleet_scheduler::{FleetConfig, FleetScheduler, RequestInspection};
+use compukter_vm::fleet_scheduler::FleetEvent;
+use compukter_vm::fleet_scheduler::{FleetConfig, FleetScheduler, RequestInspection};
 use compukter_vm::{verify_artifact, ArtifactLimits, ComputerMachine};
 use compukter_vm::{ComputerAdvanceOutcome, ComputerHostRequestBatch};
 use std::collections::HashMap;
@@ -65,7 +65,7 @@ pub fn create_with_execution_mode(
             create_machines(artifact, schemas, count)?,
             config,
             inspections,
-            compukter_vm::experimental_fleet_scheduler::FleetMemoryLimits::default(),
+            compukter_vm::fleet_scheduler::FleetMemoryLimits::default(),
         )
         .map_err(str::to_owned)
     } else if mode <= 1 {
@@ -135,14 +135,14 @@ pub enum WireEvent {
         tick: u64,
         retired: u64,
         timers_pending: bool,
-        frame: Option<compukter_vm::experimental_fleet_scheduler::FleetFrameProgress>,
+        frame: Option<compukter_vm::fleet_scheduler::FleetFrameProgress>,
     },
     Outcome(Vec<u8>),
     Inspection(Vec<u8>),
     Detached {
         machine: u64,
         computer: Box<ComputerMachine>,
-        timers: Vec<compukter_vm::experimental_fleet_scheduler::FleetTimer>,
+        timers: Vec<compukter_vm::fleet_scheduler::FleetTimer>,
     },
     DetachRejected {
         machine: u64,
@@ -328,9 +328,7 @@ pub fn encode_poll_error(error: &str) -> Vec<u8> {
 }
 
 /// Decodes the bounded timer transfer representation shared by JVM transports.
-pub fn decode_timers(
-    bytes: &[u8],
-) -> Option<Vec<compukter_vm::experimental_fleet_scheduler::FleetTimer>> {
+pub fn decode_timers(bytes: &[u8]) -> Option<Vec<compukter_vm::fleet_scheduler::FleetTimer>> {
     if bytes.len() > 256 * 32 || !bytes.as_chunks::<32>().1.is_empty() {
         return None;
     }
@@ -339,15 +337,13 @@ pub fn decode_timers(
             .as_chunks::<32>()
             .0
             .iter()
-            .map(
-                |item| compukter_vm::experimental_fleet_scheduler::FleetTimer {
-                    task: u32::from_le_bytes(item[0..4].try_into().unwrap()),
-                    request: u64::from_le_bytes(item[4..12].try_into().unwrap()),
-                    scope: u64::from_le_bytes(item[12..20].try_into().unwrap()),
-                    duration: u32::from_le_bytes(item[20..24].try_into().unwrap()),
-                    remaining: u64::from_le_bytes(item[24..32].try_into().unwrap()),
-                },
-            )
+            .map(|item| compukter_vm::fleet_scheduler::FleetTimer {
+                task: u32::from_le_bytes(item[0..4].try_into().unwrap()),
+                request: u64::from_le_bytes(item[4..12].try_into().unwrap()),
+                scope: u64::from_le_bytes(item[12..20].try_into().unwrap()),
+                duration: u32::from_le_bytes(item[20..24].try_into().unwrap()),
+                remaining: u64::from_le_bytes(item[24..32].try_into().unwrap()),
+            })
             .collect(),
     )
 }
@@ -378,7 +374,7 @@ impl FleetTransport {
         &mut self,
         session: u64,
         tick: u64,
-        timers: Vec<compukter_vm::experimental_fleet_scheduler::FleetTimer>,
+        timers: Vec<compukter_vm::fleet_scheduler::FleetTimer>,
     ) -> Result<u64, crate::FfiStatus> {
         // Includes detached sessions awaiting recovery, not only worker actors.
         if self.sessions.len() >= 4096 {
@@ -503,9 +499,7 @@ fn convert_event(event: FleetEvent) -> Result<WireEvent, String> {
             request,
             result,
         } => {
-            use compukter_vm::experimental_fleet_scheduler::{
-                DeploymentError as E, DeploymentResult as R,
-            };
+            use compukter_vm::fleet_scheduler::{DeploymentError as E, DeploymentResult as R};
             let revision =
                 |value: compukter_vm::ExecutableRevision| value.generation().unwrap_or(0);
             let (kind, status, value) = match result {
@@ -540,7 +534,7 @@ fn convert_event(event: FleetEvent) -> Result<WireEvent, String> {
             request,
             result,
         } => {
-            use compukter_vm::experimental_fleet_scheduler::InputFailure;
+            use compukter_vm::fleet_scheduler::InputFailure;
             use compukter_vm::CanonicalLineSubmissionError as C;
             let status = match result {
                 Ok(()) => crate::FfiStatus::Ok,
@@ -568,7 +562,7 @@ fn convert_event(event: FleetEvent) -> Result<WireEvent, String> {
             request,
             result,
         } => {
-            use compukter_vm::experimental_fleet_scheduler::FilesystemResult;
+            use compukter_vm::fleet_scheduler::FilesystemResult;
             let (kind, status, bytes) = match result {
                 Ok(FilesystemResult::Stat(stat)) => (
                     0,
@@ -740,11 +734,9 @@ fn convert_event(event: FleetEvent) -> Result<WireEvent, String> {
 }
 
 /// Decode the existing bounded host response wire before sending it to a worker.
-pub fn decode_reply(
-    bytes: &[u8],
-) -> Option<compukter_vm::experimental_fleet_scheduler::ReplyValue> {
+pub fn decode_reply(bytes: &[u8]) -> Option<compukter_vm::fleet_scheduler::ReplyValue> {
     use crate::bridge::OwnedResponse;
-    use compukter_vm::experimental_fleet_scheduler::ReplyValue;
+    use compukter_vm::fleet_scheduler::ReplyValue;
     Some(match crate::wire::decode_response(bytes)? {
         OwnedResponse::SuccessUnit => ReplyValue::Unit,
         OwnedResponse::SuccessI32(v) => ReplyValue::I32(v),
@@ -778,7 +770,7 @@ pub fn attach_session_with_timers(
     fleet: &FleetScheduler,
     handle: u64,
     base_tick: u64,
-    timers: Vec<compukter_vm::experimental_fleet_scheduler::FleetTimer>,
+    timers: Vec<compukter_vm::fleet_scheduler::FleetTimer>,
 ) -> Result<(u64, SessionMetadata), crate::FfiStatus> {
     let (machine, metadata) =
         crate::bridge::attach_fleet_session(fleet, handle, base_tick, timers)?;
@@ -798,7 +790,7 @@ pub fn restore_session(
 #[cfg(test)]
 mod reply_tests {
     use super::decode_reply;
-    use compukter_vm::experimental_fleet_scheduler::ReplyValue;
+    use compukter_vm::fleet_scheduler::ReplyValue;
     use compukter_vm::{HostRecordMember, HostRecordScalar};
 
     #[test]
@@ -824,16 +816,16 @@ mod reply_tests {
     }
 }
 
-#[path = "experimental_fleet_commands.rs"]
+#[path = "fleet_commands.rs"]
 mod commands;
 pub use commands::{
     submit_commands_v1, COMMAND_BATCH_BYTES, COMMAND_BATCH_CAPACITY, COMMAND_BATCH_VERSION,
 };
 
-#[path = "experimental_fleet_clock.rs"]
+#[path = "fleet_clock.rs"]
 mod clock;
 pub use clock::{clock_v1, CLOCK_MAX_BYTES, CLOCK_USAGE};
 
-#[path = "experimental_fleet_network.rs"]
+#[path = "fleet_network.rs"]
 mod network;
 pub use network::{network_v1, NETWORK_MAX_BYTES, NETWORK_USAGE};

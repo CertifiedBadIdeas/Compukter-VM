@@ -231,7 +231,7 @@ impl ComputerMachine {
     }
     /// Mail has priority over peer exit, so the last reply can still be read.
     /// A vanished scope is handled by the process lifecycle cancellation path.
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn mailbox_event(&self, scope: u64, peer: i32) -> Option<bool> {
         let local = &self.sessions.iter().find(|f| f.scope_id == scope)?.local;
         if !local.inbox.is_empty() {
@@ -517,7 +517,7 @@ impl ComputerMachine {
 mod tests {
     use super::*;
     use crate::execution::checkpoint::{Checkpoint, Reader, Writer};
-    #[cfg(feature = "experimental-fleet-scheduler")]
+    #[cfg(feature = "fleet-scheduler")]
     #[test]
     fn mailbox_readiness_is_scoped_and_preserves_a_departed_senders_reply() {
         let mut machine = ComputerMachine::start(

@@ -4,7 +4,7 @@
  * Licensed under the Apache License, Version 2.0.
  */
 
-//! Experimental, opt-in native worker fleet. This is not the production scheduler.
+//! Native worker fleet for the production scheduler.
 //!
 //! Each machine is owned by one worker. Commands and events are bounded; the host
 //! must drain events and retry rejected submissions. Minecraft actions stay with
@@ -1262,7 +1262,7 @@ impl FleetScheduler {
             let inspections = Arc::clone(&inspections);
             let worker_network = Arc::clone(&network);
             let worker = match thread::Builder::new()
-                .name(format!("experimental-vm-{lane}"))
+                .name(format!("fleet-vm-{lane}"))
                 .spawn(move || {
                     run_worker(
                         actors,

@@ -6,7 +6,7 @@
 
 use super::FleetTransport;
 use crate::FfiStatus;
-use compukter_vm::experimental_fleet_scheduler::{ScalarCommand, SubmitError};
+use compukter_vm::fleet_scheduler::{ScalarCommand, SubmitError};
 use std::time::{Duration, Instant};
 
 pub const COMMAND_BATCH_VERSION: u32 = 1;
