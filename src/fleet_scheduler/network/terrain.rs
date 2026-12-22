@@ -5,7 +5,7 @@ const TTL: u64 = 20;
 const LIMIT: usize = 640;
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
-pub(super) struct Path(u64, [i32; 3], [i32; 3]);
+pub(super) struct Path(pub(super) u64, pub(super) [i32; 3], pub(super) [i32; 3]);
 
 impl Topology {
     pub(super) fn path(&self, from: u64, to: u64) -> Path {

@@ -13,6 +13,7 @@ use super::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 mod air;
+mod obstacles;
 mod terrain;
 pub use air::Radio;
 mod switch;
@@ -166,6 +167,7 @@ pub(super) struct Network {
     // Keep disconnected machines opted in until their worker removes the actor.
     opted: HashSet<u64>,
     survey: bool,
+    obstacles: Option<obstacles::Cache>,
     terrain: terrain::Terrain,
     channels: HashMap<u64, u8>,
     endpoints: HashMap<u64, Endpoint>,
@@ -786,6 +788,7 @@ impl Network {
             .collect();
         let mut used = HashMap::<(u64, u8, bool), (usize, usize)>::new();
         let mut air = air::Air::default();
+        let mut remaining = obstacles::RAYS;
         let mut admitted = 0;
         let mut next = None;
         for &id in &order {
@@ -796,7 +799,17 @@ impl Network {
                     // Retain completed prefixes across partial surveys. Opposite
                     // directions can consume the same reply in this tick.
                     while let Some(&to) = tx.targets.get(tx.losses.len()) {
-                        let Some(loss) = self.terrain.get(self.topology.path(id, to)) else {
+                        let path = self.topology.path(id, to);
+                        let sample = if let Some(cache) = &self.obstacles {
+                            if remaining == 0 {
+                                break;
+                            }
+                            remaining -= 1;
+                            cache.loss(path, |_| {})
+                        } else {
+                            self.terrain.get(path)
+                        };
+                        let Some(loss) = sample else {
                             break;
                         };
                         tx.losses.push(loss);
@@ -966,6 +979,23 @@ impl FleetScheduler {
         }
         let mut net = self.network.lock().unwrap_or_else(|e| e.into_inner());
         net.move_radios(moves)?;
+        Ok(net.status())
+    }
+
+    /// Sample only missing voxels. World access happens between calls, outside the lock.
+    pub fn network_obstacles(
+        &self,
+        op: u32,
+        slots: &mut [[u8; 24]],
+    ) -> Result<[u64; 9], SubmitError> {
+        if self.policy != ExecutionPolicy::AutonomousFrames
+            || slots.is_empty()
+            || slots.len() > obstacles::BATCH
+        {
+            return Err(SubmitError::InvalidInput);
+        }
+        let mut net = self.network.lock().unwrap_or_else(|e| e.into_inner());
+        net.obstacle_batch(op, slots)?;
         Ok(net.status())
     }
 
@@ -1363,6 +1393,63 @@ mod tests {
         assert_eq!(net.tick, 3, "measured {measured} paths");
         assert_eq!(measured, 41);
         assert_eq!(net.delivered, 42);
+    }
+
+    #[test]
+    fn moving_broadcasts_share_only_observed_voxels() {
+        let mut net = Network::default();
+        let ports = (1..=42)
+            .map(|id| NetworkPort {
+                machine: id | RADIO,
+                address: 43 - id,
+                delay: 1,
+                directional: true,
+                branch: 0,
+                segment: 1,
+                radio: Some(Radio::builtin([id as i32, 0, 0])),
+            })
+            .collect();
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        for id in 1..=42 {
+            net.request(id, &call(11, vec![ComputerValue::I32(1)]));
+        }
+        let packet = |address| {
+            let mut p = send(address, 1, &[42]);
+            p.operation = 8;
+            p.arguments = vec![ComputerValue::I32(2), p.arguments[0].clone()].into();
+            p
+        };
+
+        let mut slots = [[0; 24]; 64];
+        assert!(net.request(1, &packet(0)).is_none());
+        net.obstacle_batch(12, &mut slots).unwrap();
+        // Forty-one receivers along one line, forty distinct interior blocks.
+        assert_eq!(slots.iter().filter(|s| s[20] == 4).count(), 40);
+        for slot in &mut slots[..40] {
+            slot[20] = 0;
+        }
+        slots[39][20] = 7;
+        assert!(net.obstacle_batch(13, &mut slots[..40]).is_err());
+        slots[39][20] = 0;
+        net.obstacle_batch(13, &mut slots[..40]).unwrap();
+        net.advance();
+        assert!(net.tx.is_empty());
+        net.move_radios(&[(1, [0, 0, 0])]).unwrap();
+        assert!(net.request(1, &packet(0)).is_none());
+        net.obstacle_batch(12, &mut slots).unwrap();
+        assert_eq!(slots[0][8], 1);
+        assert_eq!(slots[1], [0; 24]);
+        slots[0][20] = 0;
+        net.obstacle_batch(13, &mut slots[..1]).unwrap();
+        net.advance();
+        assert!(net.tx.is_empty());
+        assert_eq!(net.delivered, 82);
     }
 
     #[test]

@@ -40,6 +40,9 @@ pub fn network_v1(fleet: &FleetTransport, packet: &mut [u8]) -> FfiStatus {
             }
             result
         }
+        op @ (12..=14) if (packet.len() - NETWORK_USAGE).is_multiple_of(24) => fleet
+            .scheduler
+            .network_obstacles(op, packet[NETWORK_USAGE..].as_chunks_mut::<24>().0),
         op @ (8 | 9) if (packet.len() - NETWORK_USAGE).is_multiple_of(24) => fleet
             .scheduler
             .network_paths(packet[NETWORK_USAGE..].as_chunks_mut::<24>().0, op == 9),
@@ -235,6 +238,22 @@ mod tests {
         paths[0] = 9;
         paths[NETWORK_USAGE + 16] = 101;
         assert_eq!(network_v1(&fleet, &mut paths), FfiStatus::InvalidArgument);
+        paths[0] = 12;
+        assert_eq!(network_v1(&fleet, &mut paths), FfiStatus::Ok);
+        assert_eq!(paths[NETWORK_USAGE..], [0; 24]);
+        paths[0] = 13;
+        assert_eq!(network_v1(&fleet, &mut paths), FfiStatus::InvalidArgument);
+        paths[0] = 14;
+        paths[NETWORK_USAGE + 20] = 6;
+        assert_eq!(network_v1(&fleet, &mut paths), FfiStatus::InvalidArgument);
+        paths[NETWORK_USAGE + 20] = 5;
+        assert_eq!(network_v1(&fleet, &mut paths), FfiStatus::Ok);
+        let mut oversized = vec![0; NETWORK_USAGE + 2049 * 24];
+        oversized[0] = 12;
+        assert_eq!(
+            network_v1(&fleet, &mut oversized),
+            FfiStatus::InvalidArgument
+        );
         assert_eq!(slot[NETWORK_USAGE..], [0; 40]);
     }
 }

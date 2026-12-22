@@ -232,9 +232,7 @@ fn independent_lifecycle_retries_preserve_both_poll_streams_and_session_ownershi
     );
     let mut ordinary = vec![0; ordinary_length];
     assert_eq!(
-        unsafe {
-            compukter_fleet_poll(fleet, ordinary.as_mut_ptr(), ordinary.len(), &mut written)
-        },
+        unsafe { compukter_fleet_poll(fleet, ordinary.as_mut_ptr(), ordinary.len(), &mut written) },
         FfiStatus::Ok
     );
     assert_eq!(ordinary[0], 11);
