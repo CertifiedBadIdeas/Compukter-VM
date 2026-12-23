@@ -1181,6 +1181,7 @@ impl ComputerMachine {
     }
 
     /// A host interrupt must progress even while an external compiler is still running.
+    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn has_pending_termination(&self) -> bool {
         self.pending_termination.is_some()
     }
