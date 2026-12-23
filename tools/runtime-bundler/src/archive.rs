@@ -355,7 +355,10 @@ fn read_zip(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, BundleError> {
                 "runtime ZIP symlinks are forbidden",
             )?;
         }
-        let name = safe_entry_name(entry.name())?;
+        let name =
+            safe_entry_name(&entry.name().map_err(|error| {
+                BundleError(format!("failed to decode ZIP entry name: {error}"))
+            })?)?;
         let maximum = entry_limit(&name);
         require(
             entry.size() <= maximum,
@@ -396,7 +399,12 @@ fn entry_limit(name: &str) -> u64 {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
 }
 
 fn require(condition: bool, message: &str) -> Result<(), BundleError> {
@@ -607,7 +615,14 @@ mod tests {
     fn zip_entry_names(path: &Path) -> Vec<String> {
         let mut archive = ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
         (0..archive.len())
-            .map(|index| archive.by_index(index).unwrap().name().to_owned())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
             .collect()
     }
 }

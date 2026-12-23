@@ -337,7 +337,7 @@ block cost, attempt/retirement, safepoint, source position and checkpoint bounda
 
 Both game transports enable `baseline-jit` through the FFI fleet feature. Computer
 sessions, including child processes and restored frames, use the shared Cranelift
-0.137.1 tier (Rust 1.97 or newer). Other builds can omit the feature. Execution
+0.139.1 tier (Rust 1.97 or newer). Other builds can omit the feature. Execution
 starts in the prepared interpreter and keeps it available for fallback. The host
 selects the tier again during restore. Checkpoints contain only logical state.
 
