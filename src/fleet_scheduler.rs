@@ -789,10 +789,19 @@ impl LaneMailbox {
 enum NativeWait {
     Network,
     InterruptibleRead,
+    NetworkEvents,
     Mailbox { peer: i32, due: u64 },
 }
 
 impl Actor {
+    fn local_events(machine: &ComputerMachine, scope: u64) -> i32 {
+        match machine.mailbox_event(scope, 0) {
+            Some(true) => 64,
+            Some(false) => 128,
+            None => 0,
+        }
+    }
+
     // The local mailbox belongs to the machine's worker. Only the frame reservation
     // needs a cross-worker lock. Never consume a message from the scheduler.
     fn wake_mailboxes(
@@ -804,6 +813,21 @@ impl Actor {
         for (&key, wait) in &mut self.native_pending {
             let value = match *wait {
                 NativeWait::Network => continue,
+                NativeWait::NetworkEvents => {
+                    let flags = Self::local_events(&self.machine, self.request_scopes[&key]);
+                    if flags == 0 {
+                        continue;
+                    }
+                    if !network
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release_events(id, key)
+                    {
+                        // A network reply is already committed and will sample mail on resume.
+                        continue;
+                    }
+                    ReplyValue::I32(flags)
+                }
                 NativeWait::InterruptibleRead => {
                     if self
                         .machine
@@ -883,13 +907,24 @@ impl Actor {
                     "Frame requests pending".into(),
                 )));
             }
-            if let Some(value) = net.request(id, request) {
-                return Some(Some(value));
-            }
-            if request.operation == 9 {
-                NativeWait::InterruptibleRead
+            if request.operation == 12 {
+                if let Some(value) = net.wait_events(
+                    id,
+                    request,
+                    Self::local_events(&self.machine, request.scope),
+                ) {
+                    return Some(Some(value));
+                }
+                NativeWait::NetworkEvents
             } else {
-                NativeWait::Network
+                if let Some(value) = net.request(id, request) {
+                    return Some(Some(value));
+                }
+                if request.operation == 9 {
+                    NativeWait::InterruptibleRead
+                } else {
+                    NativeWait::Network
+                }
             }
         };
         self.native_pending
@@ -2770,7 +2805,15 @@ fn run_worker(
                         // Completions can race with process exit and cancellation.
                         continue;
                     }
-                    actor.native_pending.remove(&(task, request));
+                    let mut value = value;
+                    if let (Some(NativeWait::NetworkEvents), ReplyValue::I32(flags)) =
+                        (actor.native_pending.remove(&(task, request)), &mut value)
+                    {
+                        *flags |= Actor::local_events(
+                            &actor.machine,
+                            actor.request_scopes[&(task, request)],
+                        );
+                    }
                     actor.request_scopes.remove(&(task, request));
                     if let Err(error) =
                         actor

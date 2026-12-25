@@ -13,6 +13,7 @@ use super::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 mod air;
+mod events;
 mod obstacles;
 mod terrain;
 pub use air::Radio;
@@ -173,6 +174,7 @@ pub(super) struct Network {
     endpoints: HashMap<u64, Endpoint>,
     tx: BTreeMap<u64, Send>,
     waiting: usize,
+    events: events::Events,
     deadlines: HashMap<u64, u64>,
     expiry: std::collections::BTreeSet<(u64, u64)>,
     monitors: BTreeMap<u64, Key>,
@@ -307,6 +309,7 @@ impl Network {
             }
         }
         self.topology = next;
+        self.topology_events();
     }
 
     // The local port can survive the departure of its last neighbor. A daemon
@@ -373,10 +376,12 @@ impl Network {
         });
     }
     pub(super) fn remove(&mut self, id: u64) {
+        self.remove_events(id);
         self.remove_port(id);
         self.remove_port(id | SECONDARY);
         self.remove_port(id | RADIO);
         self.channels.remove(&(id | RADIO));
+        self.flush_events();
     }
     fn remove_port(&mut self, id: u64) {
         if self.opted.remove(&id) {
@@ -395,6 +400,7 @@ impl Network {
                 {
                     let survivor = *group.members.values().next().unwrap();
                     self.interrupt_isolated(survivor);
+                    self.mark_events(survivor);
                 }
                 if port.directional {
                     self.topology.links.retain(|&(a, b)| a != id && b != id);
@@ -406,6 +412,7 @@ impl Network {
         }
     }
     pub(super) fn cancel(&mut self, id: u64, key: Key) {
+        self.release_events(id, key);
         self.cancel_port(id, key);
         self.cancel_port(id | SECONDARY, key);
         self.cancel_port(id | RADIO, key);
@@ -440,6 +447,16 @@ impl Network {
         self.release_read(id, key)
             || self.release_read(id | SECONDARY, key)
             || self.release_read(id | RADIO, key)
+    }
+
+    fn connected(&self, id: u64) -> bool {
+        self.topology.ports.get(&id).is_some_and(|p| {
+            if p.radio.is_some() {
+                return self.channels.contains_key(&id);
+            }
+            self.topology.segments[&p.segment].members.len() >= 2
+                || self.topology.fabric.connected(p.segment)
+        })
     }
 
     pub(super) fn handles(&self, id: u64) -> bool {
@@ -488,6 +505,8 @@ impl Network {
                 } else {
                     self.channels.insert(radio, *channel as u8);
                 }
+                self.mark_events(radio);
+                self.flush_events();
                 return Some(ReplyValue::I32(*channel));
             }
             (5 | 7, [ComputerValue::I32(index)]) => (*index, 0, false),
@@ -503,13 +522,7 @@ impl Network {
             _ => return invalid(),
         };
         let port = self.topology.ports.get(&id);
-        let connected = port.is_some_and(|p| {
-            if p.radio.is_some() {
-                return self.channels.contains_key(&id);
-            }
-            self.topology.segments[&p.segment].members.len() >= 2
-                || self.topology.fabric.connected(p.segment)
-        });
+        let connected = self.connected(id);
         match (r.operation, r.arguments.as_ref()) {
             (0, []) => return Some(ReplyValue::Bool(connected)),
             (7, _) => {
@@ -688,10 +701,14 @@ impl Network {
             self.release(f.frame.bytes.len());
             self.dropped += 1;
         } else {
-            if endpoint.receive.is_some() && endpoint.inbox.is_empty() {
+            let first = endpoint.inbox.is_empty();
+            if endpoint.receive.is_some() && first {
                 receivers.push(f.to);
             }
             endpoint.inbox.push_back(f.frame);
+            if first {
+                self.mark_events(f.to);
+            }
             self.delivered += 1;
         }
     }
@@ -948,6 +965,7 @@ impl Network {
             let value = self.read(id);
             self.ready.push_back((id, key, value));
         }
+        self.flush_events();
         while let Some(&(until, id)) = self.expiry.first() {
             if until > self.tick {
                 break;
@@ -1169,6 +1187,158 @@ mod tests {
         packet.extend_from_slice(&to.to_be_bytes());
         packet.extend_from_slice(data);
         call(1, vec![ComputerValue::ByteArray(packet.into())])
+    }
+    fn events(net: &mut Network, mask: i32, deadline: i64) -> ComputerHostRequest {
+        use ComputerValue::{I32, I64};
+        let mut args = vec![I32(mask), I64(deadline)];
+        for index in 0..3 {
+            let Some(ReplyValue::I64(generation)) = net.request(1, &call(7, vec![I32(index)]))
+            else {
+                panic!("generation")
+            };
+            args.push(I64(generation));
+        }
+        call(12, args)
+    }
+
+    #[test]
+    fn events_coalesce_interfaces_at_deadline_without_consuming_input() {
+        let mut net = Network::default();
+        let mut ports: Vec<_> = topology(2, 1, None).ports.into_values().collect();
+        ports.extend([
+            NetworkPort {
+                machine: 1 | SECONDARY,
+                address: 11,
+                segment: 2,
+                ..ports[0]
+            },
+            NetworkPort {
+                machine: 3,
+                address: 3,
+                segment: 2,
+                ..ports[0]
+            },
+        ]);
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports,
+                links: vec![],
+                trunks: vec![],
+            })
+            .unwrap(),
+        );
+        let request = events(&mut net, 7, 1);
+        assert!(net.wait_events(1, &request, 0).is_none());
+        assert!(net.request(2, &send(1, 1, &[10])).is_none());
+        assert!(net.request(3, &send(11, 1, &[20])).is_none());
+        net.advance();
+        assert_eq!(net.waiting, 0);
+        assert!(net
+            .ready
+            .iter()
+            .any(|(id, k, v)| *id == 1 && *k == (1, 12) && matches!(v, ReplyValue::I32(3))));
+        assert!(!net.release_events(1, (1, 12)));
+        assert!(matches!(
+            net.wait_events(1, &request, 64),
+            Some(ReplyValue::I32(67))
+        ));
+        assert!(matches!(net.read(1),ReplyValue::Bytes(b) if b[10]==10));
+        assert!(matches!(net.read(1|SECONDARY),ReplyValue::Bytes(b) if b[10]==20));
+        assert!(matches!(
+            net.wait_events(1, &request, 0),
+            Some(ReplyValue::I32(0))
+        ));
+    }
+
+    #[test]
+    fn events_track_loss_reconnect_and_radio_tuning() {
+        let mut net = Network::default();
+        net.replace(topology(2, 1, None));
+        let request = events(&mut net, 7, -1);
+        assert!(net.wait_events(1, &request, 0).is_none());
+        net.replace(topology(1, 1, None));
+        assert!(matches!(
+            net.ready.pop_front(),
+            Some((1, _, ReplyValue::I32(8)))
+        ));
+        let offline = events(&mut net, 7, -1);
+        assert!(net.wait_events(1, &offline, 0).is_none());
+        let mut ports: Vec<_> = topology(2, 1, None).ports.into_values().collect();
+        ports.push(NetworkPort {
+            machine: 1 | RADIO,
+            segment: 3,
+            radio: Some(Radio::builtin([0; 3])),
+            directional: true,
+            ..ports[0]
+        });
+        net.replace(
+            Topology::build(NetworkTopology {
+                ports,
+                links: vec![],
+                trunks: vec![],
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            net.ready.pop_front(),
+            Some((1, _, ReplyValue::I32(8)))
+        ));
+        // Reconnecting before registration must also be visible.
+        assert!(matches!(
+            net.wait_events(1, &request, 0),
+            Some(ReplyValue::I32(8))
+        ));
+        let radio = events(&mut net, 4, -1);
+        assert!(net.wait_events(1, &radio, 0).is_none());
+        net.request(1, &call(11, vec![ComputerValue::I32(7)]));
+        assert!(matches!(
+            net.ready.pop_front(),
+            Some((1, _, ReplyValue::I32(32)))
+        ));
+        assert_eq!(net.waiting, 0);
+    }
+
+    #[test]
+    fn event_wait_limits_cancellation_and_idle_expiry() {
+        let mut net = Network::default();
+        net.replace(topology(2, 1, None));
+        for (mask, due) in [(-1, 1), (8, 1), (1, -2)] {
+            let bad = events(&mut net, mask, due);
+            assert!(matches!(
+                net.wait_events(1, &bad, 0),
+                Some(ReplyValue::Failure(..))
+            ));
+        }
+        assert!(matches!(
+            net.wait_events(1, &call(12, vec![]), 0),
+            Some(ReplyValue::Failure(..))
+        ));
+        let mut request = events(&mut net, 0, 2);
+        for id in 1..=4 {
+            request.id = id;
+            assert!(net.wait_events(1, &request, 0).is_none());
+        }
+        request.id = 5;
+        assert!(matches!(
+            net.wait_events(1, &request, 0),
+            Some(ReplyValue::Failure(..))
+        ));
+        net.cancel(1, (1, 1));
+        assert!(net.release_events(1, (1, 2)));
+        net.advance();
+        assert!(net.ready.is_empty());
+        net.advance();
+        assert_eq!(net.ready.len(), 2);
+        assert!(net
+            .ready
+            .iter()
+            .all(|(_, _, v)| matches!(v, ReplyValue::I32(0))));
+        assert_eq!(net.waiting, 0);
+        let forever = events(&mut net, 7, -1);
+        assert!(net.wait_events(1, &forever, 0).is_none());
+        net.remove(1);
+        assert_eq!(net.waiting, 0);
+        assert!(net.ready.is_empty());
     }
     #[test]
     fn generation_tracks_live_connection_across_clock_resets() {
