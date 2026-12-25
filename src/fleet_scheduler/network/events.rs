@@ -40,7 +40,7 @@ impl Network {
                 || (expected != 0 && endpoint.is_none_or(|e| e.generation != expected))
             {
                 flags |= bit << 3;
-            } else if endpoint.is_some_and(|e| !e.inbox.is_empty()) {
+            } else if expected != 0 && endpoint.is_some_and(|e| !e.inbox.is_empty()) {
                 flags |= bit;
             }
         }

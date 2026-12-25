@@ -1251,6 +1251,20 @@ mod tests {
     }
 
     #[test]
+    fn isolated_port_does_not_signal_unreadable_frames() {
+        let mut net = Network::default();
+        net.replace(topology(2, 1, None));
+        assert!(net.request(2, &send(1, 1, &[10])).is_none());
+        net.advance();
+        net.replace(topology(1, 1, None));
+        let offline = events(&mut net, 1, 0);
+        assert!(matches!(
+            net.wait_events(1, &offline, 0),
+            Some(ReplyValue::I32(0))
+        ));
+    }
+
+    #[test]
     fn events_track_loss_reconnect_and_radio_tuning() {
         let mut net = Network::default();
         net.replace(topology(2, 1, None));
