@@ -1321,12 +1321,12 @@ impl ComputerMachine {
     #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn execution_work(&self) -> ComputerExecutionWork {
         let frame = self.active_frame();
-        let accounting = frame.session.accounting();
+        let cost = frame.session.execution_cost();
         ComputerExecutionWork {
             scope: frame.scope_id,
-            fixed: accounting.fixed_guest_units,
-            dynamic: accounting.dynamic_guest_units,
-            maintenance: accounting.maintenance_units,
+            fixed: cost.fixed,
+            dynamic: cost.dynamic,
+            maintenance: cost.maintenance,
             // A previously issued internal call can complete after another
             // task's external request was published, without executing Guest code.
             pending_requests: frame.session.pending_request_count(),
@@ -1342,8 +1342,7 @@ impl ComputerMachine {
         let retired = &self.retired_execution;
         let base = u128::from(retired.fixed_guest_units) + u128::from(retired.dynamic_guest_units);
         self.sessions.iter().fold(base, |total, frame| {
-            let cost = frame.session.accounting();
-            total + u128::from(cost.fixed_guest_units) + u128::from(cost.dynamic_guest_units)
+            total + frame.session.execution_cost().guest()
         })
     }
 
@@ -1454,7 +1453,7 @@ impl ComputerMachine {
         let mut guest = guest_budget;
         let mut maintenance = maintenance_budget;
         let mut retired = 0;
-        let before = self.active_frame().session.accounting();
+        let before = self.active_frame().session.execution_cost();
         loop {
             let mut step = SliceProgress::default();
             let outcome = self.advance_selected(
@@ -1473,19 +1472,10 @@ impl ComputerMachine {
                 return Ok((outcome, retired));
             }
             let session = &self.active_frame().session;
-            let after = session.accounting();
-            let used = after
-                .fixed_guest_units
-                .saturating_sub(before.fixed_guest_units)
-                .saturating_add(
-                    after
-                        .dynamic_guest_units
-                        .saturating_sub(before.dynamic_guest_units),
-                );
+            let after = session.execution_cost();
+            let used = after.guest().saturating_sub(before.guest());
             guest = guest_budget.saturating_sub(u32::try_from(used).unwrap_or(u32::MAX));
-            let upkeep = after
-                .maintenance_units
-                .saturating_sub(before.maintenance_units);
+            let upkeep = after.maintenance.saturating_sub(before.maintenance);
             maintenance =
                 maintenance_budget.saturating_sub(u32::try_from(upkeep).unwrap_or(u32::MAX));
             if guest == 0 || guest < session.minimum_guest_budget() {

@@ -18,6 +18,20 @@ use super::{
     value::{EntryArgument, RuntimeValue},
 };
 
+/// Scheduler counters only. A full accounting snapshot also finalizes the trace digest.
+#[derive(Clone, Copy)]
+pub(crate) struct ExecutionCost {
+    pub fixed: u64,
+    pub dynamic: u64,
+    pub maintenance: u64,
+}
+
+impl ExecutionCost {
+    pub(crate) fn guest(self) -> u128 {
+        u128::from(self.fixed) + u128::from(self.dynamic)
+    }
+}
+
 pub struct Session {
     machine: Machine,
     capabilities: Box<[Option<ResolvedCapability>]>,
@@ -870,11 +884,20 @@ impl Session {
         self.machine.retired_instructions()
     }
 
+    pub(crate) fn execution_cost(&self) -> ExecutionCost {
+        ExecutionCost {
+            fixed: self.machine.consumed_fixed_cost(),
+            dynamic: self.machine.consumed_dynamic_cost(),
+            maintenance: self.machine.consumed_maintenance_cost(),
+        }
+    }
+
     pub fn accounting(&self) -> AccountingSnapshot {
+        let cost = self.execution_cost();
         AccountingSnapshot {
-            fixed_guest_units: self.machine.consumed_fixed_cost(),
-            dynamic_guest_units: self.machine.consumed_dynamic_cost(),
-            maintenance_units: self.machine.consumed_maintenance_cost(),
+            fixed_guest_units: cost.fixed,
+            dynamic_guest_units: cost.dynamic,
+            maintenance_units: cost.maintenance,
             entered_blocks: self.machine.entered_blocks(),
             executed_instructions: self.machine.executed_instructions(),
             retired_instructions: self.machine.retired_instructions(),
