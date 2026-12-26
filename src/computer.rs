@@ -248,6 +248,12 @@ pub enum ComputerFileReadError {
     LimitExceeded,
 }
 
+#[derive(Default)]
+struct SliceProgress {
+    retired: u32,
+    local_query: bool,
+}
+
 /// Constant-size work counters and internal input waits for worker scheduling.
 /// Completing a wait is progress even when that advance retires no instructions.
 /// No heap/resource traversal.
@@ -1307,8 +1313,9 @@ impl ComputerMachine {
             maintenance_budget,
             host_request_budget,
             retirement_limit,
-            &mut 0,
+            false,
         )
+        .map(|(outcome, _)| outcome)
     }
 
     #[cfg(feature = "fleet-scheduler")]
@@ -1353,18 +1360,34 @@ impl ComputerMachine {
         host_request_budget: u32,
         retirement_limit: u32,
     ) -> Result<(ComputerAdvanceOutcome, u64), ComputerError> {
+        self.advance_counted(
+            guest_budget,
+            maintenance_budget,
+            host_request_budget,
+            retirement_limit,
+            false,
+        )
+    }
+
+    pub(crate) fn advance_counted(
+        &mut self,
+        guest_budget: u32,
+        maintenance_budget: u32,
+        host_request_budget: u32,
+        retirement_limit: u32,
+        continue_queries: bool,
+    ) -> Result<(ComputerAdvanceOutcome, u64), ComputerError> {
         // Match the saturating lifetime counter even if process accounting has saturated.
         let total = self.sessions.iter().fold(
             self.retired_execution.retired_instructions,
             |total, frame| total.saturating_add(frame.session.retired_instructions()),
         );
-        let mut retired = 0;
-        let outcome = self.advance_with_retirement_count_inner(
+        let (outcome, retired) = self.advance_with_retirement_count_inner(
             guest_budget,
             maintenance_budget,
             host_request_budget,
             retirement_limit,
-            &mut retired,
+            continue_queries,
         )?;
         Ok((outcome, u64::from(retired).min(u64::MAX - total)))
     }
@@ -1408,20 +1431,78 @@ impl ComputerMachine {
         maintenance_budget: u32,
         host_request_budget: u32,
         retirement_limit: u32,
-        retired: &mut u32,
-    ) -> Result<ComputerAdvanceOutcome, ComputerError> {
+        continue_queries: bool,
+    ) -> Result<(ComputerAdvanceOutcome, u32), ComputerError> {
         if let Some(outcome) = self.advance_termination()? {
-            return Ok(outcome);
+            return Ok((outcome, 0));
         }
         self.select_process();
         if self.active_frame().local.killed {
-            return self.finish_child(ProcessCompletion::Exited(137));
+            return self
+                .finish_child(ProcessCompletion::Exited(137))
+                .map(|outcome| (outcome, 0));
         }
         let retirement_limit = if self.local.supervised {
             retirement_limit.min(4096)
         } else {
             retirement_limit
         };
+        // A metadata reply can resume its caller without returning to the fleet
+        // queue. Bound even zero-instruction completions and keep the original
+        // process quantum. Publishing any external request ends the turn.
+        let mut continuations = if continue_queries { 4 } else { 0 };
+        let mut guest = guest_budget;
+        let mut maintenance = maintenance_budget;
+        let mut retired = 0;
+        let before = self.active_frame().session.accounting();
+        loop {
+            let mut step = SliceProgress::default();
+            let outcome = self.advance_selected(
+                guest,
+                maintenance,
+                host_request_budget,
+                retirement_limit - retired,
+                &mut step,
+            )?;
+            retired += step.retired;
+            if !step.local_query
+                || continuations == 0
+                || retired >= retirement_limit
+                || self.ready_peer()
+            {
+                return Ok((outcome, retired));
+            }
+            let session = &self.active_frame().session;
+            let after = session.accounting();
+            let used = after
+                .fixed_guest_units
+                .saturating_sub(before.fixed_guest_units)
+                .saturating_add(
+                    after
+                        .dynamic_guest_units
+                        .saturating_sub(before.dynamic_guest_units),
+                );
+            guest = guest_budget.saturating_sub(u32::try_from(used).unwrap_or(u32::MAX));
+            let upkeep = after
+                .maintenance_units
+                .saturating_sub(before.maintenance_units);
+            maintenance =
+                maintenance_budget.saturating_sub(u32::try_from(upkeep).unwrap_or(u32::MAX));
+            if guest == 0 || guest < session.minimum_guest_budget() {
+                return Ok((outcome, retired));
+            }
+            continuations -= 1;
+        }
+    }
+
+    fn advance_selected(
+        &mut self,
+        guest_budget: u32,
+        maintenance_budget: u32,
+        host_request_budget: u32,
+        retirement_limit: u32,
+        progress: &mut SliceProgress,
+    ) -> Result<ComputerAdvanceOutcome, ComputerError> {
         if self.active_frame().pending_stdio_read.is_some()
             && self.advance_pending_stdio()? != ComputerAdvanceOutcome::WaitingForTerminalEvent
         {
@@ -1452,7 +1533,7 @@ impl ComputerMachine {
                 .session
                 .advance_with_retired(guest_budget, maintenance_budget, retirement_limit)
                 .map_err(ComputerError::Run)?;
-            *retired = count;
+            progress.retired = count;
             match outcome {
                 AdvanceOutcome::HostRequestBatch(batch) => {
                     if batch.is_empty() {
@@ -1714,7 +1795,19 @@ impl ComputerMachine {
                 task,
                 id,
                 operation,
-            } => self.handle_process_request(task, id, operation),
+            } => {
+                progress.local_query = matches!(
+                    &operation,
+                    ProcessOperation::Local(
+                        local::Call::Pid
+                            | local::Call::Parent
+                            | local::Call::Stopping
+                            | local::Call::Status(_)
+                            | local::Call::Lookup(_)
+                    )
+                );
+                self.handle_process_request(task, id, operation)
+            }
             TerminalRequest::Compiler {
                 task,
                 id,
@@ -7141,6 +7234,33 @@ mod tests {
         assert!(machine.fleet_attachable_with_timers(&[]));
         let _ = external_request(&mut machine);
         assert!(!machine.fleet_attachable_with_timers(&[]));
+    }
+
+    #[cfg(feature = "fleet-scheduler")]
+    #[test]
+    fn local_queries_yield_to_a_runnable_process() {
+        let start = || {
+            ComputerMachine::start(
+                crate::execution::fixtures::pid_queries_artifact(2),
+                profile(),
+                &[],
+                &[],
+            )
+            .unwrap()
+        };
+        let mut computer = start();
+        let mut child = start().sessions.pop().unwrap();
+        child.scope_id = 1;
+        child.local.background = true;
+        computer.sessions.push(child);
+        computer.local.supervised = true;
+        for expected in [0, 1] {
+            assert_eq!(
+                computer.advance_counted(64, 64, 0, 64, true).unwrap(),
+                (ComputerAdvanceOutcome::SliceExhausted, 1)
+            );
+            assert_eq!(computer.active_frame().scope_id, expected);
+        }
     }
 
     #[test]

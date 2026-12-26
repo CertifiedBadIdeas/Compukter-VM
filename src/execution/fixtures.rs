@@ -1266,10 +1266,27 @@ pub(crate) fn redstone_i32_artifact(
     asynchronous: bool,
     arguments: &[i32],
 ) -> VerifiedArtifact {
+    i32_calls_artifact(b"redstone", 1, 8, operation, asynchronous, arguments, 1)
+}
+
+#[cfg(feature = "fleet-scheduler")]
+pub(crate) fn pid_queries_artifact(count: usize) -> VerifiedArtifact {
+    i32_calls_artifact(b"process", 4, 19, 6, false, &[], count)
+}
+
+fn i32_calls_artifact(
+    name: &[u8],
+    abi_major: u16,
+    operation_count: u32,
+    operation: u32,
+    asynchronous: bool,
+    arguments: &[i32],
+    count: usize,
+) -> VerifiedArtifact {
     let mut decoded = crate::decode::records::decode_artifact(
         Arc::from(crate::test_support::minimal_vector_with_string_records(&[
             b"compukter",
-            b"redstone",
+            name,
         ])),
         &ArtifactLimits::default(),
     )
@@ -1279,10 +1296,10 @@ pub(crate) fn redstone_i32_artifact(
     decoded.capabilities.push(crate::artifact::Capability {
         namespace: 0,
         name: 1,
-        abi_major: 1,
+        abi_major,
         minimum_abi_minor: 0,
         flags: 1,
-        operation_count: 8,
+        operation_count,
     });
     decoded.manifest.required_capabilities = 1;
     decoded.manifest.maximum_host_requests = 1;
@@ -1328,12 +1345,14 @@ pub(crate) fn redstone_i32_artifact(
             vec![first, vec![Instruction::Return { value: destination }]],
         );
     } else {
-        first.push(Instruction::CapabilityCallSync {
-            dst: destination,
-            capability: 0,
-            operation,
-            args: argument_registers,
-        });
+        for _ in 0..count {
+            first.push(Instruction::CapabilityCallSync {
+                dst: destination,
+                capability: 0,
+                operation,
+                args: argument_registers.clone(),
+            });
+        }
         first.push(Instruction::Return { value: destination });
         install_entry_blocks(&mut decoded, vec![first]);
     }

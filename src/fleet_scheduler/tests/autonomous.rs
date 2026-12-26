@@ -1042,3 +1042,62 @@ fn metered_clock_charges_dynamic_array_work_without_retirement() {
         assert_eq!(fleet.fuel_usage(), [100 * tick, tick]);
     }
 }
+
+fn pid_machine(count: usize) -> ComputerMachine {
+    ComputerMachine::start(
+        crate::execution::fixtures::pid_queries_artifact(count),
+        profile(),
+        &[],
+        &[],
+    )
+    .unwrap()
+}
+
+#[test]
+fn local_queries_share_one_autonomous_advance() {
+    let fleet = FleetScheduler::new_with_autonomous_frames(
+        vec![(1, pid_machine(2))],
+        FleetConfig {
+            maximum_advances_per_tick: 1,
+            ..config()
+        },
+        Vec::new(),
+        FleetMemoryLimits::default(),
+    )
+    .unwrap();
+    grant(&fleet, 1);
+    let event = next(&fleet);
+    assert!(
+        matches!(
+            event,
+            FleetEvent::Boundary {
+                outcome: ComputerAdvanceOutcome::Halted(_),
+                tick: 1,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+#[test]
+fn local_queries_preserve_slice_limits() {
+    let run = |guest, limit| {
+        pid_machine(8)
+            .advance_counted(guest, 64, 0, limit, true)
+            .unwrap()
+    };
+    let slice = ComputerAdvanceOutcome::SliceExhausted;
+    // A block charged at entry leaves no credit to start a new minimum slice.
+    let mut machine = pid_machine(8);
+    let minimum = machine.minimum_guest_budget();
+    assert_eq!(run(minimum, 64), (slice.clone(), 1));
+    assert_eq!(run(4096, 2), (slice.clone(), 2));
+    assert_eq!(run(4096, 64), (slice.clone(), 5));
+    assert_eq!(
+        machine
+            .advance_with_retirement_count(4096, 64, 0, 64)
+            .unwrap(),
+        (slice, 1)
+    );
+}

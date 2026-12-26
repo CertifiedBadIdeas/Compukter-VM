@@ -566,7 +566,6 @@ impl Session {
         )
     }
 
-    #[cfg(feature = "fleet-scheduler")]
     pub(crate) fn minimum_guest_budget(&self) -> u32 {
         self.machine.minimum_run_budget()
     }

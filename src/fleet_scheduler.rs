@@ -3299,7 +3299,7 @@ fn run_worker(
             if let Some(request) = replay {
                 Ok((ComputerAdvanceOutcome::CompilationRequested(request), 0))
             } else {
-                actor.machine.advance_with_retirement_count(
+                actor.machine.advance_counted(
                     actor
                         .fuel_left
                         .map_or(config.guest_budget, |left| left.min(config.guest_budget)),
@@ -3310,6 +3310,7 @@ fn run_worker(
                         .saturating_add(actor.inspecting.len() as u32)
                         .saturating_add(actor.inspected.len() as u32),
                     actor.remaining,
+                    policy == ExecutionPolicy::AutonomousFrames,
                 )
             }
         };
