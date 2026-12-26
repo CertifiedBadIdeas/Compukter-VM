@@ -107,6 +107,11 @@ impl Session {
         self.preparing_request.is_none() && !self.resuming_host_reference
     }
 
+    #[cfg(feature = "fleet-scheduler")]
+    pub(crate) fn pending_request_count(&self) -> usize {
+        self.pending_requests.requests().len()
+    }
+
     pub(crate) fn requests_accounted_for(
         &self,
         is_internal: impl Fn(TaskId, RequestId) -> bool,

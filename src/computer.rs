@@ -258,6 +258,7 @@ pub(crate) struct ComputerExecutionWork {
     fixed: u64,
     dynamic: u64,
     maintenance: u64,
+    pending_requests: usize,
     pending_stdio_read: Option<(TaskId, RequestId)>,
     pending_terminal_event: Option<(TaskId, RequestId)>,
 }
@@ -1319,6 +1320,9 @@ impl ComputerMachine {
             fixed: accounting.fixed_guest_units,
             dynamic: accounting.dynamic_guest_units,
             maintenance: accounting.maintenance_units,
+            // A previously issued internal call can complete after another
+            // task's external request was published, without executing Guest code.
+            pending_requests: frame.session.pending_request_count(),
             pending_stdio_read: frame.pending_stdio_read,
             pending_terminal_event: frame.pending_terminal_event,
         }

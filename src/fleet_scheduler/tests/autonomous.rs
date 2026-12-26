@@ -93,6 +93,51 @@ fn reply_resumes_after_observational_report_without_another_grant() {
 }
 
 #[test]
+fn internal_reply_after_external_publication_preserves_frame_credit() {
+    let operations = [OperationSchema::asynchronous(&[], HostValueType::Unit)];
+    let binding = CapabilityBinding::new("app", "entry", 1, 0, &operations);
+    let mut machine = ComputerMachine::start(
+        crate::execution::fixtures::external_request_then_terminal_wait_artifact(),
+        profile(),
+        &[binding],
+        &[],
+    )
+    .unwrap();
+    machine.terminal_mut().push_text("x").unwrap();
+    let fleet = FleetScheduler::new_with_autonomous_frames(
+        vec![(1, machine)],
+        config(),
+        Vec::new(),
+        FleetMemoryLimits::default(),
+    )
+    .unwrap();
+    grant(&fleet, 1);
+    let pending = request(&fleet);
+    // The external request was published first. Dispatching the other
+    // task's already-issued terminal read can retire zero instructions.
+    let FleetEvent::Quiescent {
+        frame: Some(progress),
+        ..
+    } = next(&fleet)
+    else {
+        panic!("missing frame accounting");
+    };
+    assert_eq!(progress.reason, FleetWaitReason::Host);
+    assert!(progress.instructions_left > 0);
+    fleet
+        .reply(1, pending.task_id, pending.id, ReplyValue::Unit)
+        .unwrap();
+    assert!(matches!(
+        next(&fleet),
+        FleetEvent::Boundary {
+            outcome: ComputerAdvanceOutcome::Halted(_),
+            tick: 1,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn cost_resolution_resumes_without_another_grant() {
     let fleet = fleet(config(), true);
     grant(&fleet, 1);
