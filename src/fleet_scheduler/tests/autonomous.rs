@@ -68,6 +68,46 @@ fn quiescent(fleet: &FleetScheduler) -> u64 {
 }
 
 #[test]
+fn scheduled_timer_does_not_consume_the_last_external_request() {
+    let machine = ComputerMachine::start(
+        crate::execution::fixtures::timer_unit_artifact(2),
+        profile(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let fleet = FleetScheduler::new_with_autonomous_frames(
+        vec![(1, machine)],
+        FleetConfig {
+            host_budget: 1,
+            ..config()
+        },
+        Vec::new(),
+        FleetMemoryLimits::default(),
+    )
+    .unwrap();
+    grant(&fleet, 1);
+    let FleetEvent::Quiescent {
+        frame: Some(progress),
+        ..
+    } = next(&fleet)
+    else {
+        panic!("timer should be waiting locally");
+    };
+    assert_eq!(progress.requests_left, 1);
+    assert_eq!(fleet.metrics().requests, 0);
+    grant(&fleet, 3);
+    assert!(matches!(
+        next(&fleet),
+        FleetEvent::Boundary {
+            outcome: ComputerAdvanceOutcome::Halted(_),
+            tick: 3,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn reply_resumes_after_observational_report_without_another_grant() {
     let fleet = fleet(config(), false);
     grant(&fleet, 1);

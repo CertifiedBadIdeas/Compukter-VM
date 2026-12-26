@@ -41,6 +41,9 @@ pub use memory::{FleetMemoryLimits, FleetMemoryUsage};
 
 static NEXT_FLEET_DEPLOYMENT_CANDIDATE: AtomicU64 = AtomicU64::new(1);
 const MAXIMUM_PENDING_TIMERS: usize = 256;
+// Local network calls, mailbox waits and timers still share the worker's
+// execution time and the machine's instruction and advancement bounds.
+const NATIVE_REQUESTS_PER_FRAME: u32 = 128;
 
 use crate::{
     ComputerAdvanceOutcome, ComputerHostRequest, ComputerMachine, ComputerValue, HostFailure,
@@ -793,6 +796,48 @@ enum NativeWait {
     Mailbox { peer: i32, due: u64 },
 }
 
+// Keep the topology lock from classification through admission. A network
+// binding without a native port must still pay for an external request.
+enum RequestRoute<'a> {
+    External,
+    Timer,
+    Mailbox,
+    Network(std::sync::MutexGuard<'a, network::Network>),
+}
+
+impl<'a> RequestRoute<'a> {
+    fn classify(
+        id: u64,
+        request: &ComputerHostRequest,
+        policy: ExecutionPolicy,
+        network: &'a Mutex<network::Network>,
+    ) -> Self {
+        match (
+            request.namespace.as_ref(),
+            request.name.as_ref(),
+            request.operation,
+        ) {
+            ("compukter", "timer", 0) => Self::Timer,
+            ("compukters", "network", op) if (request.abi_major, request.abi_minor) == (3, 0) => {
+                if op == 10 && policy == ExecutionPolicy::AutonomousFrames {
+                    return Self::Mailbox;
+                }
+                let net = network.lock().unwrap_or_else(|e| e.into_inner());
+                if net.handles(id) {
+                    Self::Network(net)
+                } else {
+                    Self::External
+                }
+            }
+            _ => Self::External,
+        }
+    }
+
+    fn local(&self, policy: ExecutionPolicy) -> bool {
+        policy == ExecutionPolicy::AutonomousFrames && !matches!(self, Self::External)
+    }
+}
+
 impl Actor {
     fn local_events(machine: &ComputerMachine, scope: u64) -> i32 {
         match machine.mailbox_event(scope, 0) {
@@ -871,65 +916,54 @@ impl Actor {
         Ok(woke)
     }
 
-    // None leaves the operation with the external adapter. Native requests either
-    // complete here or register exactly one identity with this worker.
+    // A native call either completes here or registers exactly one wait.
     fn native_request(
         &mut self,
         id: u64,
         request: &ComputerHostRequest,
-        policy: ExecutionPolicy,
-        network: &Mutex<network::Network>,
-    ) -> Option<Option<ReplyValue>> {
-        if request.namespace.as_ref() != "compukters"
-            || request.name.as_ref() != "network"
-            || (request.abi_major, request.abi_minor) != (3, 0)
-        {
-            return None;
-        }
-        let wait = if request.operation == 10 && policy == ExecutionPolicy::AutonomousFrames {
-            // No NIC is needed to wait on this machine's own mailbox.
-            match self.mailbox_wait(request) {
+        route: RequestRoute<'_>,
+    ) -> Option<ReplyValue> {
+        let wait = match route {
+            RequestRoute::Mailbox => match self.mailbox_wait(request) {
                 Ok(wait) => wait,
-                Err(error) => return Some(Some(error)),
-            }
-        } else {
-            let mut net = network.lock().unwrap_or_else(|e| e.into_inner());
-            if !net.handles(id) {
-                return None;
-            }
-            let frames = self
-                .native_pending
-                .values()
-                .filter(|w| !matches!(w, NativeWait::Mailbox { .. }));
-            if frames.count() >= 4 {
-                return Some(Some(ReplyValue::Failure(
-                    HostFailureKind::Unavailable,
-                    "Frame requests pending".into(),
-                )));
-            }
-            if request.operation == 12 {
-                if let Some(value) = net.wait_events(
-                    id,
-                    request,
-                    Self::local_events(&self.machine, request.scope),
-                ) {
-                    return Some(Some(value));
+                Err(error) => return Some(error),
+            },
+            RequestRoute::Network(mut net) => {
+                let frames = self
+                    .native_pending
+                    .values()
+                    .filter(|w| !matches!(w, NativeWait::Mailbox { .. }));
+                if frames.count() >= 4 {
+                    return Some(ReplyValue::Failure(
+                        HostFailureKind::Unavailable,
+                        "Frame requests pending".into(),
+                    ));
                 }
-                NativeWait::NetworkEvents
-            } else {
-                if let Some(value) = net.request(id, request) {
-                    return Some(Some(value));
-                }
-                if request.operation == 9 {
-                    NativeWait::InterruptibleRead
+                if request.operation == 12 {
+                    if let Some(value) = net.wait_events(
+                        id,
+                        request,
+                        Self::local_events(&self.machine, request.scope),
+                    ) {
+                        return Some(value);
+                    }
+                    NativeWait::NetworkEvents
                 } else {
-                    NativeWait::Network
+                    if let Some(value) = net.request(id, request) {
+                        return Some(value);
+                    }
+                    if request.operation == 9 {
+                        NativeWait::InterruptibleRead
+                    } else {
+                        NativeWait::Network
+                    }
                 }
             }
+            _ => unreachable!("only network and mailbox calls can wait on the native network"),
         };
         self.native_pending
             .insert((request.task_id, request.id), wait);
-        Some(None)
+        None
     }
 
     fn mailbox_wait(&self, request: &ComputerHostRequest) -> Result<NativeWait, ReplyValue> {
@@ -973,6 +1007,7 @@ struct Actor {
     compilation_token: Option<u64>,
     needs_compilation_replay: bool,
     requests_left: u32,
+    native_left: u32,
     advances_left: u32,
     deadline: Option<Instant>,
     queued: bool,
@@ -991,6 +1026,23 @@ struct Actor {
 }
 
 impl Actor {
+    fn charge_execution(
+        &mut self,
+        started: Instant,
+        frame_budget: &mut WorkerFrameBudget,
+        metrics: &Metrics,
+    ) {
+        let elapsed = started.elapsed();
+        let had_time = frame_budget.can_execute(self.tick);
+        frame_budget.charge(self.tick, elapsed);
+        if had_time && !frame_budget.can_execute(self.tick) {
+            metrics.time_exhaustions.fetch_add(1, Ordering::Relaxed);
+        }
+        self.execution_nanos = self
+            .execution_nanos
+            .saturating_add(elapsed.as_nanos().min(u64::MAX as u128) as u64);
+    }
+
     fn frame_progress(&self, budget: &WorkerFrameBudget) -> FleetFrameProgress {
         let reason = if self.stopped {
             FleetWaitReason::Stopped
@@ -1044,6 +1096,7 @@ impl Actor {
             compilation_token: None,
             needs_compilation_replay: true,
             requests_left: host_budget,
+            native_left: 0,
             advances_left: 0,
             deadline: None,
             queued: false,
@@ -2714,6 +2767,9 @@ fn run_worker(
                         actor.request_budget_exhausted = false;
                         actor.reported_retired = None;
                         actor.requests_left = config.host_budget;
+                        if policy == ExecutionPolicy::AutonomousFrames {
+                            actor.native_left = NATIVE_REQUESTS_PER_FRAME;
+                        }
                         actor.advances_left = config.maximum_advances_per_tick;
                         actor.deadline = deadline;
                     }
@@ -3306,6 +3362,7 @@ fn run_worker(
                     config.maintenance_budget,
                     actor
                         .requests_left
+                        .saturating_add(actor.native_left)
                         .saturating_add(actor.pending.len() as u32)
                         .saturating_add(actor.inspecting.len() as u32)
                         .saturating_add(actor.inspected.len() as u32),
@@ -3315,15 +3372,7 @@ fn run_worker(
             }
         };
         if let Some(started) = slice_started {
-            let elapsed = started.elapsed();
-            let had_time = frame_budget.can_execute(actor.tick);
-            frame_budget.charge(actor.tick, elapsed);
-            if had_time && !frame_budget.can_execute(actor.tick) {
-                metrics.time_exhaustions.fetch_add(1, Ordering::Relaxed);
-            }
-            actor.execution_nanos = actor
-                .execution_nanos
-                .saturating_add(elapsed.as_nanos().min(u64::MAX as u128) as u64);
+            actor.charge_execution(started, &mut frame_budget, &metrics);
         }
         let (outcome, retired) = match advanced {
             Ok(value) => value,
@@ -3419,13 +3468,16 @@ fn run_worker(
                     if actor.pending.contains(&key) {
                         continue;
                     }
-                    if actor.requests_left == 0 {
-                        budget_exhausted = true;
-                        break;
-                    }
-                    let cost = if let Some(rule) =
-                        inspections.iter().find(|rule| rule.matches(&request))
+                    let inspection = inspections.iter().find(|rule| rule.matches(&request));
+                    if actor.requests_left == 0 && (actor.native_left == 0 || inspection.is_some())
                     {
+                        budget_exhausted = true;
+                        if actor.native_left == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    let cost = if let Some(rule) = inspection {
                         if let Some(&units) = actor.inspected.get(&key) {
                             RequestCost {
                                 units,
@@ -3499,42 +3551,53 @@ fn run_worker(
                         }
                         continue;
                     }
-                    if cost.units > actor.requests_left {
+                    let started = (policy == ExecutionPolicy::AutonomousFrames).then(Instant::now);
+                    let route = RequestRoute::classify(id, &request, policy, &network);
+                    let local = route.local(policy);
+                    // Inspections are external work even for a locally routed operation.
+                    let external_cost = if !local || inspection.is_some() {
+                        cost.units
+                    } else {
+                        0
+                    };
+                    if external_cost > actor.requests_left || (local && actor.native_left == 0) {
                         budget_exhausted = true;
                         continue;
                     }
-                    actor.requests_left -= cost.units;
+                    actor.requests_left -= external_cost;
+                    if local {
+                        actor.native_left -= 1;
+                    }
                     actor.inspected.remove(&key);
                     actor.pending.insert(key);
                     actor.request_scopes.insert(key, request.scope);
                     discovered = true;
-                    if let Some(reply) = actor.native_request(id, &request, policy, &network) {
-                        if let Some(value) = reply {
-                            actor.pending.remove(&key);
-                            actor.request_scopes.remove(&key);
-                            if let Err(error) = actor.machine.resume_host_request_for(
-                                request.task_id,
-                                request.id,
-                                value.as_response(),
-                            ) {
-                                actor.stopped = true;
-                                if !publish(
-                                    &events,
-                                    &stopped,
-                                    FleetEvent::Error {
-                                        machine: id,
-                                        message: format!("network completion: {error:?}"),
-                                    },
+                    match route {
+                        RequestRoute::External => fresh.push(request),
+                        RequestRoute::Network(_) | RequestRoute::Mailbox => {
+                            if let Some(value) = actor.native_request(id, &request, route) {
+                                actor.pending.remove(&key);
+                                actor.request_scopes.remove(&key);
+                                if let Err(error) = actor.machine.resume_host_request_for(
+                                    request.task_id,
+                                    request.id,
+                                    value.as_response(),
                                 ) {
-                                    return;
+                                    actor.stopped = true;
+                                    if !publish(
+                                        &events,
+                                        &stopped,
+                                        FleetEvent::Error {
+                                            machine: id,
+                                            message: format!("network completion: {error:?}"),
+                                        },
+                                    ) {
+                                        return;
+                                    }
                                 }
                             }
                         }
-                    } else if request.namespace.as_ref() == "compukter"
-                        && request.name.as_ref() == "timer"
-                        && request.operation == 0
-                    {
-                        match request.arguments.as_ref() {
+                        RequestRoute::Timer => match request.arguments.as_ref() {
                             [ComputerValue::I32(_)]
                                 if actor.timers.len() >= MAXIMUM_PENDING_TIMERS =>
                             {
@@ -3583,9 +3646,13 @@ fn run_worker(
                                     return;
                                 }
                             }
+                        },
+                    }
+                    if let Some(started) = started.filter(|_| local) {
+                        actor.charge_execution(started, &mut frame_budget, &metrics);
+                        if !frame_budget.can_execute(actor.tick) {
+                            break;
                         }
-                    } else {
-                        fresh.push(request);
                     }
                     if actor.stopped {
                         break;
@@ -3609,8 +3676,12 @@ fn run_worker(
                 {
                     return;
                 }
-                // Probe once after a newly observed request: another cooperative task may be runnable.
-                if budget_exhausted {
+                // Another task may use the other allowance after a new admission.
+                // Never requeue a batch consisting entirely of deferred calls.
+                let can_probe = policy == ExecutionPolicy::AutonomousFrames
+                    && discovered
+                    && (actor.requests_left > 0 || actor.native_left > 0);
+                if budget_exhausted && !can_probe {
                     actor.request_budget_exhausted = true;
                     actor.parked = false;
                 } else if !progressed && !discovered && !actor.machine.ready_peer() {

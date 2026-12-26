@@ -437,10 +437,18 @@ including maintenance and possible OS descheduling, while host/queue waits consu
 replaces unused credit; duplicate or stale grants and host replies do not refill it. Legacy fleet grants
 retain their original deadline semantics and cannot be used with this mode.
 
+Each machine can start up to 128 worker-local requests per frame across native network calls,
+mailbox waits and timers. Dispatch time counts toward the shared worker allowance. Waiting for
+a reply or timer consumes no execution time. A network operation routed to the external adapter
+uses the configured host allowance instead. Host inspections still incur their external cost.
+Neither allowance carries over to the next tick.
+
 Autonomous quiescent observations use fleet wire tag 19: the tag-8 fields (machine, tick, cumulative
 retirements, timers pending), then execution nanoseconds u64, instructions left u32, requests left u32,
 advances left u32, and wait reason u8. Reasons 0..11 are runnable, instructions, requests, advances,
 execution time, authorization, host, inspection, input, compilation, stopped, and replaced frame.
+The requests-left field reports external credit. A requests wait can therefore occur with
+external credit remaining when the next operation requires local credit.
 Counters are cumulative within the tick; waiting observations do not revoke execution credit. Stop and
 detach accounting retain the same progress fields through the bounded lifecycle observation stream.
 
@@ -466,7 +474,7 @@ The autonomous fleet implements two additional asynchronous operations on the su
   A zero duration polls once. The worker admits one such wait per process scope.
 
 Neither operation removes local mail. A wake can resume work only within the existing frame
-and host budgets. Lifecycle cancellation uses the original scoped request identity. These
+and request budgets. Lifecycle cancellation uses the original scoped request identity. These
 transient waits settle as unavailable at checkpoint, unlike portable sleep timers. No change
 to the checkpoint encoding, fleet transport or C ABI is required.
 
