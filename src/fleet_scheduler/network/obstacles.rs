@@ -213,6 +213,7 @@ impl Network {
                 if id & RADIO == 0 {
                     continue;
                 }
+                let tx = &mut tx[0];
                 for index in tx.losses.len()..tx.targets.len() {
                     let to = tx.targets[index];
                     if cache.pending.len() == slots.len() || rays == RAYS {

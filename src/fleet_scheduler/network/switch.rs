@@ -20,6 +20,10 @@ impl Fabric {
                 }
             }
         }
+        self.components(next, pending)
+    }
+
+    pub(super) fn components(&self, next: &Self, mut pending: Vec<u64>) -> HashSet<u64> {
         let mut affected = HashSet::new();
         while let Some(id) = pending.pop() {
             if affected.insert(id) {

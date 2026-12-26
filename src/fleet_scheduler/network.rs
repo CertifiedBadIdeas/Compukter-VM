@@ -26,6 +26,10 @@ const SECONDARY: u64 = 1 << 63;
 const HEADER: usize = 10;
 const MAX_PACKET: usize = 4096;
 const DEPTH: usize = 16;
+// In addition to the existing single synchronous write per interface.
+// Only one unicast target is retained for each admitted packet.
+const TX_DEPTH: usize = 4;
+const TX_BYTES: usize = 4096;
 const COPIES: usize = 4096;
 const RETAINED: usize = 16384;
 const BYTES: usize = 1 << 20;
@@ -143,7 +147,10 @@ struct Traffic {
 
 struct Send {
     sent: usize,
-    key: Key,
+    // A parked write is always the last entry. Already accepted packets
+    // belong to the port and must never complete the Guest call again.
+    key: Option<Key>,
+    buffered: bool,
     targets: Vec<u64>,
     // Completed terrain samples belong to this transmission through carrier
     // contention. Only distance is re-evaluated at admission.
@@ -172,7 +179,7 @@ pub(super) struct Network {
     terrain: terrain::Terrain,
     channels: HashMap<u64, u8>,
     endpoints: HashMap<u64, Endpoint>,
-    tx: BTreeMap<u64, Send>,
+    tx: BTreeMap<u64, VecDeque<Send>>,
     waiting: usize,
     events: events::Events,
     deadlines: HashMap<u64, u64>,
@@ -281,6 +288,16 @@ impl Network {
                 }
             }
         }
+        // Unlike a bus, a switch learns destinations after admission. Do not
+        // let queued writes enter a new tree or reach a replacement socket.
+        if !self.tx.is_empty() && (!rewired.is_empty() || !affected.is_empty()) {
+            let mut dirty = self
+                .topology
+                .fabric
+                .components(&next.fabric, rewired.iter().map(|s| s.0).collect());
+            dirty.extend(&affected);
+            self.invalidate_switched(&dirty);
+        }
         for (segment, group) in &mut next.segments {
             if group.members.len() == 1
                 && group.members.values().all(|id| id & RADIO == 0)
@@ -345,21 +362,49 @@ impl Network {
         }
     }
 
+    fn invalidate_switched(&mut self, segments: &HashSet<u64>) {
+        self.tx.retain(|&src, queue| {
+            let port = self.topology.ports[&src];
+            if port.branch != 0 && segments.contains(&port.segment) {
+                queue.retain(|send| {
+                    if !send.buffered {
+                        return true;
+                    }
+                    if let Some(key) = send.key {
+                        self.ready
+                            .push_back((src, key, failure("Detached frame port")));
+                    } else {
+                        self.dropped += 1;
+                    }
+                    false
+                });
+            }
+            !queue.is_empty()
+        });
+    }
+
     fn purge(&mut self, changed: impl Fn(u64) -> bool) {
         // Purge original identities before reusing a machine or address.
-        self.tx.retain(|&src, send| {
-            let original = send.targets.len();
-            let had_targets = original != 0;
-            send.targets.retain(|&target| !changed(target));
-            if original != send.targets.len() {
-                send.losses.clear();
-            }
-            if changed(src) || (had_targets && send.targets.is_empty()) {
-                self.ready
-                    .push_back((src, send.key, failure("Detached frame port")));
-                return false;
-            }
-            true
+        self.tx.retain(|&src, queue| {
+            queue.retain_mut(|send| {
+                let original = send.targets.len();
+                let had_targets = original != 0;
+                send.targets.retain(|&target| !changed(target));
+                if original != send.targets.len() {
+                    send.losses.clear();
+                }
+                if changed(src) || (had_targets && send.targets.is_empty()) {
+                    if let Some(key) = send.key {
+                        self.ready
+                            .push_back((src, key, failure("Detached frame port")));
+                    } else {
+                        self.dropped += 1;
+                    }
+                    return false;
+                }
+                true
+            });
+            !queue.is_empty()
         });
         self.flights.retain(|_, flights| {
             flights.retain(|f| {
@@ -385,6 +430,12 @@ impl Network {
     }
     fn remove_port(&mut self, id: u64) {
         if self.opted.remove(&id) {
+            if let Some(port) = self.topology.ports.get(&id) {
+                if port.branch != 0 && !self.tx.is_empty() {
+                    let fabric = &self.topology.fabric;
+                    self.invalidate_switched(&fabric.components(fabric, vec![port.segment]));
+                }
+            }
             if let Some(port) = self.topology.ports.remove(&id) {
                 if let Some(&channel) = self.channels.get(&id) {
                     self.topology.receivers.tune(port, channel, 0);
@@ -423,8 +474,13 @@ impl Network {
             self.cancel_timeout(id);
             self.waiting -= 1;
         }
-        if self.tx.get(&id).is_some_and(|s| s.key == key) {
-            self.tx.remove(&id);
+        if let Some(queue) = self.tx.get_mut(&id) {
+            if queue.back().is_some_and(|s| s.key == Some(key)) {
+                queue.pop_back();
+                if queue.is_empty() {
+                    self.tx.remove(&id);
+                }
+            }
         }
         self.release_read(id, key);
         self.ready.retain(|(to, k, _)| (*to, *k) != (id, key));
@@ -511,6 +567,9 @@ impl Network {
             }
             (5 | 7, [ComputerValue::I32(index)]) => (*index, 0, false),
             (6, []) => return Some(ReplyValue::I64(self.tick as i64)),
+            (13, [ComputerValue::I32(index @ 0..=1), ComputerValue::ByteArray(_)]) => {
+                (*index, 0, false)
+            }
             (8, [ComputerValue::I32(index), ComputerValue::ByteArray(_)]) => (*index, 0, false),
             (0..=3, _) => (0, 0, false),
             _ => return invalid(),
@@ -553,11 +612,18 @@ impl Network {
             return Some(failure("Detached frame port"));
         };
         match (r.operation, r.arguments.as_ref()) {
-            (1, [ComputerValue::ByteArray(b)]) | (8, [_, ComputerValue::ByteArray(b)]) => {
-                if self.tx.contains_key(&id) {
+            (1, [ComputerValue::ByteArray(b)]) | (8 | 13, [_, ComputerValue::ByteArray(b)]) => {
+                let queue = self.tx.get(&id);
+                if queue
+                    .and_then(|q| q.back())
+                    .is_some_and(|s| s.key.is_some())
+                {
                     return Some(failure("Send already pending"));
                 }
                 if !(HEADER..=MAX_PACKET).contains(&b.len()) {
+                    return invalid();
+                }
+                if r.operation == 13 && b[..2] != [1, 1] {
                     return invalid();
                 }
                 let count = b[1] as usize;
@@ -620,19 +686,28 @@ impl Network {
                 if b[0] == 1 && address == port.address {
                     return invalid();
                 }
-                self.tx.insert(
-                    id,
-                    Send {
+                // Apply backpressure by parking the first write over budget
+                // behind admitted packets. No retry or second copy is needed.
+                let immediate = r.operation == 13
+                    && queue.is_none_or(|q| {
+                        q.len() < TX_DEPTH
+                            && q.iter().map(|s| s.data.len()).sum::<usize>() + b.len() - HEADER
+                                <= TX_BYTES
+                    });
+                self.tx
+                    .entry(id)
+                    .or_insert_with(|| VecDeque::with_capacity(1))
+                    .push_back(Send {
                         sent: 0,
-                        key,
+                        key: (!immediate).then_some(key),
+                        buffered: r.operation == 13,
                         targets,
                         losses: Vec::new(),
                         destination: (b[0] == 1).then_some(address),
                         count,
                         data: b[HEADER..].into(),
-                    },
-                );
-                None
+                    });
+                immediate.then_some(ReplyValue::Unit)
             }
             (2, []) | (4 | 9, _) => {
                 if endpoint.receive.is_some() || self.monitors.contains_key(&id) {
@@ -766,6 +841,7 @@ impl Network {
             if id & RADIO == 0 {
                 continue;
             }
+            let tx = &tx[0];
             for &to in &tx.targets[tx.losses.len()..] {
                 let path = self.topology.path(id, to);
                 if self.terrain.get(path).is_some() || !queued.insert(path) {
@@ -797,7 +873,7 @@ impl Network {
             }
         }
         // Stable identity order, independent of lane arrival order within this tick.
-        let order: Vec<_> = self
+        let mut order: VecDeque<_> = self
             .tx
             .range(self.first..)
             .chain(self.tx.range(..self.first))
@@ -808,9 +884,11 @@ impl Network {
         let mut remaining = obstacles::RAYS;
         let mut admitted = 0;
         let mut next = None;
-        for &id in &order {
+        let first = order.front().copied();
+        while let Some(id) = order.pop_front() {
             let port = self.topology.ports[&id];
-            let tx = self.tx.get_mut(&id).unwrap();
+            let queue = self.tx.get_mut(&id).unwrap();
+            let tx = &mut queue[0];
             if let Some(position) = port.radio {
                 if self.survey {
                     // Retain completed prefixes across partial surveys. Opposite
@@ -886,12 +964,20 @@ impl Network {
                 }
                 usage.1 += tx.data.len();
             }
-            let tx = self.tx.remove(&id).unwrap();
+            let tx = queue.pop_front().unwrap();
+            if queue.is_empty() {
+                self.tx.remove(&id);
+            } else {
+                // One batch per sender per round, sharing the same tick budgets.
+                order.push_back(id);
+            }
             if port.branch != 0 {
                 usage.0 += tx.count;
                 let key = tx.key;
                 self.forward(port.segment, port.branch, Relay::new(id, port.address, tx));
-                self.ready.push_back((id, key, ReplyValue::Unit));
+                if let Some(key) = key {
+                    self.ready.push_back((id, key, ReplyValue::Unit));
+                }
                 continue;
             }
             let copies = tx.count * tx.targets.len().max(1);
@@ -901,8 +987,12 @@ impl Network {
                 || self.bytes + bytes > BYTES
             {
                 next.get_or_insert(id);
-                self.ready
-                    .push_back((id, tx.key, failure("Frame capacity exceeded")));
+                if let Some(key) = tx.key {
+                    self.ready
+                        .push_back((id, key, failure("Frame capacity exceeded")));
+                } else {
+                    self.dropped += 1;
+                }
                 continue;
             }
             usage.0 += tx.count;
@@ -952,10 +1042,12 @@ impl Network {
                     }
                 }
             }
-            self.ready.push_back((id, tx.key, ReplyValue::Unit));
+            if let Some(key) = tx.key {
+                self.ready.push_back((id, key, ReplyValue::Unit));
+            }
         }
         self.drain_switches(&mut admitted, &mut receivers);
-        if let Some(&first) = order.first() {
+        if let Some(first) = first {
             self.first = next.unwrap_or(first.wrapping_add(1));
         }
         for id in receivers {
@@ -1188,6 +1280,226 @@ mod tests {
         packet.extend_from_slice(data);
         call(1, vec![ComputerValue::ByteArray(packet.into())])
     }
+    fn enqueue(to: u64, data: &[u8]) -> ComputerHostRequest {
+        let mut frame = vec![1, 1];
+        frame.extend_from_slice(&to.to_be_bytes());
+        frame.extend_from_slice(data);
+        call(
+            13,
+            vec![
+                ComputerValue::I32(0),
+                ComputerValue::ByteArray(frame.into()),
+            ],
+        )
+    }
+
+    #[test]
+    fn wired_fifo_admits_once_and_parks_one_tail_under_pressure() {
+        let mut n = Network::default();
+        n.replace(topology(3, 1, None));
+        for i in 0..4 {
+            assert!(matches!(
+                n.request(1, &enqueue(2, &[i])),
+                Some(ReplyValue::Unit)
+            ));
+        }
+        assert!(n.request(1, &enqueue(2, &[4])).is_none());
+        assert!(matches!(
+            n.request(1, &send(3, 1, &[9])),
+            Some(ReplyValue::Failure(..))
+        ));
+        assert!(n.ready.is_empty());
+        n.advance();
+        assert_eq!(
+            n.endpoints[&2]
+                .inbox
+                .iter()
+                .map(|f| f.bytes[0])
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(n.ready.len(), 1);
+        assert!(matches!(
+            n.ready.front(),
+            Some((1, (1, 13), ReplyValue::Unit))
+        ));
+        assert!(n.tx.is_empty());
+    }
+
+    #[test]
+    fn secondary_fifo_drains_before_regular_write_and_ignores_stale_cancellation() {
+        let mut n = Network::default();
+        let mut ports: Vec<_> = topology(2, 1, None).ports.into_values().collect();
+        for id in 1..=2 {
+            ports.push(NetworkPort {
+                machine: id | SECONDARY,
+                address: id,
+                segment: 2,
+                ..ports[0]
+            });
+        }
+        n.replace(
+            Topology::build(NetworkTopology {
+                ports,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        for (op, byte) in [(13, 7), (8, 8)] {
+            let frame = ComputerValue::ByteArray(Box::new([1, 1, 0, 0, 0, 0, 0, 0, 0, 2, byte]));
+            let result = n.request(1, &call(op, vec![ComputerValue::I32(1), frame]));
+            if op == 13 {
+                assert!(matches!(result, Some(ReplyValue::Unit)));
+                n.cancel(1, (1, 13));
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        n.advance();
+        assert_eq!(n.ready.len(), 1);
+        assert!(matches!(n.ready[0],(id,(1,8),ReplyValue::Unit) if id == 1 | SECONDARY));
+        assert_eq!(
+            n.endpoints[&(2 | SECONDARY)]
+                .inbox
+                .iter()
+                .map(|f| f.bytes[0])
+                .collect::<Vec<_>>(),
+            [7, 8]
+        );
+        assert!(n.endpoints[&2].inbox.is_empty());
+    }
+
+    #[test]
+    fn wired_fifo_shares_the_nic_rate_and_obeys_the_byte_limit() {
+        let mut n = Network::default();
+        n.replace(topology(2, 1, None));
+        assert!(matches!(
+            n.request(1, &enqueue(2, &[1; 3000])),
+            Some(ReplyValue::Unit)
+        ));
+        assert!(n.request(1, &enqueue(2, &[2; 1200])).is_none());
+        for tick in 1..=4 {
+            n.advance();
+            assert!(n.ready.is_empty());
+            assert_eq!(n.delivered, u64::from(tick >= 3));
+        }
+        n.advance();
+        assert_eq!((n.delivered, n.ready.len()), (2, 1));
+    }
+
+    #[test]
+    fn wired_fifo_cancellation_is_scoped_and_replacement_does_not_redirect() {
+        let mut n = Network::default();
+        n.replace(topology(3, 1, None));
+        for to in [3, 2, 3] {
+            assert!(matches!(
+                n.request(1, &enqueue(to, &[7])),
+                Some(ReplyValue::Unit)
+            ));
+        }
+        assert!(n.request(1, &send(2, 1, &[8])).is_none());
+        n.cancel(1, (1, 1));
+        n.replace(topology(2, 1, None));
+        n.replace(topology(3, 1, None));
+        n.advance();
+        assert_eq!((n.delivered, n.dropped, n.ready.len()), (1, 2, 0));
+        assert_eq!(n.endpoints[&2].inbox[0].bytes[0], 7);
+        assert!(n.endpoints[&3].inbox.is_empty());
+    }
+
+    #[test]
+    fn wired_fifo_rejects_radio_batches_broadcasts_and_malformed_envelopes() {
+        let mut n = Network::default();
+        n.replace(topology(2, 1, None));
+        for (index, kind, count, to) in [
+            (0, 2, 1, 0u64),
+            (0, 1, 2, 2),
+            (0, 1, 1, 1),
+            (2, 1, 1, 2),
+            (-1, 1, 1, 2),
+        ] {
+            let mut frame = vec![kind, count];
+            frame.extend_from_slice(&to.to_be_bytes());
+            let request = call(
+                13,
+                vec![
+                    ComputerValue::I32(index),
+                    ComputerValue::ByteArray(frame.into()),
+                ],
+            );
+            assert!(matches!(
+                n.request(1, &request),
+                Some(ReplyValue::Failure(..))
+            ));
+        }
+        assert!(matches!(
+            n.request(1, &enqueue(2, &[0; MAX_PACKET])),
+            Some(ReplyValue::Failure(..))
+        ));
+        assert!(n.tx.is_empty());
+    }
+
+    #[test]
+    fn wired_fifo_gives_each_sender_a_turn_before_a_second_packet() {
+        let mut n = Network::default();
+        n.replace(topology(65, 1, None));
+        for id in 1..=64 {
+            for b in 0..2 {
+                assert!(matches!(
+                    n.request(id, &enqueue(65, &[b])),
+                    Some(ReplyValue::Unit)
+                ));
+            }
+        }
+        n.advance();
+        assert_eq!(n.tx.len(), 64);
+        assert!(n.tx.values().all(|q| q.len() == 1 && q[0].data[0] == 1));
+        n.advance();
+        assert!(n.tx.is_empty());
+        assert_eq!(n.delivered + n.dropped, 128);
+    }
+
+    #[test]
+    fn wired_fifo_cannot_follow_a_rewired_switch_or_resume_a_detached_writer_twice() {
+        let switch = |peer| {
+            let ports = [1, peer]
+                .into_iter()
+                .enumerate()
+                .map(|(i, machine)| NetworkPort {
+                    machine,
+                    segment: 1,
+                    address: i as u64 + 1,
+                    branch: i as u8 + 1,
+                    delay: 1,
+                    directional: false,
+                    radio: None,
+                })
+                .collect();
+            Topology::build(NetworkTopology {
+                ports,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let mut n = Network::default();
+        n.replace(switch(2));
+        for _ in 0..TX_DEPTH {
+            assert!(matches!(
+                n.request(1, &enqueue(2, &[7])),
+                Some(ReplyValue::Unit)
+            ));
+        }
+        assert!(n.request(1, &enqueue(2, &[8])).is_none());
+        n.replace(switch(3));
+        n.advance();
+        assert!(n.tx.is_empty());
+        assert_eq!((n.delivered, n.dropped, n.ready.len()), (0, 4, 1));
+        assert!(matches!(
+            n.ready.front(),
+            Some((1, (1, 13), ReplyValue::Failure(..)))
+        ));
+    }
+
     fn events(net: &mut Network, mask: i32, deadline: i64) -> ComputerHostRequest {
         use ComputerValue::{I32, I64};
         let mut args = vec![I32(mask), I64(deadline)];
@@ -1436,7 +1748,7 @@ mod tests {
         for (x, n) in [(-65, 0), (64, 1), (500, 0), (-1, 1)] {
             net.move_radios(&[(2, [x, 0, 0])]).unwrap();
             assert!(net.request(1, &packet).is_none());
-            assert_eq!(net.tx[&(1 | RADIO)].targets.len(), n);
+            assert_eq!(net.tx[&(1 | RADIO)][0].targets.len(), n);
             net.paths(&mut slots);
             if n == 1 {
                 net.sample(1, 2, 0);
@@ -1487,7 +1799,7 @@ mod tests {
             net.request(id, &tune(if id == 4 { 2 } else { 1 }));
         }
         assert!(net.request(1, &packet).is_none());
-        assert_eq!(net.tx[&(1 | RADIO)].targets, vec![2 | RADIO]);
+        assert_eq!(net.tx[&(1 | RADIO)][0].targets, vec![2 | RADIO]);
         net.advance();
         assert_eq!(net.endpoints[&(2 | RADIO)].inbox.len(), 1);
         assert!(matches!(
@@ -1513,11 +1825,11 @@ mod tests {
         );
         net.request(3, &tune(1));
         assert!(net.request(1, &packet).is_none());
-        assert!(net.tx[&(1 | RADIO)].targets.contains(&(3 | RADIO)));
+        assert!(net.tx[&(1 | RADIO)][0].targets.contains(&(3 | RADIO)));
         net.advance();
         assert_eq!(net.endpoints[&(3 | RADIO)].inbox.len(), 1);
         assert!(net.request(3, &packet).is_none());
-        assert!(!net.tx[&(3 | RADIO)].targets.contains(&(1 | RADIO)));
+        assert!(!net.tx[&(3 | RADIO)][0].targets.contains(&(1 | RADIO)));
         net.advance();
     }
 
@@ -1704,7 +2016,7 @@ mod tests {
         net.move_radios(&[(1, [1, 0, 0])]).unwrap();
         net.remove(3);
         assert!(net.request(1, &packet(0)).is_none());
-        assert_eq!(net.tx[&(1 | RADIO)].targets.len(), 40);
+        assert_eq!(net.tx[&(1 | RADIO)][0].targets.len(), 40);
         net.paths(&mut slots);
         assert_eq!(slots, [[0; 24]; 32]);
     }
@@ -1784,7 +2096,7 @@ mod tests {
         net.request(2, &tune(0));
         assert!(net.endpoints[&(2 | RADIO)].inbox.is_empty());
         assert!(net.request(1, &packet).is_none());
-        assert!(net.tx[&(1 | RADIO)].targets.is_empty());
+        assert!(net.tx[&(1 | RADIO)][0].targets.is_empty());
     }
     #[test]
     fn directional_setup_then_aim_return_beam() {

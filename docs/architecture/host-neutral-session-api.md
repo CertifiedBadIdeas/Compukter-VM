@@ -469,3 +469,25 @@ Neither operation removes local mail. A wake can resume work only within the exi
 and host budgets. Lifecycle cancellation uses the original scoped request identity. These
 transient waits settle as unavailable at checkpoint, unlike portable sleep timers. No change
 to the checkpoint encoding, fleet transport or C ABI is required.
+
+### Wired response admission
+
+Operation 13 appends an opt-in write to `compukters:network` 3.0. It accepts an
+I32 interface index (0 or 1) and a ByteArray containing the operation 8 envelope
+for one unicast frame (kind 1, count 1, big-endian u64 destination, up to 4086
+payload bytes). Radio, broadcast and multiple-frame writes are rejected.
+An immediate Unit result means local FIFO admission only. A later drop or a
+disconnected port does not complete the request a second time.
+
+Each wired port admits at most four such packets and 4096 payload bytes
+asynchronously. The first write beyond either limit occupies the ordinary
+blocking write slot at the tail until transmission or failure. Operations 1
+and 8 always use that slot. A further write while the slot is occupied fails.
+Cancellation removes only the parked request. Admitted packets are volatile
+port state, discarded on detachment, and never enter a VM checkpoint.
+
+The sender rotation visits one batch per active port per round within the
+existing tick budgets. Pending sends in the fleet status still count active
+transmitters. Host operation IDs 0 through 12, C layouts and persistence
+formats are unchanged. Programs using operation 13 require a host and VM
+which implement this extension.
